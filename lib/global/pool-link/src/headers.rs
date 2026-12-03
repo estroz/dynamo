@@ -13,12 +13,20 @@
 //!   ([`is_internal_header`]), required-header check ([`validate_required_headers`]), the headers
 //!   removed before the engine ([`engine_request_headers`]), the priority mapping
 //!   ([`dynamo_request_priority`], [`apply_dynamo_priority_headers`]) and the served-by response
-//!   headers ([`insert_served_by_headers`]).
+//!   headers ([`insert_served_by_headers`]), plus the response relay filter
+//!   ([`relay_response_headers`]).
 //! - SDD 3.5, D-PXY-07 (SRD PXY-05): what the pool proxy strips, maps and adds.
+//! - SDD 3.1, D-API-09 (SRD ING-13, ING-04): the served-by header names and writer.
 //! - SDD 3.1, D-API-02 (SRD ING-11, SEC-L2-07): trusted header names, entry stripping
 //!   ([`accept_on_entry`]) and the names Stargate adds for the pool proxy
 //!   ([`HEADER_STARGATE_CONVERSATION_KEY`], [`HEADER_STARGATE_DEADLINE_MS`]).
-//! - SDD 3.5, D-PXY-08 (SRD PXY-14): the replica affinity key ([`engine_session_id`]).
+//! - SDD 3.5, D-PXY-08 (SRD PXY-14) and SDD 3.4, D-SG-32 (SRD PXY-14, ING-17): the replica
+//!   affinity key ([`caller_session_key`], [`engine_session_id`]): the caller's session key wins,
+//!   with Dynamo's own precedence, and the conversation key is used only without one.
+//!
+//! Names shared with the tunnel contract (`x-request-id`, `x-model`, `x-stargate-*` retry and
+//! error headers, ...) are re-exported from [`crate::wire::tunnel_contract`], and the hop-by-hop
+//! helpers from [`crate::wire::common`], so each name is defined once.
 //!
 //! # Compatibility kept
 //!
@@ -29,7 +37,9 @@
 //! `x-dynamo-request-priority` / `x-dynamo-request-strict-priority` are dropped so the proxy is
 //! their only writer, `host`, `x-method` and `x-path` are dropped, `/v1/messages` forwards only an
 //! allowlist, and `/v1/decisions` and `/v1/systemone` drop caller credentials. The response filter
-//! reproduces `should_forward_response_header`. The priority mapping reproduces Pylon's
+//! reproduces `should_forward_response_header`, and [`relay_response_headers`] also drops the
+//! names listed in the response's `Connection` header, as Pylon's response loop does. The
+//! priority mapping reproduces Pylon's
 //! `backend.rs` `request_priority` and `apply_priority_headers`, including the clamp of ceilings
 //! above `i32::MAX` and the constant strict-priority value `0`. Header names are the ones in nvcf
 //! `tunnel_contract.rs`; the tests mirror Pylon's tests of the same rules.
@@ -51,59 +61,60 @@
 //! value as optional: the pool proxy writes what it knows, and Stargate overwrites both from its
 //! pool view on exit. Neither name starts with `x-stargate-`, so exit stripping keeps them.
 
-use std::collections::HashSet;
-
-use http::header::{AUTHORIZATION, CONNECTION, CONTENT_LENGTH, COOKIE, PROXY_AUTHORIZATION};
+use http::header::{AUTHORIZATION, CONTENT_LENGTH, COOKIE, PROXY_AUTHORIZATION};
 use http::{HeaderMap, HeaderName, HeaderValue};
 
-/// Request ID (required, D-API-02).
-// TODO(merge): re-export from wire::tunnel_contract
-pub const HEADER_REQUEST_ID: &str = "x-request-id";
-/// Model (required, D-API-02).
-// TODO(merge): re-export from wire::tunnel_contract
-pub const HEADER_MODEL: &str = "x-model";
-/// Input-token estimate, decimal `u64` (required, D-API-02).
-// TODO(merge): re-export from wire::tunnel_contract
-pub const HEADER_INPUT_TOKENS: &str = "x-input-tokens";
-/// Routing key (optional).
-// TODO(merge): re-export from wire::tunnel_contract
-pub const HEADER_ROUTING_KEY: &str = "x-routing-key";
+pub use crate::wire::common::{connection_header_names, is_hop_by_hop_header};
+/// Re-exported from the tunnel contract: `x-request-id`, `x-model`, `x-input-tokens` (the
+/// required headers, D-API-02), `x-routing-key`, `x-priority`, the legacy
+/// `x-stargate-last-cluster-id`, `x-stargate-expected-queue-ms` and `x-stargate-error-code`.
+pub use crate::wire::tunnel_contract::{
+    HEADER_INPUT_TOKENS, HEADER_MODEL, HEADER_PRIORITY, HEADER_REQUEST_ID, HEADER_ROUTING_KEY,
+    HEADER_STARGATE_ERROR_CODE, HEADER_STARGATE_EXPECTED_QUEUE_MS, HEADER_STARGATE_LAST_CLUSTER_ID,
+    REQUIRED_REQUEST_HEADERS,
+};
 /// Routing scope, for example `ec` (new in L2).
 pub const HEADER_ROUTING_SCOPE: &str = "x-routing-scope";
 /// Opaque caller account, the salt of the conversation key (new in L2, D-SG-11).
 pub const HEADER_CALLER_ACCOUNT: &str = "x-caller-account";
-/// Priority rank, decimal `u32`, lower is more urgent (optional).
-// TODO(merge): re-export from wire::tunnel_contract
-pub const HEADER_PRIORITY: &str = "x-priority";
 /// Wait budget in milliseconds (optional).
 pub const HEADER_MAX_WAIT_MS: &str = "x-max-wait-ms";
 /// Time allowed to the first byte, in milliseconds (new in L2, D-SG-03).
 pub const HEADER_REQUEST_TIMEOUT_MS: &str = "x-request-timeout-ms";
-/// Session key that Dynamo's router reads; passed through unchanged.
+/// Session key that Dynamo's router reads first; passed through unchanged.
 pub const HEADER_DYNAMO_SESSION_ID: &str = "x-dynamo-session-id";
-/// Alternative session key header; passed through unchanged.
+/// Claude Code's session (root) header, a caller session key for Dynamo.
+pub const HEADER_CLAUDE_CODE_SESSION_ID: &str = "x-claude-code-session-id";
+/// Claude Code's agent header; refines the Claude Code session when that is present.
+pub const HEADER_CLAUDE_CODE_AGENT_ID: &str = "x-claude-code-agent-id";
+/// Codex's thread header, a caller session key for Dynamo.
+pub const HEADER_CODEX_THREAD_ID: &str = "thread-id";
+/// OpenCode's (and the generic) session header, a caller session key for Dynamo.
 pub const HEADER_SESSION_ID: &str = "x-session-id";
+
+/// The caller session headers, in Dynamo's precedence order: `x-dynamo-session-id`, then the
+/// root header of each entry of Dynamo's `AGENT_HEADER_MAPPINGS`
+/// (`lib/frontend/protocols/src/agents.rs`): Claude Code, Codex, OpenCode. A value counts only
+/// when it is visible ASCII and non-blank after trimming, as in Dynamo's `borrowed_header_value`.
+/// `x-claude-code-agent-id` is not a root: alone it creates no affinity in Dynamo, so it is not
+/// listed (see [`caller_session_key`]).
+pub const CALLER_SESSION_HEADERS: [&str; 4] = [
+    HEADER_DYNAMO_SESSION_ID,
+    HEADER_CLAUDE_CODE_SESSION_ID,
+    HEADER_CODEX_THREAD_ID,
+    HEADER_SESSION_ID,
+];
 
 /// Prefix of every L2-internal header.
 pub const INTERNAL_HEADER_PREFIX: &str = "x-stargate-";
 /// Last-pool hint from the gateway (D-API-02; renames `x-stargate-last-cluster-id`).
 pub const HEADER_STARGATE_LAST_POOL_ID: &str = "x-stargate-last-pool-id";
-/// Legacy last-cluster hint, still accepted on entry (nvcf `tunnel_contract.rs`).
-// TODO(merge): re-export from wire::tunnel_contract
-pub const HEADER_STARGATE_LAST_CLUSTER_ID: &str = "x-stargate-last-cluster-id";
 /// Legacy retry budget header of Stargate's gateway contract, still accepted on entry.
 pub const HEADER_STARGATE_MAX_WAIT_MS: &str = "x-stargate-max-wait-ms";
 /// Conversation key Stargate passes to the pool proxy: `ck1:<16 hex>` (D-SG-31, D-API-02).
 pub const HEADER_STARGATE_CONVERSATION_KEY: &str = "x-stargate-conversation-key";
 /// Absolute deadline for the attempt, Unix milliseconds; the proxy cancels at it (D-SG-03).
 pub const HEADER_STARGATE_DEADLINE_MS: &str = "x-stargate-deadline-ms";
-/// Stargate's expected queue time hint to Pylon (nvcf `tunnel_contract.rs`).
-// TODO(merge): re-export from wire::tunnel_contract
-pub const HEADER_STARGATE_EXPECTED_QUEUE_MS: &str = "x-stargate-expected-queue-ms";
-/// Error code on every L2-generated error (D-API-03). Internal by prefix, but deliberately
-/// visible to callers: see [`is_caller_visible_internal_header`].
-// TODO(merge): re-export from wire::tunnel_contract
-pub const HEADER_STARGATE_ERROR_CODE: &str = "x-stargate-error-code";
 
 /// Engine priority header the proxy derives for Dynamo engines (Pylon `backend.rs`).
 pub const HEADER_DYNAMO_REQUEST_PRIORITY: &str = "x-dynamo-request-priority";
@@ -117,11 +128,6 @@ pub const HEADER_L2_REGION: &str = "x-l2-region";
 /// Served-by: the opaque pool ID, also usable as the gateway's last-pool hint (D-API-09).
 pub const HEADER_L2_POOL: &str = "x-l2-pool";
 
-/// The three headers every inference request must carry (D-API-02).
-// TODO(merge): re-export from wire::tunnel_contract
-pub const REQUIRED_REQUEST_HEADERS: [&str; 3] =
-    [HEADER_REQUEST_ID, HEADER_MODEL, HEADER_INPUT_TOKENS];
-
 /// Caller credentials removed on routes that strip them (Pylon `CALLER_CREDENTIAL_HEADERS`).
 pub const CALLER_CREDENTIAL_HEADERS: [HeaderName; 4] = [
     AUTHORIZATION,
@@ -131,14 +137,14 @@ pub const CALLER_CREDENTIAL_HEADERS: [HeaderName; 4] = [
 ];
 
 // D-PXY-12 (SRD PXY-05, ING-11): one internal-header predicate for Stargate and both proxies.
-// TODO(merge): delegate to wire::tunnel_contract::is_internal_control_header (same semantics).
 /// Whether `name` is L2-internal control metadata (`x-stargate-*`).
 ///
-/// Same semantics as nvcf `tunnel_contract.rs` `is_internal_control_header`: `HeaderName` is
-/// already lowercase, so this is an allocation-free prefix test and case-insensitive on the wire.
-/// Internal headers are consumed at a proxy boundary and never reach an engine or a caller.
+/// This is the tunnel contract's `is_internal_control_header` (nvcf `tunnel_contract.rs`),
+/// under the name this module uses: `HeaderName` is already lowercase, so this is an
+/// allocation-free prefix test and case-insensitive on the wire. Internal headers are consumed
+/// at a proxy boundary and never reach an engine or a caller.
 pub fn is_internal_header(name: &HeaderName) -> bool {
-    name.as_str().starts_with(INTERNAL_HEADER_PREFIX)
+    crate::wire::tunnel_contract::is_internal_control_header(name)
 }
 
 /// Whether an internal header must survive Stargate's exit stripping because callers read it.
@@ -163,35 +169,6 @@ pub fn accept_on_entry(name: &HeaderName) -> bool {
                 | HEADER_STARGATE_LAST_CLUSTER_ID
                 | HEADER_STARGATE_MAX_WAIT_MS
         )
-}
-
-/// Hop-by-hop headers (nvcf `stargate-protocol` `common.rs` `is_hop_by_hop_header`).
-// TODO(merge): re-export from wire if the wire workstream moved nvcf `common.rs` too.
-pub fn is_hop_by_hop_header(name: &HeaderName) -> bool {
-    matches!(
-        name.as_str(),
-        "connection"
-            | "proxy-connection"
-            | "keep-alive"
-            | "transfer-encoding"
-            | "te"
-            | "trailer"
-            | "upgrade"
-    )
-}
-
-// TODO(merge): re-export from wire if the wire workstream moved nvcf `common.rs` too.
-/// The header names listed in every `Connection` header value; they are hop-by-hop too.
-///
-/// Same parsing as nvcf `common.rs` `connection_header_names`: comma-split across all lines,
-/// trimmed, invalid names skipped.
-pub fn connection_header_names(headers: &HeaderMap) -> HashSet<HeaderName> {
-    headers
-        .get_all(CONNECTION)
-        .iter()
-        .flat_map(|value| value.as_bytes().split(|byte| *byte == b','))
-        .filter_map(|name| HeaderName::from_bytes(name.trim_ascii()).ok())
-        .collect()
 }
 
 /// Whether the inbound engine priority headers apply; the proxy is their only writer.
@@ -221,6 +198,24 @@ pub fn should_forward_request_header(name: &HeaderName) -> bool {
 /// `content-length`, which the tunnel framing replaces (Pylon `should_forward_response_header`).
 pub fn should_forward_response_header(name: &HeaderName) -> bool {
     !is_hop_by_hop_header(name) && !is_internal_header(name) && name != CONTENT_LENGTH
+}
+
+// D-PXY-12 (SRD PXY-05, PXY-06): the response relay filter, identical to Pylon's response loop.
+/// The engine response headers to relay back over the tunnel.
+///
+/// Applies [`should_forward_response_header`] and also drops the names listed in the response's
+/// own `Connection` header, as Pylon's `build_response_headers` does. Multi-valued headers keep
+/// all values in order. Refusal metadata is added afterwards by the caller
+/// ([`crate::refusal::Refusal::insert_signal_headers`]).
+pub fn relay_response_headers(engine_response: &HeaderMap) -> HeaderMap {
+    let connection_headers = connection_header_names(engine_response);
+    let mut out = HeaderMap::with_capacity(engine_response.len());
+    for (name, value) in engine_response {
+        if should_forward_response_header(name) && !connection_headers.contains(name) {
+            out.append(name, value.clone());
+        }
+    }
+    out
 }
 
 /// Route-specific header rules (Pylon `send_upstream_request`).
@@ -263,7 +258,9 @@ pub fn is_messages_backend_header(name: &HeaderName) -> bool {
     )
 }
 
-// D-PXY-07 (SRD PXY-05, PXY-06): everything removed before the engine, matching Pylon.
+// D-PXY-07 (SRD PXY-05): everything removed before the engine.
+// D-PXY-12 (SRD PXY-06): rule for rule as Pylon, including the route rules.
+// D-API-02 (SRD SEC-L2-07): caller credentials are stripped where Pylon strips them.
 /// The headers to send to the engine for a tunnel request, before priority derivation.
 ///
 /// Applies [`should_forward_request_header`], drops names listed in `Connection`, then the
@@ -327,16 +324,42 @@ pub fn apply_dynamo_priority_headers(
     priority
 }
 
+/// A header value as Dynamo reads a session header: visible ASCII, trimmed, non-blank.
+fn session_header_value<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    let value = headers.get(name)?.to_str().ok()?.trim();
+    (!value.is_empty()).then_some(value)
+}
+
+// D-SG-32 (SRD PXY-14, ING-17): the caller's session key, with Dynamo's own precedence.
+/// The caller's session key, exactly as Dynamo's `session_affinity_header_value` derives it:
+/// `x-dynamo-session-id`; else the first of [`CALLER_SESSION_HEADERS`]' agent roots that is
+/// present (for Claude Code, `x-claude-code-agent-id` replaces the root when both are present).
+/// Blank values (empty or whitespace only) and non-ASCII values count as absent.
+pub fn caller_session_key(inbound: &HeaderMap) -> Option<&str> {
+    let root = CALLER_SESSION_HEADERS
+        .iter()
+        .find_map(|name| session_header_value(inbound, name).map(|value| (*name, value)))?;
+    match root {
+        (HEADER_CLAUDE_CODE_SESSION_ID, value) => {
+            Some(session_header_value(inbound, HEADER_CLAUDE_CODE_AGENT_ID).unwrap_or(value))
+        }
+        (_, value) => Some(value),
+    }
+}
+
 // D-PXY-08 (SRD PXY-14): replica affinity key = caller session key, else the conversation key.
-/// The `x-dynamo-session-id` value the engine should see, if the proxy must set one.
+/// The `x-dynamo-session-id` value the proxy must insert, if any.
 ///
-/// Returns `None` when the inbound request already carries `x-dynamo-session-id` (the caller's
-/// session key wins and is forwarded unchanged) or carries no conversation key. Otherwise returns
-/// the inbound `x-stargate-conversation-key` value (`ck1:<hex>`, opaque to Dynamo), which the
-/// caller inserts as `x-dynamo-session-id` after [`engine_request_headers`] removed the internal
-/// header.
+/// Returns `None` when the caller sent a session key in any of [`CALLER_SESSION_HEADERS`]
+/// ([`caller_session_key`]): those headers are forwarded unchanged and Dynamo derives the same
+/// session from them, so the session key steers the replica (D-SG-32). Inserting the
+/// conversation key as `x-dynamo-session-id` there would override the caller's session, because
+/// Dynamo reads `x-dynamo-session-id` first. Also `None` without a conversation key. Otherwise
+/// returns the inbound `x-stargate-conversation-key` value (`ck1:<hex>`, opaque to Dynamo), which
+/// the caller inserts as `x-dynamo-session-id` after [`engine_request_headers`] removed the
+/// internal header. A blank `x-dynamo-session-id` is replaced (the insert overwrites it).
 pub fn engine_session_id(inbound: &HeaderMap) -> Option<HeaderValue> {
-    if inbound.contains_key(HEADER_DYNAMO_SESSION_ID) {
+    if caller_session_key(inbound).is_some() {
         return None;
     }
     inbound
@@ -466,7 +489,8 @@ pub struct ServedBy<'a> {
     pub pool: Option<&'a str>,
 }
 
-// D-PXY-12 (SRD PXY-05, ING-13): the served-by response headers.
+// D-API-09 (SRD ING-13, ING-04): the served-by response headers.
+// D-PXY-12 (SRD PXY-05): the pool proxy adds them through this one function.
 /// Insert the served-by headers, replacing existing values. Values that are not valid header
 /// values are skipped (they are IDs we generate, so this only guards against misconfiguration).
 pub fn insert_served_by_headers(response_headers: &mut HeaderMap, served_by: &ServedBy<'_>) {
@@ -483,6 +507,8 @@ pub fn insert_served_by_headers(response_headers: &mut HeaderMap, served_by: &Se
 
 #[cfg(test)]
 mod tests {
+    use http::header::CONNECTION;
+
     use super::*;
 
     fn name(raw: &str) -> HeaderName {
@@ -627,7 +653,7 @@ mod tests {
     }
 
     // Mirrors Pylon core.rs decision_routes_strip_caller_credentials_before_the_backend.
-    // D-PXY-07 (SRD PXY-06, SEC-L2-07): route rules match Pylon.
+    // D-PXY-12 (SRD PXY-06): route rules match Pylon. D-API-02 (SRD SEC-L2-07): credentials.
     #[test]
     fn engine_headers_apply_route_rules_like_pylon() {
         let mut inbound = HeaderMap::new();
@@ -812,24 +838,131 @@ mod tests {
         assert!(parse_deadline_ms(&headers).is_err());
     }
 
-    // D-PXY-08 (SRD PXY-14): caller session key wins, else the conversation key.
-    #[test]
-    fn engine_session_id_prefers_caller_session_key() {
+    fn with_key(extra: &[(&'static str, &'static str)]) -> HeaderMap {
         let mut inbound = HeaderMap::new();
-        assert_eq!(engine_session_id(&inbound), None);
         inbound.insert(
             HEADER_STARGATE_CONVERSATION_KEY,
             HeaderValue::from_static("ck1:00112233aabbccdd"),
         );
-        assert_eq!(engine_session_id(&inbound).unwrap(), "ck1:00112233aabbccdd");
-        inbound.insert(
-            HEADER_DYNAMO_SESSION_ID,
-            HeaderValue::from_static("session-1"),
-        );
-        assert_eq!(engine_session_id(&inbound), None);
+        for (name, value) in extra {
+            inbound.append(*name, HeaderValue::from_static(value));
+        }
+        inbound
     }
 
-    // D-PXY-12 (SRD PXY-05, ING-13): served-by headers replace, and None leaves untouched.
+    // D-PXY-08 (SRD PXY-14): without a caller session, the conversation key becomes the session.
+    #[test]
+    fn engine_session_id_uses_conversation_key_without_caller_session() {
+        assert_eq!(engine_session_id(&HeaderMap::new()), None);
+        assert_eq!(
+            engine_session_id(&with_key(&[])).unwrap(),
+            "ck1:00112233aabbccdd"
+        );
+        // An agent id without its Claude Code session creates no affinity in Dynamo.
+        assert!(
+            engine_session_id(&with_key(&[(HEADER_CLAUDE_CODE_AGENT_ID, "agent-1")])).is_some()
+        );
+        let mut empty_key = HeaderMap::new();
+        empty_key.insert(
+            HEADER_STARGATE_CONVERSATION_KEY,
+            HeaderValue::from_static(""),
+        );
+        assert_eq!(engine_session_id(&empty_key), None);
+    }
+
+    // D-SG-32 (SRD PXY-14, ING-17): every caller session header Dynamo honours wins over ck1.
+    #[test]
+    fn caller_session_headers_win_over_the_conversation_key() {
+        assert_eq!(
+            CALLER_SESSION_HEADERS,
+            [
+                "x-dynamo-session-id",
+                "x-claude-code-session-id",
+                "thread-id",
+                "x-session-id"
+            ]
+        );
+        for header in CALLER_SESSION_HEADERS {
+            let inbound = with_key(&[(header, " s1 ")]);
+            assert_eq!(engine_session_id(&inbound), None, "{header}");
+            assert_eq!(caller_session_key(&inbound), Some("s1"), "{header}");
+        }
+    }
+
+    // D-SG-32 (SRD PXY-14): blank caller session values count as absent, as in Dynamo.
+    #[test]
+    fn blank_caller_session_values_count_as_absent() {
+        for header in CALLER_SESSION_HEADERS {
+            for blank in ["", "   ", "\t"] {
+                let mut inbound = with_key(&[]);
+                inbound.insert(header, HeaderValue::from_str(blank).unwrap());
+                assert_eq!(caller_session_key(&inbound), None, "{header}: {blank:?}");
+                assert_eq!(
+                    engine_session_id(&inbound).unwrap(),
+                    "ck1:00112233aabbccdd",
+                    "{header}: {blank:?}"
+                );
+            }
+        }
+    }
+
+    // D-SG-32 (SRD PXY-14, ING-17): Dynamo's precedence among caller session headers.
+    #[test]
+    fn caller_session_key_follows_dynamo_precedence() {
+        let all = with_key(&[
+            (HEADER_SESSION_ID, "opencode"),
+            (HEADER_CODEX_THREAD_ID, "codex"),
+            (HEADER_CLAUDE_CODE_SESSION_ID, "claude"),
+            (HEADER_DYNAMO_SESSION_ID, "dynamo"),
+        ]);
+        assert_eq!(caller_session_key(&all), Some("dynamo"));
+        let agents = with_key(&[
+            (HEADER_SESSION_ID, "opencode"),
+            (HEADER_CODEX_THREAD_ID, "codex"),
+            (HEADER_CLAUDE_CODE_SESSION_ID, "claude"),
+            (HEADER_DYNAMO_SESSION_ID, " "),
+        ]);
+        assert_eq!(caller_session_key(&agents), Some("claude"));
+        let child = with_key(&[
+            (HEADER_CLAUDE_CODE_SESSION_ID, "claude"),
+            (HEADER_CLAUDE_CODE_AGENT_ID, "sub-agent"),
+        ]);
+        assert_eq!(caller_session_key(&child), Some("sub-agent"));
+        let codex = with_key(&[
+            (HEADER_SESSION_ID, "opencode"),
+            (HEADER_CODEX_THREAD_ID, "codex"),
+        ]);
+        assert_eq!(caller_session_key(&codex), Some("codex"));
+    }
+
+    // Mirrors Pylon core.rs build_response_headers: connection-listed response headers dropped.
+    // D-PXY-12 (SRD PXY-06): response relay parity with Pylon.
+    #[test]
+    fn relay_response_headers_drop_connection_listed_and_internal_headers() {
+        let mut engine = HeaderMap::new();
+        engine.insert(
+            CONNECTION,
+            HeaderValue::from_static("x-engine-hop, keep-alive"),
+        );
+        engine.insert("x-engine-hop", HeaderValue::from_static("1"));
+        engine.insert("keep-alive", HeaderValue::from_static("timeout=5"));
+        engine.insert("content-length", HeaderValue::from_static("12"));
+        engine.insert("x-stargate-retryable", HeaderValue::from_static("true"));
+        engine.insert(
+            "content-type",
+            HeaderValue::from_static("text/event-stream"),
+        );
+        engine.append("x-kv-cache-hit", HeaderValue::from_static("a"));
+        engine.append("x-kv-cache-hit", HeaderValue::from_static("b"));
+        let relayed = relay_response_headers(&engine);
+        let mut names: Vec<_> = relayed.keys().map(HeaderName::as_str).collect();
+        names.sort_unstable();
+        assert_eq!(names, ["content-type", "x-kv-cache-hit"]);
+        let values: Vec<_> = relayed.get_all("x-kv-cache-hit").iter().collect();
+        assert_eq!(values, ["a", "b"]);
+    }
+
+    // D-API-09 (SRD ING-13, ING-04): served-by headers replace, and None leaves untouched.
     #[test]
     fn served_by_headers_insert_known_values() {
         let mut headers = HeaderMap::new();

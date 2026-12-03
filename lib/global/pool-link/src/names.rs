@@ -17,8 +17,8 @@
 //!
 //! Unknown feature names are not errors: a newer pool may declare a feature an older Stargate
 //! does not know yet (SRD SVC-04, N-2 window). [`parse_declared_features`] keeps the known ones,
-//! returns the unknown ones and logs a warning for each, so the pool is still routed, just without
-//! that feature (SRD BKD-08: a missing feature input never fails a request).
+//! returns the unknown ones (the caller warns once per pool incarnation), so the pool is still
+//! routed, just without that feature (SRD BKD-08: a missing feature input never fails a request).
 //!
 //! # Changing this list
 //!
@@ -225,12 +225,14 @@ impl DeclaredFeatures {
     }
 }
 
-// D-PRL-07 (SRD DSC-12, BKD-05): unknown feature names are ignored with a warning, never fatal.
+// D-PRL-07 (SRD DSC-12, BKD-05): unknown feature names are ignored, never fatal.
 /// Parse a pool's declared feature names.
 ///
-/// Unknown names are kept in [`DeclaredFeatures::unknown`] and logged at `warn`, once per call;
-/// they never fail the declaration, so a pool that is newer than this Stargate still serves
-/// traffic without the feature (SRD SVC-04, BKD-08).
+/// Unknown names are kept in [`DeclaredFeatures::unknown`] and logged at `debug`. The caller
+/// warns about them once per pool incarnation (Stargate parses every re-announce, SRD DSC-14,
+/// and a `warn` here would repeat on each hello). Unknown names never fail the declaration, so a
+/// pool that is newer than this Stargate still serves traffic without the feature (SRD SVC-04,
+/// BKD-08).
 pub fn parse_declared_features<I, S>(names: I) -> DeclaredFeatures
 where
     I: IntoIterator<Item = S>,
@@ -254,7 +256,7 @@ where
     }
     declared.known.sort_unstable();
     if !declared.unknown.is_empty() {
-        tracing::warn!(
+        tracing::debug!(
             unknown_features = ?declared.unknown,
             "pool declared optimization features this build does not know; ignoring them"
         );
@@ -312,7 +314,7 @@ mod tests {
         assert_eq!(OwningLayer::L3.as_str(), "l3");
     }
 
-    // D-PRL-07 (SRD BKD-05, SVC-04): unknown feature names are ignorable, known ones dedupe.
+    // D-PRL-07 (SRD BKD-05): unknown feature names are ignorable, known ones dedupe.
     #[test]
     fn declared_features_ignore_unknown_names() {
         let declared = parse_declared_features([

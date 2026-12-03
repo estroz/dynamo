@@ -15,7 +15,10 @@
 //! - SDD 3.4, D-SG-11 (SRD SEL-15, UC-1): what the key covers and when there is no key.
 //! - SDD 3.4, D-SG-31 (SRD SEL-06, SEL-15, SVC-04): the versioned spec, header encoding
 //!   `ck1:<hex>`, golden vectors.
-//! - SDD 4.3, D-PERF-01: the on-demand scan that stops after the first user message.
+//! - SDD 3.4, D-SG-12 (SRD SEL-15): the turn flag ([`Turn`]) that tells a first turn from a
+//!   continuing one, from the same scan ([`scan`]). It is not part of the versioned key.
+//! - SDD 4.3, D-PERF-01 (SRD PER-01): the on-demand scan that stops right after the first user
+//!   message, for every endpoint.
 //!
 //! The key is not a security boundary: it is salted with the caller account so short first turns
 //! of different callers do not collide, and only one account can collide with itself.
@@ -30,10 +33,30 @@
 //! - `model`: the `x-model` value as UTF-8 bytes. The body's own `model` field is not read.
 //! - `body`: the request body bytes as received.
 //!
-//! ## Parse window
+//! ## Parse window and scan
 //!
 //! Only the first `PARSE_WINDOW_BYTES` = 262144 (256 KiB) bytes of the body are read. The window
 //! is cut on bytes, before any decoding, so every implementation sees exactly the same input.
+//!
+//! The window is read as JSON from its first byte up to the **stop point** (below) and no further.
+//! Everything read must be valid JSON (RFC 8259), including members and values the key does not
+//! use: structure, UTF-8 inside strings, escape sequences (an unpaired surrogate escape such as
+//! `\ud800` is invalid), numbers, and nesting at most 127 arrays or objects deep counting the
+//! top-level object (`serde_json`'s recursion limit, which the reference implementation
+//! inherits). A violation before the stop point means no key ([`NoKey::InvalidJson`]).
+//! Bytes after the stop point are never read, so they are not validated and cannot change the
+//! key. JSON whitespace is space, tab, line feed and carriage return only.
+//!
+//! The stop point is right after the first user message (chat), the first user item or the
+//! string `input` (Responses), or `prompt` (completions). If the window ends first, there is no
+//! key ([`NoKey::WindowExceeded`]).
+//!
+//! ## Duplicate members
+//!
+//! When an object has a member name the spec reads more than once, only the first occurrence
+//! counts, whatever its value (even `null`); later occurrences are skipped (but still validated
+//! if they come before the stop point). This holds for top-level members, message members and
+//! part members alike.
 //!
 //! ## Byte layout
 //!
@@ -55,14 +78,21 @@
 //!
 //! - **Chat completions**: one entry per element of the top-level `messages` array, in order, up to
 //!   and including the first message whose `role` is `user`. `role` is the message's `role`.
-//! - **Responses**: if the top-level `instructions` is a non-empty string, first an entry with
-//!   role `system` and one text part, the instructions. Then, if `input` is a string, one entry
-//!   with role `user` and that string as its one text part. If `input` is an array, one entry per
-//!   element, in order, up to and including the first element whose `role` is `user`; elements
-//!   must be messages (no `type`, or `type` `message`).
+//! - **Responses**: if a top-level `instructions` member that is a non-empty string occurs before
+//!   `input` in the body, first an entry with role `system` and one text part, the instructions.
+//!   Then, if `input` is a string, one entry with role `user` and that string as its one text
+//!   part. If `input` is an array, one entry per element, in order, up to and including the first
+//!   element whose `role` is `user`; elements must be messages (no `type`, or `type` `message`).
 //! - **Completions**: one entry with role `prompt` and one text part: the first 4096 bytes
 //!   (`COMPLETIONS_PROMPT_BYTES`) of the UTF-8 prompt, cut on bytes. `prompt` must be a string or
 //!   an array of exactly one string.
+//!
+//! `instructions` after `input` is not hashed: reading it would mean scanning past the first user
+//! item, through the whole growing history, and a long history would push it out of the window
+//! and change the key mid-conversation. The key therefore depends on the client's member order.
+//! That is stable across the turns of one client, which serializes its requests the same way
+//! every turn; for example openai-python writes `input` before `instructions`, so its
+//! instructions are not part of the key.
 //!
 //! A message's parts come from its `content`: a string is one text part; `null` or a missing
 //! `content` is no parts; an array gives one part per element, in order:
@@ -78,15 +108,16 @@
 //!
 //! A media reference is the field itself when it is a string; when it is an object, the first of
 //! its string members `url`, `file_id`, `file_url`, `file_data`, `data` that is present and
-//! non-empty. The media bytes (for example a `data:` URL) are hashed as given, never fetched.
-//! Every other member of a message or a part (`name`, `detail`, `format`, `cache_control`, ...) is
-//! ignored.
+//! non-empty. "The part itself" means the same rule applied to the part object's own members.
+//! The media bytes (for example a `data:` URL) are hashed as given, never fetched. Every other
+//! member of a message or a part (`name`, `detail`, `format`, `cache_control`, ...) is ignored.
 //!
-//! Top-level members other than the ones named above are ignored, wherever they appear: `tools`,
-//! `tool_choice`, sampling parameters, `stream`, `model`, `metadata`, ... Tools are excluded
-//! because they change across turns without changing the conversation, and a tools change
-//! invalidates every pool's prefix anyway (D-SG-11). When a member the spec reads appears more
-//! than once, the first occurrence is used.
+//! Top-level members other than the ones named above are ignored: `tools`, `tool_choice`,
+//! sampling parameters, `stream`, `model`, `metadata`, `store`, ... Tools are excluded because
+//! they change across turns without changing the conversation, and a tools change invalidates
+//! every pool's prefix anyway (D-SG-11). `previous_response_id` and `conversation` get no special
+//! treatment: Stargate detects stateful requests separately, over the whole body, before it
+//! places a request (D-SG-06).
 //!
 //! ## No key
 //!
@@ -94,30 +125,19 @@
 //!
 //! - the endpoint is not one of the three above;
 //! - the window does not start (after JSON whitespace) with `{` ([`NoKey::NotAnObject`]);
-//! - Responses: `previous_response_id` or `conversation` is present and not `null` in the
-//!   scanned range ([`NoKey::StatefulRequest`]);
 //! - an entry before the first user message is a tool call: a chat message with a non-empty
 //!   `tool_calls` array or a non-null `function_call`, a message with role `tool` or `function`,
 //!   or a Responses item whose `type` is not `message` ([`NoKey::ToolCallBeforeUser`]);
 //! - the first user message has no media part and no non-empty text part, or the Responses string
 //!   input or completions prompt is empty ([`NoKey::EmptyText`]);
 //! - there is no user message (or no prompt) ([`NoKey::NoUserMessage`]);
-//! - a `role`, `content`, part or `prompt` has a shape or part `type` not listed above
-//!   ([`NoKey::UnsupportedContent`]). New shapes need a new spec version, never a silent change;
-//! - the JSON is invalid before the scan stops ([`NoKey::InvalidJson`]), or the window ends before
-//!   it stops ([`NoKey::WindowExceeded`]).
+//! - a `role`, `content`, part, `instructions` or `prompt` has a shape or part `type` not listed
+//!   above ([`NoKey::UnsupportedContent`]). New shapes need a new spec version, never a silent
+//!   change;
+//! - the JSON is invalid before the stop point ([`NoKey::InvalidJson`]), or the window ends before
+//!   it ([`NoKey::WindowExceeded`]).
 //!
 //! These requests use the session key if present, else plain load-based selection (D-SG-11).
-//!
-//! ## Where the scan stops
-//!
-//! - Chat completions: right after the first user message. Bytes after it are not read, so
-//!   invalid JSON there does not change the key.
-//! - Completions: right after `prompt`.
-//! - Responses: after the first user item the scan skips the rest of `input` and continues over the
-//!   remaining top-level members, to find `instructions`, `previous_response_id` and
-//!   `conversation` wherever the client put them, until the top-level object ends, the window
-//!   ends, or the JSON turns invalid; any of these ends the scan with the key standing.
 //!
 //! ## Header encoding
 //!
@@ -126,16 +146,34 @@
 //! knows which spec produced the value. A new version (`ck2`) is enabled per model only after every
 //! Stargate replica supports it (D-SG-31).
 //!
+//! # Turn flag (not part of the key)
+//!
+//! D-SG-12 places a new conversation and a continuing turn differently. [`scan`] returns, with the
+//! key, a [`Turn`]: `Continuing` when another element follows the first user message (chat) or
+//! the first user item (Responses array) in the same array, `First` when the array ends right
+//! after it or `input` is a string, and `Unknown` for completions, for requests without a key, and
+//! when the byte after the first user message is neither `,` nor `]`. Only that one following
+//! byte is read: the scan still stops there, and the following element is not parsed or
+//! validated.
+//!
+//! Design note (D-SG-12): the SDD says "a continuing turn (an assistant message is present)".
+//! Checking for an element after the first user message is used instead: it needs no scan past
+//! that point, and a few-shot prompt (an assistant message before the first user message) is
+//! correctly a first turn. A stateful Responses request (`previous_response_id`) usually carries
+//! only its new turn and so reads as `First`; Stargate handles those by D-SG-06 first.
+//!
 //! # Implementation
 //!
 //! The scan uses `serde_json`'s `Deserializer` over the window with hand-written
-//! `DeserializeSeed` visitors: members and array elements that the spec does not read are
-//! skipped with `IgnoredAny`, which validates them but allocates nothing; strings the key needs
-//! are borrowed from the body when they contain no escapes. The scan stops by returning a
-//! sentinel error once the decision is made, so the rest of the body is never read.
+//! `DeserializeSeed` visitors. Members and elements the key does not use are skipped with a
+//! visitor that walks them through `deserialize_any`, so `serde_json` validates their strings
+//! (UTF-8 and escapes) and numbers like any other value, without building a tree; `IgnoredAny`
+//! is not used because it skips strings without validating UTF-8 or surrogate escapes. Strings
+//! the key needs are borrowed from the body when they contain no escapes. The scan stops by
+//! returning a sentinel error once the decision is made, so the rest of the body is never read.
 //!
 //! Why `serde_json` and not a hand-written scanner or `sonic-rs`: `serde_json` is already in both
-//! workspaces, its string decoding and UTF-8 validation are the reference behaviour every other
+//! workspaces, its string decoding and validation are the reference behaviour every other
 //! implementation must match, and the cost that matters is bounded by stopping early, not by raw
 //! skipping speed. A full parse into a tree is avoided because a 1 MB body (long tool lists,
 //! long histories) would take about a millisecond (research D6, section 2). The unit test
@@ -147,7 +185,7 @@ use std::cell::{Cell, RefCell};
 use std::fmt;
 use std::str::FromStr;
 
-use serde::de::{self, DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde::de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor};
 use xxhash_rust::xxh3::Xxh3;
 
 /// The parse window in bytes: 256 KiB (D-SG-11, Proposed).
@@ -183,9 +221,9 @@ impl Endpoint {
 pub enum NoKey {
     /// The body is not a JSON object.
     NotAnObject,
-    /// The JSON is invalid before the scan stopped.
+    /// The JSON is invalid before the stop point.
     InvalidJson,
-    /// The parse window ended before the scan stopped.
+    /// The parse window ended before the stop point.
     WindowExceeded,
     /// No user message (chat, Responses) or no prompt (completions).
     NoUserMessage,
@@ -193,9 +231,7 @@ pub enum NoKey {
     EmptyText,
     /// A tool call or other non-message item before the first user message.
     ToolCallBeforeUser,
-    /// Responses `previous_response_id` or `conversation`.
-    StatefulRequest,
-    /// A role, content, part or prompt shape that `ck1` does not cover.
+    /// A role, content, part, instructions or prompt shape that `ck1` does not cover.
     UnsupportedContent,
 }
 
@@ -209,7 +245,6 @@ impl NoKey {
             Self::NoUserMessage => "no_user_message",
             Self::EmptyText => "empty_text",
             Self::ToolCallBeforeUser => "tool_call_before_user",
-            Self::StatefulRequest => "stateful_request",
             Self::UnsupportedContent => "unsupported_content",
         }
     }
@@ -218,6 +253,29 @@ impl NoKey {
 impl fmt::Display for NoKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
+    }
+}
+
+/// Whether the request is a conversation's first turn (D-SG-12). Not part of the key.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Turn {
+    /// Nothing follows the first user message: a new conversation.
+    First,
+    /// Another element follows the first user message: a later turn.
+    Continuing,
+    /// Not known: completions, no key, or malformed bytes right after the first user message.
+    #[default]
+    Unknown,
+}
+
+impl Turn {
+    /// Stable label, for metrics and the golden vectors.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::First => "first",
+            Self::Continuing => "continuing",
+            Self::Unknown => "unknown",
+        }
     }
 }
 
@@ -317,42 +375,71 @@ pub fn from_headers(headers: &http::HeaderMap) -> Option<Result<ConversationKey,
     )
 }
 
+/// The result of one scan: the `ck1` key (or why there is none) and the turn flag.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Ck1Scan {
+    /// The versioned key, as specified in the module docs.
+    pub key: Result<ConversationKey, NoKey>,
+    /// First or continuing turn, for D-SG-12; [`Turn::Unknown`] whenever `key` is an error.
+    pub turn: Turn,
+}
+
 // D-SG-11, D-SG-31 (SRD SEL-06, SEL-15, SVC-04): the ck1 reference implementation.
 /// Compute the `ck1` conversation key of a request, as specified in the module docs.
 ///
-/// Pure and deterministic: the result depends only on the arguments. Reads at most
-/// [`PARSE_WINDOW_BYTES`] of `body` and stops as early as the spec allows.
+/// Pure and deterministic: the result depends only on the arguments. Same as [`scan`] without the
+/// turn flag.
 pub fn ck1(
     endpoint: Endpoint,
     body: &[u8],
     caller_account: &str,
     model: &str,
 ) -> Result<ConversationKey, NoKey> {
+    scan(endpoint, body, caller_account, model).key
+}
+
+// D-PERF-01 (SRD PER-01): one scan that stops right after the first user message.
+// D-SG-12 (SRD SEL-15): the turn flag, decided by the byte after the first user message.
+/// Compute the `ck1` key and the [`Turn`] in one scan.
+///
+/// Reads at most [`PARSE_WINDOW_BYTES`] of `body` and stops right after the first user message
+/// (plus one byte for the turn flag).
+pub fn scan(endpoint: Endpoint, body: &[u8], caller_account: &str, model: &str) -> Ck1Scan {
     let window = &body[..body.len().min(PARSE_WINDOW_BYTES)];
-    if window.iter().find(|byte| !byte.is_ascii_whitespace()) != Some(&b'{') {
-        return Err(NoKey::NotAnObject);
+    let unknown = |reason| Ck1Scan {
+        key: Err(reason),
+        turn: Turn::Unknown,
+    };
+    let first = window
+        .iter()
+        .find(|byte| !matches!(byte, b' ' | b'\t' | b'\n' | b'\r'));
+    if first != Some(&b'{') {
+        return unknown(NoKey::NotAnObject);
     }
-    let scan = Scan::new(endpoint);
+    let state = ScanState::new(endpoint);
     let mut deserializer = serde_json::Deserializer::from_slice(window);
-    let result = TopLevel { scan: &scan }.deserialize(&mut deserializer);
-    if let Some(reason) = scan.outcome.get() {
-        return Err(reason);
+    let result = TopLevel { scan: &state }.deserialize(&mut deserializer);
+    if let Some(reason) = state.outcome.get() {
+        return unknown(reason);
     }
-    if let Err(error) = result {
-        let key_stands =
-            scan.stopped.get() || (endpoint == Endpoint::Responses && scan.user_found.get());
-        if !key_stands {
-            return Err(if error.is_eof() && body.len() > window.len() {
-                NoKey::WindowExceeded
-            } else {
-                NoKey::InvalidJson
-            });
-        }
+    // After the first user message the key stands, whatever the bytes that follow.
+    if let Err(error) = result
+        && !state.stopped.get()
+        && !state.user_found.get()
+    {
+        return unknown(if error.is_eof() && body.len() > window.len() {
+            NoKey::WindowExceeded
+        } else {
+            NoKey::InvalidJson
+        });
     }
-    if !scan.user_found.get() {
-        return Err(NoKey::NoUserMessage);
+    if !state.user_found.get() {
+        return unknown(NoKey::NoUserMessage);
     }
-    Ok(ConversationKey::ck1(scan.digest(caller_account, model)))
+    Ck1Scan {
+        key: Ok(ConversationKey::ck1(state.digest(caller_account, model))),
+        turn: state.turn.get(),
+    }
 }
 
 /// One part of a message.
@@ -369,11 +456,12 @@ struct Entry<'de> {
 
 /// Scan state shared by the visitors. Interior mutability lets nested seeds record a decision
 /// and abort the whole parse with a sentinel error.
-struct Scan<'de> {
+struct ScanState<'de> {
     endpoint: Endpoint,
     outcome: Cell<Option<NoKey>>,
     stopped: Cell<bool>,
     user_found: Cell<bool>,
+    turn: Cell<Turn>,
     instructions: RefCell<Option<Cow<'de, str>>>,
     entries: RefCell<Vec<Entry<'de>>>,
     prompt: RefCell<Option<Cow<'de, str>>>,
@@ -381,13 +469,14 @@ struct Scan<'de> {
 
 const STOP: &str = "ck1 scan stopped";
 
-impl<'de> Scan<'de> {
+impl<'de> ScanState<'de> {
     fn new(endpoint: Endpoint) -> Self {
         Self {
             endpoint,
             outcome: Cell::new(None),
             stopped: Cell::new(false),
             user_found: Cell::new(false),
+            turn: Cell::new(Turn::Unknown),
             instructions: RefCell::new(None),
             entries: RefCell::new(Vec::new()),
             prompt: RefCell::new(None),
@@ -444,6 +533,67 @@ impl<'de> Scan<'de> {
             }
         }
         hasher.digest()
+    }
+}
+
+/// Skips any JSON value while letting `serde_json` validate it fully (strings, escapes, numbers,
+/// nesting), without allocating for unescaped strings. See the module docs on `IgnoredAny`.
+#[derive(Clone, Copy)]
+struct Skip;
+
+impl<'de> DeserializeSeed<'de> for Skip {
+    type Value = ();
+
+    fn deserialize<D: de::Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for Skip {
+    type Value = ();
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("any JSON value")
+    }
+
+    fn visit_bool<E: de::Error>(self, _: bool) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_i64<E: de::Error>(self, _: i64) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_u64<E: de::Error>(self, _: u64) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_f64<E: de::Error>(self, _: f64) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_str<E: de::Error>(self, _: &str) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_unit<E: de::Error>(self) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_none<E: de::Error>(self) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+        while seq.next_element_seed(Skip)?.is_some() {}
+        Ok(())
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        while map.next_key_seed(Skip)?.is_some() {
+            map.next_value_seed(Skip)?;
+        }
+        Ok(())
     }
 }
 
@@ -533,13 +683,13 @@ impl<'de> Visitor<'de> for AnyValue {
         Ok(Value::Other)
     }
 
-    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-        while seq.next_element::<IgnoredAny>()?.is_some() {}
+    fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
+        Skip.visit_seq(seq)?;
         Ok(Value::Other)
     }
 
-    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-        while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+    fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+        Skip.visit_map(map)?;
         Ok(Value::Other)
     }
 }
@@ -555,9 +705,31 @@ impl<'de> DeserializeSeed<'de> for AnyValue {
     }
 }
 
+/// Per-object "first occurrence wins" bookkeeping for the member names a visitor reads.
+struct Seen<const N: usize> {
+    names: [&'static str; N],
+    seen: [bool; N],
+}
+
+impl<const N: usize> Seen<N> {
+    const fn new(names: [&'static str; N]) -> Self {
+        Self {
+            names,
+            seen: [false; N],
+        }
+    }
+
+    /// The index of `name` if the spec reads it and this is its first occurrence; later
+    /// occurrences return `None` and are skipped by the caller.
+    fn first(&mut self, name: &str) -> Option<usize> {
+        let index = self.names.iter().position(|known| *known == name)?;
+        (!std::mem::replace(&mut self.seen[index], true)).then_some(index)
+    }
+}
+
 /// The top-level request object.
 struct TopLevel<'s, 'de> {
-    scan: &'s Scan<'de>,
+    scan: &'s ScanState<'de>,
 }
 
 impl<'de> DeserializeSeed<'de> for TopLevel<'_, 'de> {
@@ -577,48 +749,55 @@ impl<'de> Visitor<'de> for TopLevel<'_, 'de> {
 
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
         let scan = self.scan;
-        let mut seen_items = false;
-        let mut seen_instructions = false;
+        let names = match scan.endpoint {
+            Endpoint::ChatCompletions => ["messages", ""],
+            Endpoint::Responses => ["input", "instructions"],
+            Endpoint::Completions => ["prompt", ""],
+        };
+        let mut seen = Seen::new(names);
         while let Some(key) = map.next_key_seed(CowStr)? {
-            match (scan.endpoint, key.as_ref()) {
-                (Endpoint::ChatCompletions, "messages") => {
+            let member = if key.is_empty() {
+                None
+            } else {
+                seen.first(&key)
+            };
+            match (scan.endpoint, member) {
+                (Endpoint::ChatCompletions, Some(0)) => {
                     map.next_value_seed(Items { scan })?;
-                    // Items aborts at the first user message, so reaching here means none.
+                    // Items stops at the first user message, so reaching here means none.
                     return Err(scan.no_key(NoKey::NoUserMessage));
                 }
-                (Endpoint::Responses, "input") if !seen_items => {
-                    seen_items = true;
+                (Endpoint::Responses, Some(0)) => {
                     map.next_value_seed(ResponsesInput { scan })?;
+                    // ResponsesInput stops at the first user item or string input.
+                    return Err(scan.no_key(NoKey::NoUserMessage));
                 }
-                (Endpoint::Responses, "instructions") if !seen_instructions => {
-                    seen_instructions = true;
-                    match map.next_value_seed(AnyValue)? {
-                        Value::Str(text) => *scan.instructions.borrow_mut() = Some(text),
-                        Value::Null => {}
-                        Value::Other => return Err(scan.no_key(NoKey::UnsupportedContent)),
-                    }
-                }
-                (Endpoint::Responses, "previous_response_id" | "conversation") => {
-                    if !matches!(map.next_value_seed(AnyValue)?, Value::Null) {
-                        return Err(scan.no_key(NoKey::StatefulRequest));
-                    }
-                }
-                (Endpoint::Completions, "prompt") => {
+                (Endpoint::Responses, Some(1)) => match map.next_value_seed(AnyValue)? {
+                    Value::Str(text) => *scan.instructions.borrow_mut() = Some(text),
+                    Value::Null => {}
+                    Value::Other => return Err(scan.no_key(NoKey::UnsupportedContent)),
+                },
+                (Endpoint::Completions, Some(0)) => {
                     map.next_value_seed(Prompt { scan })?;
                     return Err(scan.finish());
                 }
-                _ => {
-                    map.next_value::<IgnoredAny>()?;
-                }
+                _ => map.next_value_seed(Skip)?,
             }
         }
         Ok(())
     }
 }
 
-/// Chat `messages` or Responses `input` array: entries up to the first user message.
+/// Chat `messages` or Responses `input` array: entries up to the first user message, then the
+/// turn probe.
 struct Items<'s, 'de> {
-    scan: &'s Scan<'de>,
+    scan: &'s ScanState<'de>,
+}
+
+impl<'s, 'de> Items<'s, 'de> {
+    fn unsupported<E: de::Error>(self) -> Result<(), E> {
+        Err(self.scan.no_key(NoKey::UnsupportedContent))
+    }
 }
 
 impl<'de> DeserializeSeed<'de> for Items<'_, 'de> {
@@ -643,12 +822,12 @@ impl<'de> Visitor<'de> for Items<'_, 'de> {
             scan.entries.borrow_mut().push(entry);
             if is_user {
                 scan.user_found.set(true);
-                if scan.endpoint != Endpoint::Responses {
-                    return Err(scan.finish());
+                // D-SG-12 (SRD SEL-15): one more element or the end of the array decides the
+                // turn. The probe aborts before parsing the element, so the scan stops here.
+                if seq.next_element_seed(TurnProbe { scan })?.is_none() {
+                    scan.turn.set(Turn::First);
                 }
-                // Responses: skip the rest of `input`, keep scanning the top level.
-                while seq.next_element::<IgnoredAny>()?.is_some() {}
-                return Ok(());
+                return Err(scan.finish());
             }
         }
         Ok(())
@@ -663,33 +842,48 @@ impl<'de> Visitor<'de> for Items<'_, 'de> {
     }
 
     fn visit_map<A: MapAccess<'de>>(self, _: A) -> Result<(), A::Error> {
-        Err(self.scan.no_key(NoKey::UnsupportedContent))
+        self.unsupported()
     }
 
     fn visit_str<E: de::Error>(self, _: &str) -> Result<(), E> {
-        Err(self.scan.no_key(NoKey::UnsupportedContent))
+        self.unsupported()
     }
 
     fn visit_bool<E: de::Error>(self, _: bool) -> Result<(), E> {
-        Err(self.scan.no_key(NoKey::UnsupportedContent))
+        self.unsupported()
     }
 
     fn visit_i64<E: de::Error>(self, _: i64) -> Result<(), E> {
-        Err(self.scan.no_key(NoKey::UnsupportedContent))
+        self.unsupported()
     }
 
     fn visit_u64<E: de::Error>(self, _: u64) -> Result<(), E> {
-        Err(self.scan.no_key(NoKey::UnsupportedContent))
+        self.unsupported()
     }
 
     fn visit_f64<E: de::Error>(self, _: f64) -> Result<(), E> {
-        Err(self.scan.no_key(NoKey::UnsupportedContent))
+        self.unsupported()
+    }
+}
+
+/// Called only when an element follows the first user message: marks the turn as continuing and
+/// aborts without reading the element.
+struct TurnProbe<'s, 'de> {
+    scan: &'s ScanState<'de>,
+}
+
+impl<'de> DeserializeSeed<'de> for TurnProbe<'_, 'de> {
+    type Value = ();
+
+    fn deserialize<D: de::Deserializer<'de>>(self, _: D) -> Result<(), D::Error> {
+        self.scan.turn.set(Turn::Continuing);
+        Err(self.scan.finish())
     }
 }
 
 /// Responses `input`: a string (one user message) or an array of items (see [`Items`]).
 struct ResponsesInput<'s, 'de> {
-    scan: &'s Scan<'de>,
+    scan: &'s ScanState<'de>,
 }
 
 impl<'de> DeserializeSeed<'de> for ResponsesInput<'_, 'de> {
@@ -710,7 +904,8 @@ impl<'de> ResponsesInput<'_, 'de> {
             parts: vec![Part::Text(text)],
         });
         self.scan.user_found.set(true);
-        Ok(())
+        self.scan.turn.set(Turn::First);
+        Err(self.scan.finish())
     }
 
     fn unsupported<E: de::Error>(self) -> Result<(), E> {
@@ -772,7 +967,13 @@ impl<'de> Visitor<'de> for ResponsesInput<'_, 'de> {
 
 /// One chat message or Responses input item.
 struct Message<'s, 'de> {
-    scan: &'s Scan<'de>,
+    scan: &'s ScanState<'de>,
+}
+
+impl<'s, 'de> Message<'s, 'de> {
+    fn unsupported<T, E: de::Error>(self) -> Result<T, E> {
+        Err(self.scan.no_key(NoKey::UnsupportedContent))
+    }
 }
 
 impl<'de> DeserializeSeed<'de> for Message<'_, 'de> {
@@ -795,31 +996,26 @@ impl<'de> Visitor<'de> for Message<'_, 'de> {
 
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
         let scan = self.scan;
+        let mut seen = Seen::new(["role", "type", "content", "tool_calls", "function_call"]);
         let mut role = None;
         let mut item_type = None;
         let mut parts = None;
         let mut tool_call = false;
         while let Some(key) = map.next_key_seed(CowStr)? {
-            match key.as_ref() {
-                "role" if role.is_none() => match map.next_value_seed(AnyValue)? {
+            match seen.first(&key) {
+                Some(0) => match map.next_value_seed(AnyValue)? {
                     Value::Str(value) => role = Some(value),
                     _ => return Err(scan.no_key(NoKey::UnsupportedContent)),
                 },
-                "type" if item_type.is_none() => match map.next_value_seed(AnyValue)? {
+                Some(1) => match map.next_value_seed(AnyValue)? {
                     Value::Str(value) => item_type = Some(value),
                     Value::Null => {}
                     Value::Other => return Err(scan.no_key(NoKey::UnsupportedContent)),
                 },
-                "content" if parts.is_none() => {
-                    parts = Some(map.next_value_seed(Content { scan })?);
-                }
-                "tool_calls" => tool_call |= map.next_value_seed(NonEmpty)?,
-                "function_call" => {
-                    tool_call |= !matches!(map.next_value_seed(AnyValue)?, Value::Null);
-                }
-                _ => {
-                    map.next_value::<IgnoredAny>()?;
-                }
+                Some(2) => parts = Some(map.next_value_seed(Content { scan })?),
+                Some(3) => tool_call |= map.next_value_seed(NonEmpty)?,
+                Some(4) => tool_call |= !matches!(map.next_value_seed(AnyValue)?, Value::Null),
+                _ => map.next_value_seed(Skip)?,
             }
         }
         if item_type.as_deref().is_some_and(|kind| kind != "message") {
@@ -844,31 +1040,31 @@ impl<'de> Visitor<'de> for Message<'_, 'de> {
     }
 
     fn visit_seq<A: SeqAccess<'de>>(self, _: A) -> Result<Self::Value, A::Error> {
-        Err(self.scan.no_key(NoKey::UnsupportedContent))
+        self.unsupported()
     }
 
     fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
-        Err(self.scan.no_key(NoKey::UnsupportedContent))
+        self.unsupported()
     }
 
     fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
-        Err(self.scan.no_key(NoKey::UnsupportedContent))
+        self.unsupported()
     }
 
     fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
-        Err(self.scan.no_key(NoKey::UnsupportedContent))
+        self.unsupported()
     }
 
     fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
-        Err(self.scan.no_key(NoKey::UnsupportedContent))
+        self.unsupported()
     }
 
     fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
-        Err(self.scan.no_key(NoKey::UnsupportedContent))
+        self.unsupported()
     }
 
     fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
-        Err(self.scan.no_key(NoKey::UnsupportedContent))
+        self.unsupported()
     }
 }
 
@@ -892,7 +1088,7 @@ impl<'de> Visitor<'de> for NonEmpty {
 
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<bool, A::Error> {
         let mut any = false;
-        while seq.next_element::<IgnoredAny>()?.is_some() {
+        while seq.next_element_seed(Skip)?.is_some() {
             any = true;
         }
         Ok(any)
@@ -906,8 +1102,8 @@ impl<'de> Visitor<'de> for NonEmpty {
         Ok(false)
     }
 
-    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<bool, A::Error> {
-        while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+    fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<bool, A::Error> {
+        Skip.visit_map(map)?;
         Ok(true)
     }
 
@@ -934,7 +1130,13 @@ impl<'de> Visitor<'de> for NonEmpty {
 
 /// A message's `content`: string, null, or an array of parts.
 struct Content<'s, 'de> {
-    scan: &'s Scan<'de>,
+    scan: &'s ScanState<'de>,
+}
+
+impl<'s, 'de> Content<'s, 'de> {
+    fn unsupported<E: de::Error>(self) -> Result<Vec<Part<'de>>, E> {
+        Err(self.scan.no_key(NoKey::UnsupportedContent))
+    }
 }
 
 impl<'de> DeserializeSeed<'de> for Content<'_, 'de> {
@@ -984,33 +1186,44 @@ impl<'de> Visitor<'de> for Content<'_, 'de> {
     }
 
     fn visit_map<A: MapAccess<'de>>(self, _: A) -> Result<Self::Value, A::Error> {
-        Err(self.scan.no_key(NoKey::UnsupportedContent))
+        self.unsupported()
     }
 
     fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
-        Err(self.scan.no_key(NoKey::UnsupportedContent))
+        self.unsupported()
     }
 
     fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
-        Err(self.scan.no_key(NoKey::UnsupportedContent))
+        self.unsupported()
     }
 
     fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
-        Err(self.scan.no_key(NoKey::UnsupportedContent))
+        self.unsupported()
     }
 
     fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
-        Err(self.scan.no_key(NoKey::UnsupportedContent))
+        self.unsupported()
     }
 }
-
-/// A media reference: a string, or the preferred string member of an object.
-struct MediaRef;
 
 /// Object members a media reference may come from, in order of preference.
 const MEDIA_REF_MEMBERS: [&str; 5] = ["url", "file_id", "file_url", "file_data", "data"];
 /// Index of `file_id` in [`MEDIA_REF_MEMBERS`].
 const FILE_ID_MEMBER: usize = 1;
+
+/// The preferred reference among the first occurrences of [`MEDIA_REF_MEMBERS`].
+fn preferred_reference<'de>(
+    found: &[Option<Cow<'de, str>>; MEDIA_REF_MEMBERS.len()],
+) -> Option<Cow<'de, str>> {
+    found
+        .iter()
+        .flatten()
+        .find(|value| !value.is_empty())
+        .cloned()
+}
+
+/// A media reference: a string, or the preferred string member of an object.
+struct MediaRef;
 
 impl<'de> DeserializeSeed<'de> for MediaRef {
     type Value = Option<Cow<'de, str>>;
@@ -1043,24 +1256,23 @@ impl<'de> Visitor<'de> for MediaRef {
     }
 
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut seen = Seen::new(MEDIA_REF_MEMBERS);
         let mut found: [Option<Cow<'de, str>>; MEDIA_REF_MEMBERS.len()] = Default::default();
         while let Some(key) = map.next_key_seed(CowStr)? {
-            match MEDIA_REF_MEMBERS.iter().position(|member| *member == key) {
-                Some(index) if found[index].is_none() => {
+            match seen.first(&key) {
+                Some(index) => {
                     if let Value::Str(value) = map.next_value_seed(AnyValue)? {
                         found[index] = Some(value);
                     }
                 }
-                _ => {
-                    map.next_value::<IgnoredAny>()?;
-                }
+                None => map.next_value_seed(Skip)?,
             }
         }
-        Ok(found.into_iter().flatten().find(|value| !value.is_empty()))
+        Ok(preferred_reference(&found))
     }
 
-    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-        while seq.next_element::<IgnoredAny>()?.is_some() {}
+    fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
+        Skip.visit_seq(seq)?;
         Ok(None)
     }
 
@@ -1091,7 +1303,7 @@ impl<'de> Visitor<'de> for MediaRef {
 
 /// One element of a content array.
 struct ContentPart<'s, 'de> {
-    scan: &'s Scan<'de>,
+    scan: &'s ScanState<'de>,
 }
 
 impl<'de> DeserializeSeed<'de> for ContentPart<'_, 'de> {
@@ -1105,6 +1317,10 @@ impl<'de> DeserializeSeed<'de> for ContentPart<'_, 'de> {
     }
 }
 
+/// Part members read as plain strings, then the members holding a media reference.
+const PART_TEXT_MEMBERS: [&str; 3] = ["type", "text", "refusal"];
+const PART_MEDIA_MEMBERS: [&str; 4] = ["image_url", "input_audio", "file", "video_url"];
+
 impl<'de> Visitor<'de> for ContentPart<'_, 'de> {
     type Value = Part<'de>;
 
@@ -1114,62 +1330,32 @@ impl<'de> Visitor<'de> for ContentPart<'_, 'de> {
 
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
         let scan = self.scan;
-        let mut part_type = None;
-        let mut text = None;
-        let mut refusal = None;
-        let mut image_url = None;
-        let mut input_audio = None;
-        let mut file = None;
-        let mut video_url = None;
+        let mut seen_text = Seen::new(PART_TEXT_MEMBERS);
+        let mut seen_media = Seen::new(PART_MEDIA_MEMBERS);
+        let mut seen_direct = Seen::new(MEDIA_REF_MEMBERS);
+        let mut text: [Option<Cow<'de, str>>; PART_TEXT_MEMBERS.len()] = Default::default();
+        let mut media: [Option<Cow<'de, str>>; PART_MEDIA_MEMBERS.len()] = Default::default();
         // Responses parts carry their reference as direct members.
         let mut direct: [Option<Cow<'de, str>>; MEDIA_REF_MEMBERS.len()] = Default::default();
         while let Some(key) = map.next_key_seed(CowStr)? {
-            let key = key.as_ref();
-            let slot = match key {
-                "type" => &mut part_type,
-                "text" => &mut text,
-                "refusal" => &mut refusal,
-                _ => {
-                    let media = match key {
-                        "image_url" => Some(&mut image_url),
-                        "input_audio" => Some(&mut input_audio),
-                        "file" => Some(&mut file),
-                        "video_url" => Some(&mut video_url),
-                        _ => None,
-                    };
-                    if let Some(media) = media.filter(|slot| slot.is_none()) {
-                        *media = map.next_value_seed(MediaRef)?;
-                    } else if let Some(index) = MEDIA_REF_MEMBERS
-                        .iter()
-                        .position(|member| *member == key)
-                        .filter(|index| direct[*index].is_none())
-                    {
-                        if let Value::Str(value) = map.next_value_seed(AnyValue)? {
-                            direct[index] = Some(value);
-                        }
-                    } else {
-                        map.next_value::<IgnoredAny>()?;
-                    }
-                    continue;
-                }
-            };
-            if slot.is_none() {
+            if let Some(index) = seen_text.first(&key) {
                 match map.next_value_seed(AnyValue)? {
-                    Value::Str(value) => *slot = Some(value),
+                    Value::Str(value) => text[index] = Some(value),
                     Value::Null => {}
                     Value::Other => return Err(scan.no_key(NoKey::UnsupportedContent)),
                 }
+            } else if let Some(index) = seen_media.first(&key) {
+                media[index] = map.next_value_seed(MediaRef)?;
+            } else if let Some(index) = seen_direct.first(&key) {
+                if let Value::Str(value) = map.next_value_seed(AnyValue)? {
+                    direct[index] = Some(value);
+                }
             } else {
-                map.next_value::<IgnoredAny>()?;
+                map.next_value_seed(Skip)?;
             }
         }
-        let direct_ref = || {
-            direct
-                .iter()
-                .flatten()
-                .find(|value| !value.is_empty())
-                .cloned()
-        };
+        let [part_type, text, refusal] = text;
+        let [image_url, input_audio, file, video_url] = media;
         let media = |kind: &'static str, reference: Option<Cow<'de, str>>| match reference {
             Some(reference) if !reference.is_empty() => Ok(Part::Media(kind, reference)),
             _ => Err(scan.no_key(NoKey::UnsupportedContent)),
@@ -1186,7 +1372,9 @@ impl<'de> Visitor<'de> for ContentPart<'_, 'de> {
                 image_url.or_else(|| direct[FILE_ID_MEMBER].clone()),
             ),
             Some("input_audio") => media("audio", input_audio),
-            Some("file" | "input_file") => media("file", file.or_else(direct_ref)),
+            Some("file" | "input_file") => {
+                media("file", file.or_else(|| preferred_reference(&direct)))
+            }
             Some("video_url") => media("video", video_url),
             _ => Err(scan.no_key(NoKey::UnsupportedContent)),
         }
@@ -1195,7 +1383,7 @@ impl<'de> Visitor<'de> for ContentPart<'_, 'de> {
 
 /// Completions `prompt`: a string, or an array of exactly one string.
 struct Prompt<'s, 'de> {
-    scan: &'s Scan<'de>,
+    scan: &'s ScanState<'de>,
 }
 
 impl<'de> DeserializeSeed<'de> for Prompt<'_, 'de> {
@@ -1244,16 +1432,16 @@ impl<'de> Visitor<'de> for PromptShape {
         let Some(first) = seq.next_element_seed(AnyValue)? else {
             return Ok(PromptValue::Unsupported);
         };
-        if seq.next_element::<IgnoredAny>()?.is_some() {
+        if seq.next_element_seed(Skip)?.is_some() {
             // Consume the rest so the parser stays consistent; the caller then aborts.
-            while seq.next_element::<IgnoredAny>()?.is_some() {}
+            while seq.next_element_seed(Skip)?.is_some() {}
             return Ok(PromptValue::Unsupported);
         }
         Ok(PromptValue::One(first))
     }
 
-    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-        while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+    fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+        Skip.visit_map(map)?;
         Ok(PromptValue::Unsupported)
     }
 
@@ -1395,42 +1583,57 @@ mod tests {
         assert_ne!(a, c);
     }
 
-    // D-SG-11: Responses instructions encode as a system entry, so equivalent first turns of
-    // chat and Responses get the same key.
+    // D-SG-11 (SRD SEL-15): instructions before input encode as a system entry, so the
+    // equivalent chat and Responses first turns share a key; instructions after input are not
+    // read, because the scan stops at the first user item.
     #[test]
-    fn responses_matches_equivalent_chat_and_reads_members_in_any_order() {
+    fn responses_reads_instructions_only_before_input() {
         let chat_key = chat(
             r#"{"messages":[{"role":"system","content":"Be brief."},{"role":"user","content":"Hello"}]}"#,
         );
-        let string_input =
-            responses(r#"{"input":"Hello","instructions":"Be brief.","store":false}"#);
-        let array_input = responses(
-            r#"{"instructions":"Be brief.","input":[{"type":"message","role":"user",
-                "content":[{"type":"input_text","text":"Hello"}]},
-                {"type":"function_call","name":"f","arguments":"{}","call_id":"c"}]}"#,
+        assert_eq!(
+            responses(r#"{"instructions":"Be brief.","input":"Hello","store":false}"#),
+            chat_key
         );
-        assert_eq!(string_input, chat_key);
-        assert_eq!(array_input, chat_key);
         assert_eq!(
             responses(
-                r#"{"input":"Hello","previous_response_id":null,"instructions":"Be brief."}"#
+                r#"{"instructions":"Be brief.","input":[{"type":"message","role":"user",
+                    "content":[{"type":"input_text","text":"Hello"}]},
+                    {"type":"function_call","name":"f","arguments":"{}","call_id":"c"}]}"#
             ),
             chat_key
         );
+        let user_only = responses(r#"{"input":"Hello"}"#);
+        assert_ne!(user_only, chat_key);
+        assert_eq!(
+            responses(r#"{"input":"Hello","instructions":"Be brief."}"#),
+            user_only
+        );
+        // Instructions after an input longer than the window: the same key on every turn.
+        let history = vec![r#"{"role":"assistant","content":"answer"}"#; 30_000].join(",");
+        let long = format!(
+            r#"{{"input":[{{"role":"user","content":"Hello"}},{history}],"instructions":"Be brief."}}"#
+        );
+        assert!(long.len() > PARSE_WINDOW_BYTES);
+        assert_eq!(responses(&long), user_only);
     }
 
+    // D-SG-11 (SRD SEL-15): previous_response_id and conversation get no special treatment.
     #[test]
-    fn responses_stateful_requests_have_no_key_wherever_the_member_is() {
+    fn responses_stateful_members_are_ignored() {
+        let plain = responses(r#"{"input":"And then?"}"#);
+        assert!(plain.is_ok());
         for body in [
-            r#"{"previous_response_id":"resp_1","input":"Hello"}"#,
-            r#"{"input":"Hello","previous_response_id":"resp_1"}"#,
-            r#"{"input":[{"role":"user","content":"Hello"}],"conversation":{"id":"conv_1"}}"#,
+            r#"{"previous_response_id":"resp_1","input":"And then?"}"#,
+            r#"{"input":"And then?","previous_response_id":"resp_1"}"#,
+            r#"{"conversation":{"id":"conv_1"},"input":[{"role":"user","content":"And then?"}]}"#,
         ] {
-            assert_eq!(responses(body), Err(NoKey::StatefulRequest), "{body}");
+            assert_eq!(responses(body), plain, "{body}");
         }
     }
 
-    // D-SG-11: after the first user item, the rest of a Responses body cannot remove the key.
+    // D-SG-11 (SRD SEL-15): after the first user item, the rest of a Responses body cannot
+    // change the key.
     #[test]
     fn responses_key_stands_when_body_turns_invalid_after_first_user_item() {
         let valid = responses(r#"{"input":[{"role":"user","content":"Hello"}],"store":true}"#);
@@ -1499,26 +1702,188 @@ mod tests {
             responses(r#"{"instructions":"S"}"#),
             Err(NoKey::NoUserMessage)
         );
+        assert_eq!(
+            responses(r#"{"instructions":["S"],"input":"x"}"#),
+            Err(NoKey::UnsupportedContent)
+        );
     }
 
-    // D-SG-11, D-PERF-01: the scan stops after the first user message; the 1 MB tail is invalid
-    // JSON and is never read.
+    // D-SG-31 (SRD SVC-04): only the first occurrence of a member counts, whatever its value.
+    #[test]
+    fn first_occurrence_of_a_member_wins() {
+        let plain =
+            chat(r#"{"messages":[{"role":"system","content":"S"},{"role":"user","content":"x"}]}"#);
+        // tool_calls: the first occurrence (empty) says no tool call.
+        assert_eq!(
+            chat(
+                r#"{"messages":[{"role":"system","tool_calls":[],"tool_calls":[1],"content":"S"},
+                    {"role":"user","content":"x"}]}"#
+            ),
+            plain
+        );
+        // role and content: later duplicates are skipped.
+        assert_eq!(
+            chat(
+                r#"{"messages":[{"role":"system","role":"user","content":"S","content":"T"},
+                    {"role":"user","content":"x"}]}"#
+            ),
+            plain
+        );
+        // A null first occurrence still wins: the part has no type.
+        assert_eq!(
+            chat(
+                r#"{"messages":[{"role":"user","content":[{"type":null,"type":"text","text":"x"}]}]}"#
+            ),
+            Err(NoKey::UnsupportedContent)
+        );
+        // A null first instructions means no instructions.
+        assert_eq!(
+            responses(r#"{"instructions":null,"instructions":"S","input":"x"}"#),
+            responses(r#"{"input":"x"}"#)
+        );
+        // The first messages array decides; a later one is never reached.
+        assert_eq!(
+            chat(
+                r#"{"messages":[{"role":"system","content":"S"}],"messages":[{"role":"user","content":"x"}]}"#
+            ),
+            Err(NoKey::NoUserMessage)
+        );
+    }
+
+    // D-SG-31 (SRD SVC-04): everything before the stop point is fully validated JSON.
+    #[test]
+    fn skipped_values_before_the_stop_are_validated() {
+        let user = r#""messages":[{"role":"user","content":"x"}]"#;
+        let keyed = chat(&format!("{{{user}}}"));
+        assert!(keyed.is_ok());
+        let mut invalid_utf8 = br#"{"tools":""#.to_vec();
+        invalid_utf8.push(0xff);
+        invalid_utf8.extend_from_slice(format!(r#"",{user}}}"#).as_bytes());
+        assert_eq!(
+            ck1(Endpoint::ChatCompletions, &invalid_utf8, ACCOUNT, MODEL),
+            Err(NoKey::InvalidJson)
+        );
+        assert_eq!(
+            chat(&format!(r#"{{"tools":"\ud800",{user}}}"#)),
+            Err(NoKey::InvalidJson)
+        );
+        assert_eq!(
+            chat(&format!(r#"{{"tools":01,{user}}}"#)),
+            Err(NoKey::InvalidJson)
+        );
+        // After the stop point nothing is read: invalid bytes there do not matter.
+        let mut after = format!(r#"{{{user},"tools":""#).into_bytes();
+        after.push(0xff);
+        assert_eq!(
+            ck1(Endpoint::ChatCompletions, &after, ACCOUNT, MODEL),
+            keyed
+        );
+        // JSON whitespace is space, tab, LF and CR only.
+        assert_eq!(chat(&format!(" \t\r\n{{{user}}}")), keyed);
+        assert_eq!(chat(&format!("\x0c{{{user}}}")), Err(NoKey::NotAnObject));
+    }
+
+    // D-SG-31 (SRD SVC-04): nesting is limited to 127 arrays or objects, top-level included.
+    #[test]
+    fn nesting_limit_is_127_levels() {
+        let nested = |levels: usize| {
+            format!(
+                r#"{{"tools":{}{},"messages":[{{"role":"user","content":"x"}}]}}"#,
+                "[".repeat(levels),
+                "]".repeat(levels)
+            )
+        };
+        // The top-level object is level 1, so 126 nested arrays reach the limit exactly.
+        assert!(chat(&nested(126)).is_ok());
+        assert_eq!(chat(&nested(127)), Err(NoKey::InvalidJson));
+        assert_eq!(chat(&nested(100_000)), Err(NoKey::InvalidJson));
+    }
+
+    // D-SG-12 (SRD SEL-15): the turn flag from the element after the first user message.
+    #[test]
+    fn turn_flag_tells_first_from_continuing_turns() {
+        let turn = |endpoint, body: &str| scan(endpoint, body.as_bytes(), ACCOUNT, MODEL).turn;
+        let chat_turn = |body: &str| turn(Endpoint::ChatCompletions, body);
+        assert_eq!(
+            chat_turn(
+                r#"{"messages":[{"role":"system","content":"S"},{"role":"user","content":"x"}]}"#
+            ),
+            Turn::First
+        );
+        assert_eq!(
+            chat_turn(r#"{"messages":[{"role":"user","content":"x"}, {"role":"assistant"#),
+            Turn::Continuing
+        );
+        // A few-shot prompt (assistant before the first user message) is a first turn.
+        assert_eq!(
+            chat_turn(
+                r#"{"messages":[{"role":"assistant","content":"a"},{"role":"user","content":"x"} ]}"#
+            ),
+            Turn::First
+        );
+        assert_eq!(
+            chat_turn(r#"{"messages":[{"role":"user","content":"x"} garbage"#),
+            Turn::Unknown
+        );
+        assert_eq!(chat_turn(r#"{"messages":[]}"#), Turn::Unknown);
+        let responses_turn = |body: &str| turn(Endpoint::Responses, body);
+        assert_eq!(responses_turn(r#"{"input":"x"}"#), Turn::First);
+        assert_eq!(
+            responses_turn(r#"{"input":[{"role":"user","content":"x"}]}"#),
+            Turn::First
+        );
+        assert_eq!(
+            responses_turn(r#"{"input":[{"role":"user","content":"x"},{"type":"function_call"}]}"#),
+            Turn::Continuing
+        );
+        assert_eq!(
+            turn(Endpoint::Completions, r#"{"prompt":"x"}"#),
+            Turn::Unknown
+        );
+        // The turn never changes the key.
+        let first = scan(
+            Endpoint::ChatCompletions,
+            br#"{"messages":[{"role":"user","content":"x"}]}"#,
+            ACCOUNT,
+            MODEL,
+        );
+        let later = scan(
+            Endpoint::ChatCompletions,
+            br#"{"messages":[{"role":"user","content":"x"},{"role":"assistant","content":"y"}]}"#,
+            ACCOUNT,
+            MODEL,
+        );
+        assert_eq!(first.key, later.key);
+        assert_eq!((first.turn, later.turn), (Turn::First, Turn::Continuing));
+    }
+
+    // D-SG-11, D-PERF-01 (SRD SEL-15, PER-01): the scan stops after the first user message; the
+    // 1 MB tail is invalid JSON and is never read.
     #[test]
     fn scan_stops_after_first_user_message_in_1mb_body() {
         let head =
             r#"{"messages":[{"role":"system","content":"S"},{"role":"user","content":"Q1"},"#;
         let mut body = head.as_bytes().to_vec();
         body.resize(1024 * 1024, b'!');
-        let key = ck1(Endpoint::ChatCompletions, &body, ACCOUNT, MODEL);
+        let result = scan(Endpoint::ChatCompletions, &body, ACCOUNT, MODEL);
         assert_eq!(
-            key,
+            result.key,
             chat(
                 r#"{"messages":[{"role":"system","content":"S"},{"role":"user","content":"Q1"}]}"#
             )
         );
+        assert_eq!(result.turn, Turn::Continuing);
+        // The same for Responses, which used to scan to the end of the window.
+        let head = r#"{"input":[{"role":"user","content":"Q1"},"#;
+        let mut body = head.as_bytes().to_vec();
+        body.resize(1024 * 1024, b'!');
+        assert_eq!(
+            ck1(Endpoint::Responses, &body, ACCOUNT, MODEL),
+            responses(r#"{"input":"Q1"}"#)
+        );
     }
 
-    // D-SG-11: the parse window is 256 KiB, cut on bytes.
+    // D-SG-11 (SRD SEL-15): the parse window is 256 KiB, cut on bytes.
     #[test]
     fn first_user_message_beyond_window_has_no_key() {
         let tools = format!(r#"{{"tools":"{}","#, "t".repeat(PARSE_WINDOW_BYTES));
@@ -1599,22 +1964,46 @@ mod tests {
         let tool = r#"{"type":"function","function":{"name":"lookup","description":"Look up a record by id and return its fields","parameters":{"type":"object","properties":{"id":{"type":"string"}}}}}"#;
         let tools = vec![tool; 200].join(",");
         let history = vec![r#"{"role":"assistant","content":"Some earlier answer text that is moderately long."},{"role":"user","content":"Another follow-up question."}"#; 4000].join(",");
-        let typical = format!(
+        let chat_messages_first = format!(
             r#"{{"model":"m","messages":[{{"role":"system","content":"You are a helpful assistant."}},{{"role":"user","content":"Summarize the report."}},{history}],"tools":[{tools}],"stream":true}}"#
         );
-        let tools_first = format!(
+        let chat_tools_first = format!(
             r#"{{"model":"m","tools":[{tools}],"messages":[{{"role":"system","content":"You are a helpful assistant."}},{{"role":"user","content":"Summarize the report."}},{history}],"stream":true}}"#
         );
-        for (name, body) in [("messages first", &typical), ("tools first", &tools_first)] {
+        // A stateless agent loop: the growing input of function calls and outputs, token-dense
+        // numbers, then instructions and tools, in openai-python's member order.
+        let call = r#"{"type":"function_call","call_id":"call_0001","name":"lookup","arguments":"{\"ids\":[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16]}"},{"type":"function_call_output","call_id":"call_0001","output":"[0.125,0.25,0.375,0.5,0.625,0.75,0.875,1.0,1.125,1.25,1.375,1.5,1.625,1.75,1.875,2.0]"}"#;
+        let calls = vec![call; 3500].join(",");
+        let responses_token_dense = format!(
+            r#"{{"input":[{{"role":"user","content":[{{"type":"input_text","text":"Reconcile the ledger."}}]}},{calls}],"instructions":"You are a careful accountant.","model":"m","stream":true,"tools":[{tools}]}}"#
+        );
+        for (name, endpoint, body) in [
+            (
+                "chat, messages first",
+                Endpoint::ChatCompletions,
+                &chat_messages_first,
+            ),
+            (
+                "chat, tools first",
+                Endpoint::ChatCompletions,
+                &chat_tools_first,
+            ),
+            (
+                "responses, token-dense",
+                Endpoint::Responses,
+                &responses_token_dense,
+            ),
+        ] {
             let iterations = 2000;
             let start = Instant::now();
             for _ in 0..iterations {
-                std::hint::black_box(ck1(
-                    Endpoint::ChatCompletions,
+                std::hint::black_box(scan(
+                    endpoint,
                     std::hint::black_box(body.as_bytes()),
                     ACCOUNT,
                     MODEL,
                 ))
+                .key
                 .unwrap();
             }
             let per_call = start.elapsed() / iterations;

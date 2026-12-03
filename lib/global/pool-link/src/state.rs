@@ -11,14 +11,32 @@
 //! Implements:
 //! - SDD 3.6, D-PRL-08 (SRD PRL-03, PRL-07, SEL-04, BKD-04): [`PoolShare`], one pool proxy
 //!   replica's share of one model's state: status, admission state, and the Stargate
-//!   `ModelStats` fields 1 to 18 with the same names and meanings, each group with its observation
-//!   time. Every value is an `Option`: `None` means unknown, never zero (SRD SEL-04).
-//! - SDD 3.6, D-PRL-03 (SRD PRL-03): the content of `stateUpdate` (per-model status, ModelStats
-//!   fields, admission state, observation times); the wire encoding is in `wire`.
+//!   `ModelStats` fields 1 to 18 with the same names and meanings, each value an `Option`: `None`
+//!   means unknown, never zero (SRD SEL-04).
+//! - SDD 3.6, D-PRL-03 (SRD PRL-03): the content of `stateUpdate`. [`PoolShare`] maps field for
+//!   field onto the wire's [`ModelState`] ([`From`] both ways), so the control-stream encoding is
+//!   a direct mapping.
 //! - SDD 3.6, D-PRL-05 (SRD PRL-07): load comes from the proxy's own accounting; engine metrics
 //!   are optional additions in the same type.
 //!
-//! Conversions, written once:
+//! # One type system with the wire
+//!
+//! The enums [`ModelStatus`] and [`Admission`] and the stats struct [`ModelStats`] are the wire
+//! module's (`crate::wire::control`), re-exported here; there is one definition of each.
+//! Freshness follows the wire too. A share carries two observation times, both taken by the pool
+//! proxy:
+//!
+//! - `state_observed_at_unix_ms`: when status and admission were observed;
+//! - `stats_observed_at_unix_ms`: when the proxy collected the stats. This governs their
+//!   freshness (D-SG-07).
+//!
+//! `ModelStats::stats_observed_at_unix_ms` (field 15) is the engine's own observation time, copied
+//! from the protobuf and informational only. KV fields and queue-time estimates have no separate
+//! time: they belong to the stats group and share its collection time.
+//!
+//! # Conversions, written once
+//!
+//! - The wire's [`ModelState`]: `From<PoolShare>` and `From<ModelState>`.
 //! - [`LegacyModelStats`], a plain struct with exactly the protobuf `ModelStats` field types
 //!   (nvcf `stargate.proto`), so nvcf maps its generated protobuf type in one place without
 //!   pool-link depending on nvcf: [`PoolShare::from_legacy`] and [`PoolShare::to_legacy`].
@@ -30,7 +48,7 @@
 //! | # | Field | From `FrontendLoadFrame` |
 //! |---|---|---|
 //! | 1 | `last_mean_input_tps` | `None`: the frame has token totals, not prefill throughput |
-//! | 2 | `output_tps` | Growth of `totals.output_tokens` over the time since the previous frame of the same frontend incarnation; `None` without one |
+//! | 2 | `output_tps` | Growth of `totals.output_tokens` over the monotonic time since the previous frame of the same frontend incarnation, at least 1 s apart; `None` without one, or if the total went backwards |
 //! | 3 | `queue_size` | `gauges.requests_awaiting_first_token` (same meaning as Pylon: includes prefilling requests) |
 //! | 4 | `queued_input_size` | `gauges.awaiting_first_token_input_tokens` |
 //! | 5 | `max_output_tps` | `None` |
@@ -41,145 +59,78 @@
 //! | 12 | `queue_time_estimate_ms_by_priority` | `None` |
 //! | 13 | `input_processing_queries` | `gauges.requests_awaiting_first_token` (the frontend cannot tell queued from prefilling) |
 //! | 14 | `output_generation_queries` | `gauges.requests_generating` |
-//! | 15 | `stats_observed_at_unix_ms` | The caller's observation time of the frame |
+//! | 15 | `stats_observed_at_unix_ms` | `None`: there is no separate engine time; the frame's collection time is the share's `stats_observed_at_unix_ms` |
 //! | 16 | `stats_capabilities` | `None` |
 //! | 17 | `stats_sources` | `["frontend_load"]` |
 //! | 18 | `max_input_tps` | `None` |
 //!
-//! Status comes from `is_serving_ready && model.is_ready` and the caller's draining flag; the
-//! admission state is not in the frame and stays `None` (the relay role sets it from its own
-//! admission, D-PXY-03).
+//! Status is `Inactive` when the frontend or the model is not ready, else `Draining` when the
+//! frontend drains, else `Active`. The admission state is not in the frame and stays `None` (the
+//! relay role sets it from its own admission, D-PXY-03).
 //!
 //! Design note (D-PRL-08): the SDD lists "queued" and "awaiting first token" as separate counters.
 //! Neither Pylon's `ModelStats` nor the Dynamo frontend distinguishes them today (`queue_size`
-//! already includes prefilling requests), so this type keeps the ModelStats fields only and adds
-//! no separate queued counter; one can be added with its own field number when a proxy measures it.
+//! already includes prefilling requests), so this type keeps the ModelStats fields only.
+//!
+//! Design note (D-PRL-08): a sidecar built before `ModelStats` fields 13 and 14 existed sends 0 for
+//! both while requests run. [`PoolShare::from_legacy`] reads them as real zeros, as Stargate does
+//! today; the field docs of `stargate.proto` give no "not reported" value for them.
 
-use std::collections::BTreeMap;
+use std::time::Duration;
 
-/// Readiness of a model on a pool proxy replica (SRD PRL-03).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum ModelStatus {
-    /// Ready and accepting new work.
-    Active,
-    /// Not ready (engine down, model not loaded, or not yet connected).
-    Inactive,
-    /// Finishing accepted work; accepts no new conversations (D-PXY-06).
-    Draining,
-}
-
-impl ModelStatus {
-    /// Stable wire string.
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Active => "active",
-            Self::Inactive => "inactive",
-            Self::Draining => "draining",
-        }
-    }
-}
-
-/// The pool-published coarse admission state (D-SG-12, research D6 section 3).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum AdmissionState {
-    /// Accepts new conversations and continuing turns.
-    Open,
-    /// Accepts continuing turns only; new conversations go elsewhere.
-    NewFull,
-    /// Accepts nothing new.
-    HardFull,
-}
-
-impl AdmissionState {
-    /// Stable wire string.
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Open => "open",
-            Self::NewFull => "new_full",
-            Self::HardFull => "hard_full",
-        }
-    }
-}
-
-/// Load counters and rates: `ModelStats` fields 1-5, 9-11 and 13-18, same names and meanings.
-///
-/// The group's observation time is field 15, `stats_observed_at_unix_ms`.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct LoadStats {
-    /// 1. Sticky last valid mean input (prefill) tokens per second. Valid means > 0 and finite.
-    pub last_mean_input_tps: Option<f64>,
-    /// 2. Output tokens per second.
-    pub output_tps: Option<f64>,
-    /// 3. Live requests that have not produced first output yet (includes prefilling ones).
-    pub queue_size: Option<u64>,
-    /// 4. Prompt tokens of the requests counted in `queue_size`.
-    pub queued_input_size: Option<u64>,
-    /// 5. Maximum observed output tokens per second (fallback routing capacity).
-    pub max_output_tps: Option<f64>,
-    /// 9. Requests in flight.
-    pub num_running_queries: Option<u64>,
-    /// 10. Scheduler concurrency capacity.
-    pub max_engine_concurrency: Option<u64>,
-    /// 11. Prompt tokens of every request in flight.
-    pub total_query_input_size: Option<u64>,
-    /// 13. Live requests still in input/prefill processing.
-    pub input_processing_queries: Option<u64>,
-    /// 14. Live requests in output/decode generation.
-    pub output_generation_queries: Option<u64>,
-    /// 15. When these values were observed, Unix milliseconds.
-    pub stats_observed_at_unix_ms: Option<u64>,
-    /// 16. Sticky capability labels of the stat surfaces observed.
-    pub stats_capabilities: Option<Vec<String>>,
-    /// 17. Sticky source labels of the stat observations seen.
-    pub stats_sources: Option<Vec<String>>,
-    /// 18. Greatest max-eligible `last_mean_input_tps` of the current model generation.
-    pub max_input_tps: Option<f64>,
-}
-
-/// Shared engine KV state: `ModelStats` fields 6-8, with its own observation time.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct KvStats {
-    /// 6. KV cache capacity in tokens.
-    pub kv_cache_capacity_tokens: Option<u64>,
-    /// 7. KV cache tokens in use.
-    pub kv_cache_used_tokens: Option<u64>,
-    /// 8. KV cache tokens free.
-    pub kv_cache_free_tokens: Option<u64>,
-    /// When the KV values were observed, Unix milliseconds.
-    pub observed_at_unix_ms: Option<u64>,
-}
-
-/// Queue-time estimates: `ModelStats` field 12, with its own observation time.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct QueueEstimates {
-    /// 12. Estimated queue time in milliseconds, by request priority rank.
-    pub queue_time_estimate_ms_by_priority: Option<BTreeMap<u32, u64>>,
-    /// When the estimates were observed, Unix milliseconds.
-    pub observed_at_unix_ms: Option<u64>,
-}
+pub use crate::wire::control::{Admission, ModelState, ModelStats, ModelStatus};
 
 // D-PRL-08 (SRD PRL-03, PRL-07, SEL-04, BKD-04): the one pool state type; absent means unknown.
 /// One pool proxy replica's share of one model's state.
 ///
 /// Stargate sums shares across a pool's replicas (D-PRL-04, D-SG-07). Every value is optional:
-/// `None` is unknown and must never be read as zero (SRD SEL-04). Each group carries its own
-/// observation time, so a stale group can be dropped without dropping the others.
+/// `None` is unknown and must never be read as zero (SRD SEL-04).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PoolShare {
-    /// The model name as the pool serves it.
+    /// The model name as the pool announced it.
     pub model: String,
-    /// Readiness.
+    /// Serving status.
     pub status: Option<ModelStatus>,
     /// Coarse admission state.
-    pub admission: Option<AdmissionState>,
-    /// When `status` and `admission` were observed, Unix milliseconds.
-    pub readiness_observed_at_unix_ms: Option<u64>,
-    /// Load counters and rates.
-    pub load: LoadStats,
-    /// Engine KV state.
-    pub kv: KvStats,
-    /// Engine queue-time estimates.
-    pub queue: QueueEstimates,
+    pub admission: Option<Admission>,
+    /// When the proxy observed `status` and `admission`, Unix milliseconds; `None`: the reader
+    /// uses the time it received them.
+    pub state_observed_at_unix_ms: Option<u64>,
+    /// `ModelStats` fields 1-18. All `None` when no stats are known.
+    pub stats: ModelStats,
+    /// When the proxy collected `stats`, Unix milliseconds; governs their freshness. `None`: the
+    /// reader uses the time it received them.
+    pub stats_observed_at_unix_ms: Option<u64>,
+}
+
+// D-PRL-08 (SRD PRL-03): PoolShare -> wire ModelState, a direct field mapping.
+impl From<PoolShare> for ModelState {
+    /// Stats with every field unknown are sent as no stats.
+    fn from(share: PoolShare) -> Self {
+        Self {
+            model: share.model,
+            status: share.status,
+            admission: share.admission,
+            state_observed_at_unix_ms: share.state_observed_at_unix_ms,
+            stats: (share.stats != ModelStats::default()).then_some(share.stats),
+            stats_observed_at_unix_ms: share.stats_observed_at_unix_ms,
+        }
+    }
+}
+
+// D-PRL-08 (SRD PRL-03): wire ModelState -> PoolShare, a direct field mapping.
+impl From<ModelState> for PoolShare {
+    /// No stats become stats with every field unknown.
+    fn from(state: ModelState) -> Self {
+        Self {
+            model: state.model,
+            status: state.status,
+            admission: state.admission,
+            state_observed_at_unix_ms: state.state_observed_at_unix_ms,
+            stats: state.stats.unwrap_or_default(),
+            stats_observed_at_unix_ms: state.stats_observed_at_unix_ms,
+        }
+    }
 }
 
 /// Stargate's `ModelStats` with exactly its protobuf field types (nvcf `stargate.proto`,
@@ -201,7 +152,7 @@ pub struct LegacyModelStats {
     pub num_running_queries: u64,
     pub max_engine_concurrency: u64,
     pub total_query_input_size: u64,
-    pub queue_time_estimate_ms_by_priority: BTreeMap<u32, u64>,
+    pub queue_time_estimate_ms_by_priority: std::collections::BTreeMap<u32, u64>,
     pub input_processing_queries: u64,
     pub output_generation_queries: u64,
     pub stats_observed_at_unix_ms: u64,
@@ -227,8 +178,14 @@ fn non_zero(value: u64) -> Option<u64> {
     (value != 0).then_some(value)
 }
 
-fn valid_rate(value: f64) -> Option<f64> {
-    (value > 0.0 && value.is_finite()).then_some(value)
+/// A rate that may be zero (an idle pool): finite and not negative.
+fn rate(value: f64) -> Option<f64> {
+    (value.is_finite() && value >= 0.0).then_some(value)
+}
+
+/// A rate where zero means "not reported": finite and positive.
+fn positive_rate(value: f64) -> Option<f64> {
+    (value.is_finite() && value > 0.0).then_some(value)
 }
 
 fn non_empty<T>(values: Vec<T>) -> Option<Vec<T>> {
@@ -247,18 +204,19 @@ impl PoolShare {
     // D-PRL-08 (SRD SEL-04): the one place that decides which legacy zeros mean "not reported".
     /// Convert a legacy `ModelStats` (Stargate, for PSA-13 sidecars).
     ///
-    /// Zeros read as unknown, following the proto comments and Pylon's producers:
-    /// `last_mean_input_tps` and `max_output_tps` (0 is not a valid rate), `max_engine_concurrency`
-    /// ("0 means the backend did not report"), `stats_observed_at_unix_ms` ("0 means the backend
-    /// did not report freshness"), the KV group when `kv_cache_capacity_tokens` is 0, an empty
-    /// queue-estimate map and empty label lists. Every other zero is a real zero (an idle pool).
-    /// The legacy status has no draining value and no admission state; `Unknown` maps to `None`.
+    /// Read as unknown: `last_mean_input_tps`, `max_output_tps` and `max_input_tps` unless
+    /// positive and finite (0 is not a valid rate), `output_tps` unless finite and not negative,
+    /// `max_engine_concurrency` 0 ("0 means the backend did not report"),
+    /// `stats_observed_at_unix_ms` 0 ("0 means the backend did not report freshness"), the KV
+    /// fields when `kv_cache_capacity_tokens` is 0, an empty queue-estimate map and empty label
+    /// lists. Every other zero is a real zero (an idle pool). Field 15 stays the engine's time;
+    /// both proxy observation times are `None` (the reader uses its receipt time). The legacy
+    /// status has no draining value and no admission state; `Unknown` maps to `None`.
     pub fn from_legacy(
         model: impl Into<String>,
         status: LegacyStatus,
         stats: LegacyModelStats,
     ) -> Self {
-        let observed_at = non_zero(stats.stats_observed_at_unix_ms);
         let kv_known = stats.kv_cache_capacity_tokens != 0;
         Self {
             model: model.into(),
@@ -268,38 +226,31 @@ impl PoolShare {
                 LegacyStatus::Inactive => Some(ModelStatus::Inactive),
             },
             admission: None,
-            readiness_observed_at_unix_ms: observed_at,
-            load: LoadStats {
-                last_mean_input_tps: valid_rate(stats.last_mean_input_tps),
-                output_tps: stats.output_tps.is_finite().then_some(stats.output_tps),
+            state_observed_at_unix_ms: None,
+            stats: ModelStats {
+                last_mean_input_tps: positive_rate(stats.last_mean_input_tps),
+                output_tps: rate(stats.output_tps),
                 queue_size: Some(stats.queue_size),
                 queued_input_size: Some(stats.queued_input_size),
-                max_output_tps: valid_rate(stats.max_output_tps),
-                num_running_queries: Some(stats.num_running_queries),
-                max_engine_concurrency: non_zero(stats.max_engine_concurrency),
-                total_query_input_size: Some(stats.total_query_input_size),
-                input_processing_queries: Some(stats.input_processing_queries),
-                output_generation_queries: Some(stats.output_generation_queries),
-                stats_observed_at_unix_ms: observed_at,
-                stats_capabilities: non_empty(stats.stats_capabilities),
-                stats_sources: non_empty(stats.stats_sources),
-                max_input_tps: stats.max_input_tps,
-            },
-            kv: KvStats {
+                max_output_tps: positive_rate(stats.max_output_tps),
                 kv_cache_capacity_tokens: kv_known.then_some(stats.kv_cache_capacity_tokens),
                 kv_cache_used_tokens: kv_known.then_some(stats.kv_cache_used_tokens),
                 kv_cache_free_tokens: kv_known.then_some(stats.kv_cache_free_tokens),
-                observed_at_unix_ms: kv_known.then_some(observed_at).flatten(),
-            },
-            queue: QueueEstimates {
-                observed_at_unix_ms: (!stats.queue_time_estimate_ms_by_priority.is_empty())
-                    .then_some(observed_at)
-                    .flatten(),
+                num_running_queries: Some(stats.num_running_queries),
+                max_engine_concurrency: non_zero(stats.max_engine_concurrency),
+                total_query_input_size: Some(stats.total_query_input_size),
                 queue_time_estimate_ms_by_priority: (!stats
                     .queue_time_estimate_ms_by_priority
                     .is_empty())
                 .then_some(stats.queue_time_estimate_ms_by_priority),
+                input_processing_queries: Some(stats.input_processing_queries),
+                output_generation_queries: Some(stats.output_generation_queries),
+                stats_observed_at_unix_ms: non_zero(stats.stats_observed_at_unix_ms),
+                stats_capabilities: non_empty(stats.stats_capabilities),
+                stats_sources: non_empty(stats.stats_sources),
+                max_input_tps: stats.max_input_tps.and_then(positive_rate),
             },
+            stats_observed_at_unix_ms: None,
         }
     }
 
@@ -315,77 +266,84 @@ impl PoolShare {
             Some(ModelStatus::Active) => LegacyStatus::Active,
             Some(ModelStatus::Inactive | ModelStatus::Draining) => LegacyStatus::Inactive,
         };
-        let load = &self.load;
-        let stats = LegacyModelStats {
-            last_mean_input_tps: load.last_mean_input_tps.unwrap_or_default(),
-            output_tps: load.output_tps.unwrap_or_default(),
-            queue_size: load.queue_size.unwrap_or_default(),
-            queued_input_size: load.queued_input_size.unwrap_or_default(),
-            max_output_tps: load.max_output_tps.unwrap_or_default(),
-            kv_cache_capacity_tokens: self.kv.kv_cache_capacity_tokens.unwrap_or_default(),
-            kv_cache_used_tokens: self.kv.kv_cache_used_tokens.unwrap_or_default(),
-            kv_cache_free_tokens: self.kv.kv_cache_free_tokens.unwrap_or_default(),
-            num_running_queries: load.num_running_queries.unwrap_or_default(),
-            max_engine_concurrency: load.max_engine_concurrency.unwrap_or_default(),
-            total_query_input_size: load.total_query_input_size.unwrap_or_default(),
-            queue_time_estimate_ms_by_priority: self
-                .queue
+        let stats = &self.stats;
+        let legacy = LegacyModelStats {
+            last_mean_input_tps: stats.last_mean_input_tps.unwrap_or_default(),
+            output_tps: stats.output_tps.unwrap_or_default(),
+            queue_size: stats.queue_size.unwrap_or_default(),
+            queued_input_size: stats.queued_input_size.unwrap_or_default(),
+            max_output_tps: stats.max_output_tps.unwrap_or_default(),
+            kv_cache_capacity_tokens: stats.kv_cache_capacity_tokens.unwrap_or_default(),
+            kv_cache_used_tokens: stats.kv_cache_used_tokens.unwrap_or_default(),
+            kv_cache_free_tokens: stats.kv_cache_free_tokens.unwrap_or_default(),
+            num_running_queries: stats.num_running_queries.unwrap_or_default(),
+            max_engine_concurrency: stats.max_engine_concurrency.unwrap_or_default(),
+            total_query_input_size: stats.total_query_input_size.unwrap_or_default(),
+            queue_time_estimate_ms_by_priority: stats
                 .queue_time_estimate_ms_by_priority
                 .clone()
                 .unwrap_or_default(),
-            input_processing_queries: load.input_processing_queries.unwrap_or_default(),
-            output_generation_queries: load.output_generation_queries.unwrap_or_default(),
-            stats_observed_at_unix_ms: load.stats_observed_at_unix_ms.unwrap_or_default(),
-            stats_capabilities: load.stats_capabilities.clone().unwrap_or_default(),
-            stats_sources: load.stats_sources.clone().unwrap_or_default(),
-            max_input_tps: load.max_input_tps,
+            input_processing_queries: stats.input_processing_queries.unwrap_or_default(),
+            output_generation_queries: stats.output_generation_queries.unwrap_or_default(),
+            stats_observed_at_unix_ms: stats.stats_observed_at_unix_ms.unwrap_or_default(),
+            stats_capabilities: stats.stats_capabilities.clone().unwrap_or_default(),
+            stats_sources: stats.stats_sources.clone().unwrap_or_default(),
+            max_input_tps: stats.max_input_tps,
         };
-        (status, stats)
+        (status, legacy)
     }
 }
 
 /// Source label for shares built from the Dynamo frontend's load frame.
 pub const FRONTEND_LOAD_SOURCE: &str = "frontend_load";
 
+/// Shortest interval over which an output rate is computed from two load frames. Shorter
+/// intervals (the relay coalesces state to 10 ms) give spiky rates, so they yield `None`.
+pub const MIN_RATE_INTERVAL: Duration = Duration::from_secs(1);
+
 #[cfg(feature = "dynamo")]
-pub use dynamo_conversion::{FrontendLoadObservation, pool_shares_from_frontend_load};
+pub use dynamo_conversion::{PreviousFrontendLoad, pool_shares_from_frontend_load};
 
 #[cfg(feature = "dynamo")]
 mod dynamo_conversion {
+    use std::time::Duration;
+
     use dynamo_metrics::load::{FrontendLoadFrame, FrontendModelLoad};
 
-    use super::{FRONTEND_LOAD_SOURCE, LoadStats, ModelStatus, PoolShare};
+    use super::{FRONTEND_LOAD_SOURCE, MIN_RATE_INTERVAL, ModelStats, ModelStatus, PoolShare};
 
-    /// A `FrontendLoadFrame` together with when it was observed.
+    /// The relay role's previous frame, for rates.
     #[derive(Clone, Copy, Debug)]
-    pub struct FrontendLoadObservation<'a> {
-        /// The frame, from `Metrics::frontend_load`.
+    pub struct PreviousFrontendLoad<'a> {
+        /// The previous frame.
         pub frame: &'a FrontendLoadFrame,
-        /// When the relay role read it, Unix milliseconds.
-        pub observed_at_unix_ms: u64,
+        /// Monotonic time since it was read (for example `Instant::elapsed`); a wall-clock step
+        /// cannot distort a rate.
+        pub elapsed: Duration,
     }
 
     // D-PRL-08 (SRD PRL-07, SEL-04): FrontendLoadFrame -> PoolShare, unknown fields stay None.
     /// Convert the Dynamo frontend's load frame into one [`PoolShare`] per model.
     ///
-    /// `draining` is the frontend's own state (`ServiceStage::Draining`), which the frame does not
-    /// carry. `previous` is the relay role's previous observation; when it is from the same
-    /// frontend instance and incarnation and older, `output_tps` is the growth of
-    /// `totals.output_tokens` divided by the elapsed time. Otherwise `output_tps` is `None`. The
-    /// module docs list which `ModelStats` fields this fills. Only the relay role calls this
-    /// (D-PXY-13); the existing `frontend_load` publisher is untouched.
+    /// `collected_at_unix_ms` is when the relay role read the frame (the share's state and stats
+    /// observation times). `draining` is the frontend's own state (`ServiceStage::Draining`),
+    /// which the frame does not carry. `previous` gives `output_tps` when it is from the same
+    /// frontend instance and incarnation, at least [`MIN_RATE_INTERVAL`] old, and the model's
+    /// output total did not go backwards; otherwise `output_tps` is `None`. The module docs list
+    /// which `ModelStats` fields this fills. Only the relay role calls this (D-PXY-13); the
+    /// existing `frontend_load` publisher is untouched.
     pub fn pool_shares_from_frontend_load(
-        current: FrontendLoadObservation<'_>,
+        frame: &FrontendLoadFrame,
+        collected_at_unix_ms: u64,
         draining: bool,
-        previous: Option<FrontendLoadObservation<'_>>,
+        previous: Option<PreviousFrontendLoad<'_>>,
     ) -> Vec<PoolShare> {
         let comparable = previous.filter(|previous| {
-            previous.frame.frontend_instance_id == current.frame.frontend_instance_id
-                && previous.frame.incarnation == current.frame.incarnation
-                && previous.observed_at_unix_ms < current.observed_at_unix_ms
+            previous.frame.frontend_instance_id == frame.frontend_instance_id
+                && previous.frame.incarnation == frame.incarnation
+                && previous.elapsed >= MIN_RATE_INTERVAL
         });
-        current
-            .frame
+        frame
             .models
             .iter()
             .map(|model| {
@@ -395,39 +353,43 @@ mod dynamo_conversion {
                         .models
                         .iter()
                         .find(|candidate| candidate.model == model.model)
-                        .map(|found| (found, previous.observed_at_unix_ms))
+                        .map(|found| (found, previous.elapsed))
                 });
-                model_share(current, model, draining, previous_model)
+                model_share(frame, model, collected_at_unix_ms, draining, previous_model)
             })
             .collect()
     }
 
     fn model_share(
-        current: FrontendLoadObservation<'_>,
+        frame: &FrontendLoadFrame,
         model: &FrontendModelLoad,
+        collected_at_unix_ms: u64,
         draining: bool,
-        previous: Option<(&FrontendModelLoad, u64)>,
+        previous: Option<(&FrontendModelLoad, Duration)>,
     ) -> PoolShare {
         let gauges = model.gauges;
-        let status = if draining {
-            ModelStatus::Draining
-        } else if current.frame.is_serving_ready && model.is_ready {
-            ModelStatus::Active
-        } else {
+        // A model that cannot serve is inactive, draining or not: Stargate keeps sending
+        // continuing turns to draining pools (D-SG-23).
+        let status = if !(frame.is_serving_ready && model.is_ready) {
             ModelStatus::Inactive
+        } else if draining {
+            ModelStatus::Draining
+        } else {
+            ModelStatus::Active
         };
-        let output_tps = previous.map(|(previous, previous_at)| {
-            let grown = model.totals.growth_since(&previous.totals).output_tokens;
-            let elapsed_s = (current.observed_at_unix_ms - previous_at) as f64 / 1000.0;
-            grown as f64 / elapsed_s
+        let output_tps = previous.and_then(|(previous, elapsed)| {
+            let current = model.totals.output_tokens;
+            let before = previous.totals.output_tokens;
+            // A total that went backwards (an alias unregistered) gives no rate, not a fake 0.
+            (current >= before).then(|| (current - before) as f64 / elapsed.as_secs_f64())
         });
-        let observed_at = Some(current.observed_at_unix_ms);
+        let collected_at = Some(collected_at_unix_ms);
         PoolShare {
             model: model.model.clone(),
             status: Some(status),
             admission: None,
-            readiness_observed_at_unix_ms: observed_at,
-            load: LoadStats {
+            state_observed_at_unix_ms: collected_at,
+            stats: ModelStats {
                 output_tps,
                 queue_size: Some(gauges.requests_awaiting_first_token),
                 queued_input_size: Some(gauges.awaiting_first_token_input_tokens),
@@ -439,11 +401,10 @@ mod dynamo_conversion {
                 total_query_input_size: Some(gauges.inflight_input_tokens),
                 input_processing_queries: Some(gauges.requests_awaiting_first_token),
                 output_generation_queries: Some(gauges.requests_generating),
-                stats_observed_at_unix_ms: observed_at,
                 stats_sources: Some(vec![FRONTEND_LOAD_SOURCE.to_owned()]),
-                ..LoadStats::default()
+                ..ModelStats::default()
             },
-            ..PoolShare::default()
+            stats_observed_at_unix_ms: collected_at,
         }
     }
 
@@ -452,7 +413,6 @@ mod dynamo_conversion {
         use dynamo_metrics::load::{RequestGauges, RequestTotals};
 
         use super::*;
-        use crate::state::{KvStats, QueueEstimates};
 
         fn frame(incarnation: u64, output_tokens: u64, ready: bool) -> FrontendLoadFrame {
             FrontendLoadFrame {
@@ -477,80 +437,106 @@ mod dynamo_conversion {
             }
         }
 
+        fn previous(frame: &FrontendLoadFrame, secs: u64) -> Option<PreviousFrontendLoad<'_>> {
+            Some(PreviousFrontendLoad {
+                frame,
+                elapsed: Duration::from_secs(secs),
+            })
+        }
+
         // D-PRL-08 (SRD PRL-07, SEL-04): fields the frame cannot fill stay None, never zero.
         #[test]
         fn frontend_load_fills_counters_and_leaves_the_rest_unknown() {
             let current = frame(1, 5_000, true);
-            let shares = pool_shares_from_frontend_load(
-                FrontendLoadObservation {
-                    frame: &current,
-                    observed_at_unix_ms: 10_000,
-                },
-                false,
-                None,
-            );
+            let shares = pool_shares_from_frontend_load(&current, 10_000, false, None);
             assert_eq!(shares.len(), 1);
             let share = &shares[0];
             assert_eq!(share.model, "llama");
             assert_eq!(share.status, Some(ModelStatus::Active));
             assert_eq!(share.admission, None);
-            assert_eq!(share.load.queue_size, Some(3));
-            assert_eq!(share.load.queued_input_size, Some(300));
-            assert_eq!(share.load.num_running_queries, Some(8));
-            assert_eq!(share.load.total_query_input_size, Some(800));
-            assert_eq!(share.load.input_processing_queries, Some(3));
-            assert_eq!(share.load.output_generation_queries, Some(5));
-            assert_eq!(share.load.stats_observed_at_unix_ms, Some(10_000));
-            assert_eq!(share.load.output_tps, None);
-            assert_eq!(share.load.last_mean_input_tps, None);
-            assert_eq!(share.load.max_output_tps, None);
-            assert_eq!(share.load.max_engine_concurrency, None);
-            assert_eq!(share.load.max_input_tps, None);
-            assert_eq!(share.load.stats_capabilities, None);
-            assert_eq!(share.kv, KvStats::default());
-            assert_eq!(share.queue, QueueEstimates::default());
+            assert_eq!(share.state_observed_at_unix_ms, Some(10_000));
+            assert_eq!(share.stats_observed_at_unix_ms, Some(10_000));
+            let stats = &share.stats;
+            assert_eq!(stats.queue_size, Some(3));
+            assert_eq!(stats.queued_input_size, Some(300));
+            assert_eq!(stats.num_running_queries, Some(8));
+            assert_eq!(stats.total_query_input_size, Some(800));
+            assert_eq!(stats.input_processing_queries, Some(3));
+            assert_eq!(stats.output_generation_queries, Some(5));
+            assert_eq!(stats.stats_sources, Some(vec!["frontend_load".to_owned()]));
+            let unknown = ModelStats {
+                queue_size: stats.queue_size,
+                queued_input_size: stats.queued_input_size,
+                num_running_queries: stats.num_running_queries,
+                total_query_input_size: stats.total_query_input_size,
+                input_processing_queries: stats.input_processing_queries,
+                output_generation_queries: stats.output_generation_queries,
+                stats_sources: stats.stats_sources.clone(),
+                ..ModelStats::default()
+            };
+            // Every other field, including the engine time (field 15), is unknown.
+            assert_eq!(stats, &unknown);
         }
 
         #[test]
         fn frontend_load_output_rate_needs_a_comparable_previous_frame() {
-            let previous = frame(1, 1_000, true);
-            let current = frame(1, 3_000, false);
-            let observe = |frame, at| FrontendLoadObservation {
-                frame,
-                observed_at_unix_ms: at,
-            };
-            let shares = pool_shares_from_frontend_load(
-                observe(&current, 12_000),
-                false,
-                Some(observe(&previous, 10_000)),
-            );
-            assert_eq!(shares[0].load.output_tps, Some(1_000.0));
-            assert_eq!(shares[0].status, Some(ModelStatus::Inactive));
+            let before = frame(1, 1_000, true);
+            let current = frame(1, 3_000, true);
+            let shares =
+                pool_shares_from_frontend_load(&current, 12_000, false, previous(&before, 2));
+            assert_eq!(shares[0].stats.output_tps, Some(1_000.0));
 
             // A new incarnation restarts the counters: no rate.
             let restarted = frame(2, 3_000, true);
-            let shares = pool_shares_from_frontend_load(
-                observe(&restarted, 12_000),
-                true,
-                Some(observe(&previous, 10_000)),
-            );
-            assert_eq!(shares[0].load.output_tps, None);
-            assert_eq!(shares[0].status, Some(ModelStatus::Draining));
+            let shares =
+                pool_shares_from_frontend_load(&restarted, 12_000, false, previous(&before, 2));
+            assert_eq!(shares[0].stats.output_tps, None);
 
-            // Same or earlier observation time: no rate (no division by zero).
-            let shares = pool_shares_from_frontend_load(
-                observe(&current, 10_000),
-                false,
-                Some(observe(&previous, 10_000)),
+            // Shorter than MIN_RATE_INTERVAL: no rate.
+            let short = Some(PreviousFrontendLoad {
+                frame: &before,
+                elapsed: Duration::from_millis(10),
+            });
+            assert_eq!(
+                pool_shares_from_frontend_load(&current, 12_000, false, short)[0]
+                    .stats
+                    .output_tps,
+                None
             );
-            assert_eq!(shares[0].load.output_tps, None);
+
+            // A total that went backwards within the incarnation: no rate, never a fake 0.
+            let shrunk = frame(1, 500, true);
+            let shares =
+                pool_shares_from_frontend_load(&shrunk, 12_000, false, previous(&before, 2));
+            assert_eq!(shares[0].stats.output_tps, None);
+        }
+
+        // D-PRL-08 (SRD PRL-03): draining never hides a model that cannot serve.
+        #[test]
+        fn frontend_load_status_prefers_not_ready_over_draining() {
+            let ready = frame(1, 0, true);
+            let not_ready = frame(1, 0, false);
+            let status = |frame: &FrontendLoadFrame, draining| {
+                pool_shares_from_frontend_load(frame, 1, draining, None)[0].status
+            };
+            assert_eq!(status(&ready, false), Some(ModelStatus::Active));
+            assert_eq!(status(&ready, true), Some(ModelStatus::Draining));
+            assert_eq!(status(&not_ready, false), Some(ModelStatus::Inactive));
+            assert_eq!(status(&not_ready, true), Some(ModelStatus::Inactive));
+            let mut frontend_down = frame(1, 0, true);
+            frontend_down.is_serving_ready = false;
+            assert_eq!(status(&frontend_down, true), Some(ModelStatus::Inactive));
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
     use super::*;
+    use crate::wire::control::{ControlFrame, StateUpdate};
+    use crate::wire::{decode_control_frame, encode_control_frame};
 
     fn pylon_stats() -> LegacyModelStats {
         LegacyModelStats {
@@ -575,34 +561,79 @@ mod tests {
         }
     }
 
+    fn full_share() -> PoolShare {
+        PoolShare {
+            state_observed_at_unix_ms: Some(1_767_225_600_100),
+            stats_observed_at_unix_ms: Some(1_767_225_600_050),
+            admission: Some(Admission::NewFull),
+            ..PoolShare::from_legacy("m", LegacyStatus::Active, pylon_stats())
+        }
+    }
+
     // D-PRL-08 (SRD SEL-04): legacy zeros that mean "not reported" become None; real zeros stay.
     #[test]
     fn legacy_stats_keep_real_zeros_and_drop_unreported_ones() {
         let share = PoolShare::from_legacy("m", LegacyStatus::Active, pylon_stats());
         assert_eq!(share.status, Some(ModelStatus::Active));
-        assert_eq!(share.load.output_tps, Some(0.0));
-        assert_eq!(share.load.queue_size, Some(0));
-        assert_eq!(share.load.max_engine_concurrency, None);
-        assert_eq!(share.load.last_mean_input_tps, Some(1200.5));
-        assert_eq!(share.kv.kv_cache_used_tokens, Some(25_000));
-        assert_eq!(share.kv.observed_at_unix_ms, Some(1_767_225_600_000));
+        assert_eq!(share.stats.output_tps, Some(0.0));
+        assert_eq!(share.stats.queue_size, Some(0));
+        assert_eq!(share.stats.max_engine_concurrency, None);
+        assert_eq!(share.stats.last_mean_input_tps, Some(1200.5));
+        assert_eq!(share.stats.kv_cache_used_tokens, Some(25_000));
+        // Field 15 stays the engine's time; the proxy times are unknown (receipt time is used).
         assert_eq!(
-            share.queue.queue_time_estimate_ms_by_priority,
+            share.stats.stats_observed_at_unix_ms,
+            Some(1_767_225_600_000)
+        );
+        assert_eq!(share.stats_observed_at_unix_ms, None);
+        assert_eq!(share.state_observed_at_unix_ms, None);
+        assert_eq!(
+            share.stats.queue_time_estimate_ms_by_priority,
             Some(BTreeMap::from([(0, 15), (5, 120)]))
         );
 
         let empty = PoolShare::from_legacy("m", LegacyStatus::Unknown, LegacyModelStats::default());
         assert_eq!(empty.status, None);
-        assert_eq!(empty.load.last_mean_input_tps, None);
-        assert_eq!(empty.load.max_output_tps, None);
-        assert_eq!(empty.load.stats_observed_at_unix_ms, None);
-        assert_eq!(empty.kv, KvStats::default());
-        assert_eq!(empty.queue, QueueEstimates::default());
-        assert_eq!(empty.load.stats_sources, None);
-        assert_eq!(empty.load.num_running_queries, Some(0));
+        assert_eq!(empty.stats.last_mean_input_tps, None);
+        assert_eq!(empty.stats.max_output_tps, None);
+        assert_eq!(empty.stats.stats_observed_at_unix_ms, None);
+        assert_eq!(empty.stats.kv_cache_capacity_tokens, None);
+        assert_eq!(empty.stats.kv_cache_used_tokens, None);
+        assert_eq!(empty.stats.queue_time_estimate_ms_by_priority, None);
+        assert_eq!(empty.stats.stats_sources, None);
+        assert_eq!(empty.stats.num_running_queries, Some(0));
     }
 
-    // D-PRL-08: the legacy mapping round-trips every value a legacy producer can express.
+    #[test]
+    fn legacy_rates_must_be_finite_and_not_negative() {
+        let share = PoolShare::from_legacy(
+            "m",
+            LegacyStatus::Active,
+            LegacyModelStats {
+                output_tps: -1.0,
+                max_input_tps: Some(f64::NAN),
+                last_mean_input_tps: f64::INFINITY,
+                max_output_tps: -5.0,
+                ..LegacyModelStats::default()
+            },
+        );
+        assert_eq!(share.stats.output_tps, None);
+        assert_eq!(share.stats.max_input_tps, None);
+        assert_eq!(share.stats.last_mean_input_tps, None);
+        assert_eq!(share.stats.max_output_tps, None);
+        let zero_max = PoolShare::from_legacy(
+            "m",
+            LegacyStatus::Active,
+            LegacyModelStats {
+                max_input_tps: Some(0.0),
+                ..LegacyModelStats::default()
+            },
+        );
+        assert_eq!(zero_max.stats.max_input_tps, None);
+    }
+
+    // D-PRL-08 (SRD SEL-04): the legacy mapping round-trips every value a legacy producer can
+    // express.
     #[test]
     fn legacy_round_trip_is_identity_for_reported_values() {
         let stats = pylon_stats();
@@ -615,14 +646,61 @@ mod tests {
         );
     }
 
+    // D-PRL-08 (SRD PRL-03): PoolShare <-> wire ModelState is a direct, lossless mapping.
     #[test]
-    fn draining_maps_to_legacy_inactive_and_unknown_share_is_all_none() {
+    fn model_state_round_trips() {
+        let share = full_share();
+        let state = ModelState::from(share.clone());
+        assert_eq!(state.status, Some(ModelStatus::Active));
+        assert_eq!(state.admission, Some(Admission::NewFull));
+        assert_eq!(state.state_observed_at_unix_ms, Some(1_767_225_600_100));
+        assert_eq!(state.stats_observed_at_unix_ms, Some(1_767_225_600_050));
+        assert_eq!(state.stats.as_ref(), Some(&share.stats));
+        assert_eq!(PoolShare::from(state.clone()), share);
+
+        // No stats: absent on the wire, all-unknown in the share, both ways.
+        let bare = PoolShare {
+            status: Some(ModelStatus::Draining),
+            ..PoolShare::unknown("m")
+        };
+        let bare_state = ModelState::from(bare.clone());
+        assert_eq!(bare_state.stats, None);
+        assert_eq!(PoolShare::from(bare_state.clone()), bare);
+        assert_eq!(
+            ModelState::from(PoolShare::from(bare_state.clone())),
+            bare_state
+        );
+        assert_eq!(ModelState::from(PoolShare::from(state.clone())), state);
+    }
+
+    // D-PRL-08 (SRD PRL-03, SEL-04): a share survives the control-stream encoding unchanged.
+    #[test]
+    fn pool_share_survives_state_update_encoding() {
+        let shares = vec![
+            full_share(),
+            PoolShare {
+                status: Some(ModelStatus::Inactive),
+                ..PoolShare::unknown("idle")
+            },
+        ];
+        let frame = ControlFrame::StateUpdate(StateUpdate {
+            revision: 3,
+            models: shares.iter().cloned().map(ModelState::from).collect(),
+            observed_at_unix_ms: Some(1_767_225_600_200),
+        });
+        let decoded = decode_control_frame(&encode_control_frame(&frame).unwrap()).unwrap();
+        let ControlFrame::StateUpdate(update) = decoded else {
+            panic!("decoded a different frame: {decoded:?}");
+        };
+        let decoded: Vec<PoolShare> = update.models.into_iter().map(PoolShare::from).collect();
+        assert_eq!(decoded, shares);
+    }
+
+    #[test]
+    fn draining_maps_to_legacy_inactive() {
         let mut share = PoolShare::unknown("m");
-        assert_eq!(share.model, "m");
-        assert_eq!(share.load, LoadStats::default());
+        assert_eq!(share.stats, ModelStats::default());
         share.status = Some(ModelStatus::Draining);
         assert_eq!(share.to_legacy().0, LegacyStatus::Inactive);
-        assert_eq!(ModelStatus::Draining.as_str(), "draining");
-        assert_eq!(AdmissionState::NewFull.as_str(), "new_full");
     }
 }

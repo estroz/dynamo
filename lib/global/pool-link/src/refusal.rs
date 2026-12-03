@@ -15,8 +15,8 @@
 //! - SDD 3.1, D-API-10 (SRD ING-06, ING-07, PXY-04, BKD-08): pool proxy refusal headers
 //!   (`x-stargate-retryable`, `x-stargate-retry-reason`, `x-stargate-retry-after-ms`, and the new
 //!   `x-stargate-refusal-scope`), their builder ([`Refusal`]) and parser ([`RefusalSignal`]), and
-//!   the mapping of the Dynamo frontend's 529 / 429 / 503 to refusals
-//!   ([`refusal_from_dynamo_frontend`]).
+//!   the mapping of the Dynamo frontend's 529 / 429 / 503 / 404 to refusals
+//!   ([`refusal_from_dynamo_frontend`], [`DynamoOverloadStatus`]).
 //! - SDD 3.5, D-PXY-03 (SRD PXY-04, OVL-03): a refusal carries a reason, a scope and a retry-after
 //!   and is sent before any response byte.
 //!
@@ -28,24 +28,45 @@
 //!   `bare_status_error_code` exactly.
 //! - Retry reasons are the `RETRY_REASON_*` strings of nvcf `tunnel_contract.rs`, plus
 //!   `queue_deadline` (D-API-10).
-//! - Header names and values are those of `tunnel_contract.rs`: `x-stargate-retryable` is written
-//!   `true`/`false` and read case-insensitively (Stargate `retry.rs`); `x-stargate-retry-after-ms`
-//!   is a decimal `u64`. A pool-generated refusal carries its reason as `x-stargate-error-code`,
-//!   as Pylon's `problem_response_headers(RETRY_REASON_...)` does, so Stargate's
-//!   `pylon_error_code` keeps working.
+//! - Header names and retry reasons are re-exported from [`crate::wire::tunnel_contract`] (nvcf
+//!   `tunnel_contract.rs`). `x-stargate-retryable` is written `true`/`false`; it is read as
+//!   Stargate's `retry.rs` `header_str` reads every refusal header: a header that appears more than
+//!   once counts as absent, values are not trimmed, and `true` matches case-insensitively.
+//!   `x-stargate-retry-after-ms` is a decimal `u64`. Non-retryable signals
+//!   ([`Refusal::non_retryable`]) carry `x-stargate-retryable: false` and a reason, as Pylon's
+//!   `local_connect_failure_headers(false)` does. A pool-generated refusal carries its reason as
+//!   `x-stargate-error-code`, as Pylon's `problem_response_headers(RETRY_REASON_...)` does, so
+//!   Stargate's `pylon_error_code` keeps working.
 //! - Retry-After parsing reproduces Pylon's `retry_after_millis` (delta seconds or HTTP-date).
 //! - [`classify_engine_error`] reproduces Pylon's `backend_error_retry_reason`.
+//! - The error body keeps Stargate's current OpenAI-object shape (`message`, `type`, `param: ""`,
+//!   `code`), adding `origin` and, when known, `request_id` and `model`.
 //!
-//! Design note (D-API-10): the SDD defines the `transient` / `evict` scopes but not which reasons
-//! get which. Here `evict` means "this pool cannot serve this model until its published state
-//! changes", so only `upstream_model_unregistered` defaults to it ([`RetryReason::default_scope`]);
-//! every other reason is `transient`. A refusal without the scope header (every Pylon released
-//! today) is read as `transient`.
+//! # Compatibility changed (required by D-API-03)
+//!
+//! - `no_ready_backends` and `no_eligible_candidates` bodies change from
+//!   `{"error": "<text>", "code": ...}` to the OpenAI error object, because D-API-03 requires every
+//!   L2-generated error to be one. Gateways that parse the old string `error` field must move to
+//!   `error.code` (or the `x-stargate-error-code` header, which is unchanged).
+//! - Pylon-generated errors change from `application/problem+json` (RFC 7807 body) to
+//!   `application/json` with the OpenAI error object, for the same reason.
+//! - Stargate answers `no_ready_backends` with a fixed `Retry-After: 5`; with this builder the
+//!   caller passes it ([`NO_HEALTHY_POOL_RETRY_AFTER_MS`]).
+//!
+//! Design note (D-API-10): the SDD defines the `transient` / `evict` scopes but neither which
+//! reasons get which nor when an eviction ends. Here `evict` means "this pool cannot serve this
+//! model until its published state changes" (its next state update for that model ends it), and
+//! a proxy writes it only for `upstream_model_unregistered` ([`RetryReason::default_scope`]).
+//! The reader never infers it: a refusal without the scope header, such as every Pylon released
+//! today, is `transient` ([`RefusalSignal::effective_scope`]), so a legacy sidecar whose status
+//! stays active is never evicted indefinitely.
 //!
 //! Design note (D-API-03): pool-generated refusal codes (the retry reasons) are not in the
-//! caller-facing catalog. Callers never see them: when every pool refused, Stargate answers with
-//! `capacity_exhausted` (D-SG-16). Only a pool-generated `invalid_request` reaches callers, and it
-//! is in the catalog.
+//! caller-facing catalog. Once Stargate implements D-SG-16, callers never see them: when every
+//! pool refused, Stargate answers with `capacity_exhausted`. Until then, Stargate's
+//! `pylon_error_code` relays the last pool's `x-stargate-error-code` (a retry reason) to the
+//! caller, as it does today. Only a pool-generated `invalid_request` reaches callers by design,
+//! and it is in the catalog.
 
 use std::fmt;
 use std::str::FromStr;
@@ -55,21 +76,25 @@ use http::header::{CONTENT_LENGTH, CONTENT_TYPE, RETRY_AFTER};
 use http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 
 use crate::headers::{HEADER_REQUEST_ID, HEADER_STARGATE_ERROR_CODE};
+/// Re-exported from the tunnel contract: whether the attempt may be retried on another pool
+/// (`true`/`false`), the [`RetryReason`] string, the retry-after in decimal milliseconds, and
+/// Pylon's legacy upstream-retryable hint.
+pub use crate::wire::tunnel_contract::{
+    HEADER_STARGATE_RETRY_AFTER_MS, HEADER_STARGATE_RETRY_REASON, HEADER_STARGATE_RETRYABLE,
+    HEADER_STARGATE_UPSTREAM_RETRYABLE,
+};
+use crate::wire::tunnel_contract::{
+    RETRY_REASON_CHAT_USAGE_REWRITE_SATURATED, RETRY_REASON_LOCAL_CONNECT_FAILURE,
+    RETRY_REASON_MODEL_GENERATION_UNAVAILABLE, RETRY_REASON_QUEUE_ESTIMATE_MISMATCH,
+    RETRY_REASON_UPSTREAM_ADMISSION_REJECTED, RETRY_REASON_UPSTREAM_MODEL_UNREGISTERED,
+    RETRY_REASON_UPSTREAM_OVERLOADED, RETRY_REASON_UPSTREAM_UNAVAILABLE,
+};
 
-/// Whether the attempt may be retried on another pool: `true` or `false`.
-// TODO(merge): re-export from wire::tunnel_contract
-pub const HEADER_STARGATE_RETRYABLE: &str = "x-stargate-retryable";
-/// Why the attempt was refused; a [`RetryReason`] string.
-// TODO(merge): re-export from wire::tunnel_contract
-pub const HEADER_STARGATE_RETRY_REASON: &str = "x-stargate-retry-reason";
-/// How long the refusing pool asks to be left alone, decimal milliseconds.
-// TODO(merge): re-export from wire::tunnel_contract
-pub const HEADER_STARGATE_RETRY_AFTER_MS: &str = "x-stargate-retry-after-ms";
 /// Refusal scope, `transient` or `evict` (new in L2, D-API-10).
 pub const HEADER_STARGATE_REFUSAL_SCOPE: &str = "x-stargate-refusal-scope";
-/// Legacy Pylon hint that an upstream response was retryable (nvcf `tunnel_contract.rs`).
-// TODO(merge): re-export from wire::tunnel_contract
-pub const HEADER_STARGATE_UPSTREAM_RETRYABLE: &str = "x-stargate-upstream-retryable";
+/// The retry-after Stargate sends today with `no_ready_backends` (nvcf `routing.rs`, 5 s); pass
+/// it to [`l2_error_response`] for `no_healthy_pool` to keep that behaviour.
+pub const NO_HEALTHY_POOL_RETRY_AFTER_MS: u64 = 5_000;
 
 /// HTTP 529, the overload status (not IANA-registered).
 pub const STATUS_OVERLOADED: u16 = 529;
@@ -308,25 +333,25 @@ impl RetryReason {
         Self::QueueDeadline,
     ];
 
-    /// The stable wire string (nvcf `tunnel_contract.rs` `RETRY_REASON_*`).
-    // TODO(merge): use the wire::tunnel_contract RETRY_REASON_* constants here (identical strings).
+    /// The stable wire string: the tunnel contract's `RETRY_REASON_*`, plus `queue_deadline`.
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::LocalConnectFailure => "local_connect_failure",
-            Self::ModelGenerationUnavailable => "model_generation_unavailable",
-            Self::QueueEstimateMismatch => "queue_estimate_mismatch",
-            Self::UpstreamAdmissionRejected => "upstream_admission_rejected",
-            Self::ChatUsageRewriteSaturated => "chat_usage_rewrite_saturated",
-            Self::UpstreamOverloaded => "upstream_overloaded",
-            Self::UpstreamUnavailable => "upstream_unavailable",
-            Self::UpstreamModelUnregistered => "upstream_model_unregistered",
+            Self::LocalConnectFailure => RETRY_REASON_LOCAL_CONNECT_FAILURE,
+            Self::ModelGenerationUnavailable => RETRY_REASON_MODEL_GENERATION_UNAVAILABLE,
+            Self::QueueEstimateMismatch => RETRY_REASON_QUEUE_ESTIMATE_MISMATCH,
+            Self::UpstreamAdmissionRejected => RETRY_REASON_UPSTREAM_ADMISSION_REJECTED,
+            Self::ChatUsageRewriteSaturated => RETRY_REASON_CHAT_USAGE_REWRITE_SATURATED,
+            Self::UpstreamOverloaded => RETRY_REASON_UPSTREAM_OVERLOADED,
+            Self::UpstreamUnavailable => RETRY_REASON_UPSTREAM_UNAVAILABLE,
+            Self::UpstreamModelUnregistered => RETRY_REASON_UPSTREAM_MODEL_UNREGISTERED,
             Self::QueueDeadline => "queue_deadline",
         }
     }
 
     // D-API-10 (SRD PXY-04): evict only when the pool cannot serve the model until its state
     // changes; everything else is transient.
-    /// The scope a refusal with this reason gets unless the proxy says otherwise.
+    /// The scope a proxy writes for a refusal with this reason unless it says otherwise. Only the
+    /// writer uses this; a reader never infers a scope ([`RefusalSignal::effective_scope`]).
     pub const fn default_scope(self) -> RefusalScope {
         match self {
             Self::UpstreamModelUnregistered => RefusalScope::Evict,
@@ -408,9 +433,10 @@ pub enum ErrorOrigin {
 
 /// An OpenAI error object, extended with the L2 fields of D-API-03.
 ///
-/// Serializes as `{"error": {"message", "type", "param": null, "code", "origin",
-/// "request_id"?, "model"?}}`. `param` is always `null`; `request_id` and `model` are omitted when
-/// unknown. OpenAI clients ignore the extra fields.
+/// Serializes as `{"error": {"message", "type", "param": "", "code", "origin",
+/// "request_id"?, "model"?}}`. `param` is always the empty string, as in Stargate's current
+/// `overloaded_error` body; `request_id` and `model` are omitted when unknown. OpenAI clients
+/// ignore the extra fields.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct OpenAiError<'a> {
     /// Human-readable message. Never contains caller credentials (SRD SEC-L2-07).
@@ -418,8 +444,8 @@ pub struct OpenAiError<'a> {
     /// OpenAI error type, for example `overloaded_error`.
     #[serde(rename = "type")]
     pub error_type: &'a str,
-    /// Always `null`; kept for clients that read it.
-    pub param: Option<&'a str>,
+    /// Always `""`, as Stargate sends today; kept for clients that read it.
+    pub param: &'a str,
     /// Stable code: an [`ErrorCode`] or, for pool refusals, a [`RetryReason`].
     pub code: &'a str,
     /// `l2` or `engine`.
@@ -488,7 +514,7 @@ pub fn l2_error_response(
     let body = OpenAiError {
         message: message.unwrap_or(code.default_message()),
         error_type: code.error_type(),
-        param: None,
+        param: "",
         code: code.as_str(),
         origin: ErrorOrigin::L2,
         request_id,
@@ -502,11 +528,32 @@ pub fn l2_error_response(
     }
 }
 
+// D-API-03 (SRD ING-07): capacity_exhausted always carries Retry-After and the model.
+/// The `capacity_exhausted` (529) response: every eligible pool refused, or the expected wait
+/// exceeds the wait budget. Unlike [`l2_error_response`], the retry-after and the model are
+/// required, as SRD ING-07 requires them on this error.
+pub fn capacity_exhausted(request_id: &str, model: &str, retry_after_ms: u64) -> ErrorResponse {
+    l2_error_response(
+        ErrorCode::CapacityExhausted,
+        Some(request_id),
+        Some(model),
+        None,
+        Some(retry_after_ms),
+    )
+}
+
+// D-PXY-03 (SRD PXY-04, OVL-03): a refusal carries a reason, a scope and a retry-after.
 /// A pool proxy refusal (D-PXY-03, D-API-10): sent before any response byte.
+///
+/// Usually retryable (try another pool); [`Self::non_retryable`] builds the `false` variant Pylon
+/// also sends, for example for a local connect failure when such failures are configured not
+/// retryable.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Refusal {
     /// The HTTP status of the refusal response (for example 529, 429 or 503).
     pub status: StatusCode,
+    /// Whether Stargate may retry the attempt on another pool.
+    pub retryable: bool,
     /// Why the proxy refused.
     pub reason: RetryReason,
     /// How Stargate should treat this pool.
@@ -516,12 +563,24 @@ pub struct Refusal {
 }
 
 impl Refusal {
-    /// A refusal with the reason's default scope and no retry-after.
+    /// A retryable refusal with the reason's default scope and no retry-after.
     pub const fn new(status: StatusCode, reason: RetryReason) -> Self {
         Self {
             status,
+            retryable: true,
             reason,
             scope: reason.default_scope(),
+            retry_after_ms: None,
+        }
+    }
+
+    /// A non-retryable failure signal: `x-stargate-retryable: false` with a reason, no scope.
+    pub const fn non_retryable(status: StatusCode, reason: RetryReason) -> Self {
+        Self {
+            status,
+            retryable: false,
+            reason,
+            scope: RefusalScope::Transient,
             retry_after_ms: None,
         }
     }
@@ -539,8 +598,9 @@ impl Refusal {
     }
 
     // D-API-10 (SRD PXY-04): the refusal headers, written once for every backend kind.
-    /// Write the refusal signal: `x-stargate-retryable: true`, the reason, the scope and, when
-    /// known, `x-stargate-retry-after-ms`. Replaces existing values.
+    /// Write the refusal signal, replacing existing values: `x-stargate-retryable` and the
+    /// reason; for a retryable refusal also the scope and, when known,
+    /// `x-stargate-retry-after-ms`. A non-retryable signal removes both.
     ///
     /// Use this alone when relaying an engine's own error response marked retryable (the body is
     /// the engine's, so it gets no error code, as in Pylon); use [`Self::response`] when the
@@ -548,12 +608,17 @@ impl Refusal {
     pub fn insert_signal_headers(&self, headers: &mut HeaderMap) {
         headers.insert(
             HeaderName::from_static(HEADER_STARGATE_RETRYABLE),
-            HeaderValue::from_static("true"),
+            HeaderValue::from_static(if self.retryable { "true" } else { "false" }),
         );
         headers.insert(
             HeaderName::from_static(HEADER_STARGATE_RETRY_REASON),
             HeaderValue::from_static(self.reason.as_str()),
         );
+        if !self.retryable {
+            headers.remove(HEADER_STARGATE_REFUSAL_SCOPE);
+            headers.remove(HEADER_STARGATE_RETRY_AFTER_MS);
+            return;
+        }
         headers.insert(
             HeaderName::from_static(HEADER_STARGATE_REFUSAL_SCOPE),
             HeaderValue::from_static(self.scope.as_str()),
@@ -589,7 +654,7 @@ impl Refusal {
         let body = OpenAiError {
             message: &message,
             error_type: error_type_for_status(self.status),
-            param: None,
+            param: "",
             code: self.reason.as_str(),
             origin: ErrorOrigin::L2,
             request_id,
@@ -612,28 +677,31 @@ impl Refusal {
 pub struct RefusalSignal {
     /// `x-stargate-retryable` is `true` (any case) and the status is not a success.
     pub retryable: bool,
-    /// `x-stargate-retry-reason`, if present and ASCII.
+    /// `x-stargate-retry-reason`, if present once and visible ASCII.
     pub reason: Option<String>,
-    /// `x-stargate-retry-after-ms`, if present and a decimal `u64`.
+    /// `x-stargate-retry-after-ms`, if present once and a decimal `u64`.
     pub retry_after_ms: Option<u64>,
-    /// `x-stargate-refusal-scope`, if present and known; `None` from proxies that predate it.
+    /// `x-stargate-refusal-scope`, if present once and known; `None` from proxies that predate it.
     pub scope: Option<RefusalScope>,
-    /// `x-stargate-error-code`, if present and ASCII.
+    /// `x-stargate-error-code`, if present once and visible ASCII.
     pub error_code: Option<String>,
+}
+
+/// A header's value as Stargate's `retry.rs` `header_str` reads it: `None` when absent, repeated,
+/// or not visible ASCII; never trimmed.
+fn single_header_value<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    let mut values = headers.get_all(name).iter();
+    let value = values.next()?.to_str().ok()?;
+    values.next().is_none().then_some(value)
 }
 
 impl RefusalSignal {
     // D-API-10 (SRD PXY-04, BKD-08): one parser for refusals from both backend kinds.
-    /// Read the refusal signal from a response head (Stargate `retry.rs` semantics for
-    /// `x-stargate-retryable`: case-insensitive `true`, ignored on success statuses).
+    /// Read the refusal signal from a response head with Stargate's `retry.rs` semantics: each
+    /// header is read only when it appears exactly once, untrimmed; `x-stargate-retryable` matches
+    /// `true` case-insensitively and is ignored on success statuses.
     pub fn parse(status: StatusCode, headers: &HeaderMap) -> Self {
-        let text = |name: &str| {
-            headers
-                .get(name)
-                .and_then(|value| value.to_str().ok())
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-        };
+        let text = |name: &str| single_header_value(headers, name);
         Self {
             retryable: !status.is_success()
                 && text(HEADER_STARGATE_RETRYABLE)
@@ -646,11 +714,11 @@ impl RefusalSignal {
         }
     }
 
-    /// The scope to act on: the header's, else the reason's default, else `transient`.
+    // D-API-10 (SRD PXY-04): only an explicit header evicts; no header means transient.
+    /// The scope to act on: the header's, else `transient`. The reason's default scope is never
+    /// inferred, so a released Pylon (no scope header) is never evicted.
     pub fn effective_scope(&self) -> RefusalScope {
-        self.scope
-            .or_else(|| self.known_reason().map(RetryReason::default_scope))
-            .unwrap_or_default()
+        self.scope.unwrap_or_default()
     }
 
     /// The reason, if this build knows it.
@@ -710,40 +778,84 @@ pub fn retry_after_millis(response_headers: &HeaderMap, now: SystemTime) -> Opti
     u64::try_from(delay.as_millis()).ok()
 }
 
-/// Default overload status of the Dynamo frontend (`DYN_HTTP_OVERLOAD_STATUS_CODE` unset).
-pub const DYNAMO_DEFAULT_OVERLOAD_STATUS: u16 = STATUS_OVERLOADED;
+/// The Dynamo frontend's configured overload status (`DYN_HTTP_OVERLOAD_STATUS_CODE`, default
+/// 529), restricted to the statuses that can only mean "busy" at the tunnel: 429, 503 or 529.
+///
+/// The frontend accepts any status there, including 400; mapping such a status to a retryable
+/// refusal would retry every malformed request on other pools, so other values are rejected and
+/// the tunnel handler must fall back to the default (and warn) when it gets an error.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DynamoOverloadStatus(StatusCode);
 
-// D-API-10 (SRD BKD-08, PXY-04): Dynamo frontend 529 / 429 / 503 become refusals at the tunnel.
+impl DynamoOverloadStatus {
+    /// The frontend's default, 529.
+    pub fn default_status() -> Self {
+        Self(status_529())
+    }
+
+    /// The status.
+    pub const fn status(self) -> StatusCode {
+        self.0
+    }
+}
+
+impl Default for DynamoOverloadStatus {
+    fn default() -> Self {
+        Self::default_status()
+    }
+}
+
+impl TryFrom<StatusCode> for DynamoOverloadStatus {
+    type Error = UnknownName;
+
+    fn try_from(status: StatusCode) -> Result<Self, Self::Error> {
+        match status.as_u16() {
+            429 | 503 | STATUS_OVERLOADED => Ok(Self(status)),
+            other => Err(UnknownName {
+                kind: "Dynamo overload status (expected 429, 503 or 529)",
+                value: other.to_string(),
+            }),
+        }
+    }
+}
+
+// D-API-10 (SRD BKD-08, PXY-04): Dynamo frontend 529 / 429 / 503 / 404 become refusals at the
+// tunnel, so a Dynamo pool refuses exactly as Pylon in front of the same graph.
 /// Map a Dynamo frontend response status to a refusal, at the tunnel boundary only.
 ///
-/// - `overload_status` (529 unless `DYN_HTTP_OVERLOAD_STATUS_CODE` changed it; all workers busy)
-///   becomes `upstream_overloaded`. It is checked first, as the frontend does, so an operator who
-///   sets it to 503 gets overload, not unavailable.
-/// - 429 (queue deadline passed) becomes `queue_deadline`.
+/// - The overload status (529 unless `DYN_HTTP_OVERLOAD_STATUS_CODE` changed it; all workers
+///   busy) becomes `upstream_overloaded`. It is checked first, as the frontend does, so an
+///   operator who sets it to 503 or 429 gets overload.
+/// - 429 (queue deadline passed) becomes `queue_deadline`. The frontend also answers 429 for
+///   rate limiting; either way the pool cannot take the request now, so it is retried elsewhere.
 /// - 503 (no routable worker) becomes `upstream_unavailable`.
+/// - 404 becomes `upstream_model_unregistered` with scope `evict`: only models the pool
+///   announced reach it over the tunnel, so a 404 there means the model left the frontend's
+///   model manager (`ErrorMessage::model_not_found`), as Pylon classifies Dynamo's empty 404
+///   ([`classify_engine_error`]). The tunnel handler should call this only for inference routes,
+///   where a 404 cannot mean an unknown path.
 ///
 /// Every other status returns `None` and the response passes through unchanged. The status is
-/// kept; the scope is `transient`; `Retry-After`, if the frontend set one, becomes the
-/// retry-after. Direct HTTP clients of the frontend never go through this function (D-PXY-13).
+/// kept; `Retry-After`, if the frontend set one, becomes the retry-after. Direct HTTP clients of
+/// the frontend never go through this function (D-PXY-13).
 pub fn refusal_from_dynamo_frontend(
     status: StatusCode,
     response_headers: &HeaderMap,
-    overload_status: StatusCode,
+    overload_status: DynamoOverloadStatus,
     now: SystemTime,
 ) -> Option<Refusal> {
-    let reason = if status == overload_status {
+    let reason = if status == overload_status.status() {
         RetryReason::UpstreamOverloaded
     } else {
         match status {
             StatusCode::TOO_MANY_REQUESTS => RetryReason::QueueDeadline,
             StatusCode::SERVICE_UNAVAILABLE => RetryReason::UpstreamUnavailable,
+            StatusCode::NOT_FOUND => RetryReason::UpstreamModelUnregistered,
             _ => return None,
         }
     };
     Some(
-        Refusal::new(status, reason)
-            .with_scope(RefusalScope::Transient)
-            .with_retry_after_ms(retry_after_millis(response_headers, now)),
+        Refusal::new(status, reason).with_retry_after_ms(retry_after_millis(response_headers, now)),
     )
 }
 
@@ -832,7 +944,7 @@ mod tests {
         }
     }
 
-    // D-API-10: retry reasons keep the tunnel_contract.rs strings and add queue_deadline.
+    // D-API-10 (SRD PXY-04): retry reasons keep the tunnel_contract.rs strings, add queue_deadline.
     #[test]
     fn retry_reason_strings_match_tunnel_contract() {
         let expected = [
@@ -863,13 +975,7 @@ mod tests {
     // D-API-03 (SRD ING-06, ING-07): OpenAI error body with code header, request ID, origin.
     #[test]
     fn capacity_exhausted_response_carries_retry_after_model_and_origin() {
-        let response = l2_error_response(
-            ErrorCode::CapacityExhausted,
-            Some("req-1"),
-            Some("llama-3"),
-            None,
-            Some(1500),
-        );
+        let response = capacity_exhausted("req-1", "llama-3", 1500);
         assert_eq!(response.status.as_u16(), 529);
         assert_eq!(
             response.headers[HEADER_STARGATE_ERROR_CODE],
@@ -883,7 +989,7 @@ mod tests {
             serde_json::json!({"error": {
                 "message": "Inference capacity is temporarily unavailable.",
                 "type": "overloaded_error",
-                "param": null,
+                "param": "",
                 "code": "capacity_exhausted",
                 "origin": "l2",
                 "request_id": "req-1",
@@ -905,6 +1011,48 @@ mod tests {
         assert_eq!(body["error"]["type"], "not_found_error");
         assert_eq!(body["error"]["message"], "no such model");
         assert!(body["error"].get("model").is_none());
+
+        // no_healthy_pool keeps Stargate's 5 s Retry-After when the caller passes it.
+        let response = l2_error_response(
+            ErrorCode::NoHealthyPool,
+            None,
+            None,
+            None,
+            Some(NO_HEALTHY_POOL_RETRY_AFTER_MS),
+        );
+        assert_eq!(response.headers[RETRY_AFTER], "5");
+    }
+
+    // D-API-10 (SRD PXY-04): the non-retryable variant Pylon sends, with no scope or retry-after.
+    #[test]
+    fn non_retryable_signal_matches_pylon() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            HEADER_STARGATE_REFUSAL_SCOPE,
+            HeaderValue::from_static("evict"),
+        );
+        headers.insert(
+            HEADER_STARGATE_RETRY_AFTER_MS,
+            HeaderValue::from_static("9"),
+        );
+        Refusal::non_retryable(
+            StatusCode::SERVICE_UNAVAILABLE,
+            RetryReason::LocalConnectFailure,
+        )
+        .insert_signal_headers(&mut headers);
+        assert_eq!(headers[HEADER_STARGATE_RETRYABLE], "false");
+        assert_eq!(
+            headers[HEADER_STARGATE_RETRY_REASON],
+            "local_connect_failure"
+        );
+        assert!(!headers.contains_key(HEADER_STARGATE_REFUSAL_SCOPE));
+        assert!(!headers.contains_key(HEADER_STARGATE_RETRY_AFTER_MS));
+        let signal = RefusalSignal::parse(StatusCode::SERVICE_UNAVAILABLE, &headers);
+        assert!(!signal.retryable);
+        assert_eq!(
+            signal.known_reason(),
+            Some(RetryReason::LocalConnectFailure)
+        );
     }
 
     // D-API-10 (SRD PXY-04): refusal headers round-trip through the parser.
@@ -954,9 +1102,9 @@ mod tests {
         assert_eq!(signal.scope, Some(RefusalScope::Evict));
     }
 
-    // D-API-10 (SRD SVC-04): signals from released Pylons (no scope header) still parse.
+    // D-API-10 (SRD PXY-04): a released Pylon (no scope header) is never evicted.
     #[test]
-    fn legacy_pylon_signal_parses_with_default_scope() {
+    fn legacy_pylon_signal_parses_as_transient() {
         let mut headers = HeaderMap::new();
         headers.insert(HEADER_STARGATE_RETRYABLE, HeaderValue::from_static("TRUE"));
         headers.insert(
@@ -971,7 +1119,7 @@ mod tests {
         assert!(signal.retryable);
         assert_eq!(signal.scope, None);
         assert_eq!(signal.retry_after_ms, None);
-        assert_eq!(signal.effective_scope(), RefusalScope::Evict);
+        assert_eq!(signal.effective_scope(), RefusalScope::Transient);
 
         headers.insert(
             HEADER_STARGATE_RETRY_REASON,
@@ -989,25 +1137,62 @@ mod tests {
         assert!(!RefusalSignal::parse(StatusCode::OK, &headers).retryable);
     }
 
+    // Mirrors Stargate retry.rs header_str: repeated headers count as absent, no trimming.
+    // D-API-10 (SRD PXY-04): one parser with Stargate's exact semantics.
+    #[test]
+    fn signal_parsing_matches_stargate_header_str() {
+        let mut headers = HeaderMap::new();
+        headers.append(HEADER_STARGATE_RETRYABLE, HeaderValue::from_static("true"));
+        headers.append(HEADER_STARGATE_RETRYABLE, HeaderValue::from_static("false"));
+        headers.insert(
+            HEADER_STARGATE_RETRY_AFTER_MS,
+            HeaderValue::from_static(" 250"),
+        );
+        headers.insert(
+            HEADER_STARGATE_REFUSAL_SCOPE,
+            HeaderValue::from_static("evict "),
+        );
+        let signal = RefusalSignal::parse(StatusCode::SERVICE_UNAVAILABLE, &headers);
+        assert!(!signal.retryable);
+        assert_eq!(signal.retry_after_ms, None);
+        assert_eq!(signal.scope, None);
+        assert_eq!(signal.effective_scope(), RefusalScope::Transient);
+    }
+
     // D-API-10 (SRD BKD-08): Dynamo frontend statuses become refusals with the SDD's reasons.
     #[test]
     fn dynamo_frontend_statuses_map_to_refusals() {
         let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
-        let overload = status_529();
+        let overload = DynamoOverloadStatus::default();
+        assert_eq!(overload.status().as_u16(), 529);
         let mut headers = HeaderMap::new();
-        for (status, reason) in [
-            (529, RetryReason::UpstreamOverloaded),
-            (429, RetryReason::QueueDeadline),
-            (503, RetryReason::UpstreamUnavailable),
+        for (status, reason, scope) in [
+            (
+                529,
+                RetryReason::UpstreamOverloaded,
+                RefusalScope::Transient,
+            ),
+            (429, RetryReason::QueueDeadline, RefusalScope::Transient),
+            (
+                503,
+                RetryReason::UpstreamUnavailable,
+                RefusalScope::Transient,
+            ),
+            (
+                404,
+                RetryReason::UpstreamModelUnregistered,
+                RefusalScope::Evict,
+            ),
         ] {
             let status = StatusCode::from_u16(status).unwrap();
             let refusal = refusal_from_dynamo_frontend(status, &headers, overload, now).unwrap();
             assert_eq!(refusal.status, status);
+            assert!(refusal.retryable);
             assert_eq!(refusal.reason, reason);
-            assert_eq!(refusal.scope, RefusalScope::Transient);
+            assert_eq!(refusal.scope, scope);
             assert_eq!(refusal.retry_after_ms, None);
         }
-        for status in [200, 400, 404, 500, 504] {
+        for status in [200, 400, 500, 504] {
             let status = StatusCode::from_u16(status).unwrap();
             assert_eq!(
                 refusal_from_dynamo_frontend(status, &headers, overload, now),
@@ -1015,22 +1200,34 @@ mod tests {
             );
         }
         // An operator-configured overload status of 503 means overload, not unavailable.
-        let refusal = refusal_from_dynamo_frontend(
-            StatusCode::SERVICE_UNAVAILABLE,
-            &headers,
-            StatusCode::SERVICE_UNAVAILABLE,
-            now,
-        )
-        .unwrap();
+        let busy_503 = DynamoOverloadStatus::try_from(StatusCode::SERVICE_UNAVAILABLE).unwrap();
+        let refusal =
+            refusal_from_dynamo_frontend(StatusCode::SERVICE_UNAVAILABLE, &headers, busy_503, now)
+                .unwrap();
         assert_eq!(refusal.reason, RetryReason::UpstreamOverloaded);
         assert_eq!(
-            refusal_from_dynamo_frontend(overload, &headers, StatusCode::SERVICE_UNAVAILABLE, now),
+            refusal_from_dynamo_frontend(status_529(), &headers, busy_503, now),
             None
         );
 
         headers.insert(RETRY_AFTER, HeaderValue::from_static("3"));
-        let refusal = refusal_from_dynamo_frontend(overload, &headers, overload, now).unwrap();
+        let refusal = refusal_from_dynamo_frontend(status_529(), &headers, overload, now).unwrap();
         assert_eq!(refusal.retry_after_ms, Some(3000));
+    }
+
+    // D-API-10 (SRD BKD-08): only 429, 503 or 529 can be configured as the overload status.
+    #[test]
+    fn dynamo_overload_status_is_restricted() {
+        for status in [429, 503, 529] {
+            let status = StatusCode::from_u16(status).unwrap();
+            assert_eq!(
+                DynamoOverloadStatus::try_from(status).unwrap().status(),
+                status
+            );
+        }
+        for status in [400, 404, 500, 507] {
+            assert!(DynamoOverloadStatus::try_from(StatusCode::from_u16(status).unwrap()).is_err());
+        }
     }
 
     // Mirrors Pylon backend_error_retry_reason behaviour.
