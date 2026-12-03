@@ -43,13 +43,19 @@
 //! use: structure, UTF-8 inside strings, escape sequences (an unpaired surrogate escape such as
 //! `\ud800` is invalid), numbers, and nesting at most 127 arrays or objects deep counting the
 //! top-level object (`serde_json`'s recursion limit, which the reference implementation
-//! inherits). A violation before the stop point means no key ([`NoKey::InvalidJson`]).
+//! inherits). A number is invalid if its value overflows a 64-bit float (it rounds to infinity,
+//! for example `1e400`), even though RFC 8259 allows it; numbers are rounded to the nearest
+//! 64-bit float, ties to even (exactly at the overflow boundary, `serde_json` builds with and
+//! without its `float_roundtrip` feature may round differently; no vector pins that edge). A
+//! violation before the stop point means no key ([`NoKey::InvalidJson`]).
 //! Bytes after the stop point are never read, so they are not validated and cannot change the
 //! key. JSON whitespace is space, tab, line feed and carriage return only.
 //!
 //! The stop point is right after the first user message (chat), the first user item or the
-//! string `input` (Responses), or `prompt` (completions). If the window ends first, there is no
-//! key ([`NoKey::WindowExceeded`]).
+//! string `input` (Responses), or `prompt` (completions). If the window ends first, including
+//! inside a string or in the middle of a UTF-8 sequence, there is no key
+//! ([`NoKey::WindowExceeded`]). The turn flag (below) may read a little past the stop point; that
+//! never changes the key.
 //!
 //! ## Duplicate members
 //!
@@ -130,6 +136,10 @@
 //!   or a Responses item whose `type` is not `message` ([`NoKey::ToolCallBeforeUser`]);
 //! - the first user message has no media part and no non-empty text part, or the Responses string
 //!   input or completions prompt is empty ([`NoKey::EmptyText`]);
+//! - more than 256 entries (messages or input items) come before the first user message, or one
+//!   message has more than 256 content parts ([`NoKey::TooManyEntries`];
+//!   [`MAX_ENTRIES_BEFORE_USER`], [`MAX_PARTS_PER_MESSAGE`]). The caps bound the scan's cost and
+//!   memory (D-PERF-01); `instructions` is not an entry;
 //! - there is no user message (or no prompt) ([`NoKey::NoUserMessage`]);
 //! - a `role`, `content`, part, `instructions` or `prompt` has a shape or part `type` not listed
 //!   above ([`NoKey::UnsupportedContent`]). New shapes need a new spec version, never a silent
@@ -148,19 +158,35 @@
 //!
 //! # Turn flag (not part of the key)
 //!
-//! D-SG-12 places a new conversation and a continuing turn differently. [`scan`] returns, with the
-//! key, a [`Turn`]: `Continuing` when another element follows the first user message (chat) or
-//! the first user item (Responses array) in the same array, `First` when the array ends right
-//! after it or `input` is a string, and `Unknown` for completions, for requests without a key, and
-//! when the byte after the first user message is neither `,` nor `]`. Only that one following
-//! byte is read: the scan still stops there, and the following element is not parsed or
-//! validated.
+//! D-SG-12 places a new conversation and a continuing turn differently, so [`scan`] also returns
+//! a [`Turn`]. It is decided by what follows the first user message (chat) or the first user
+//! item (Responses array), in the same array, and is not part of the versioned key:
 //!
-//! Design note (D-SG-12): the SDD says "a continuing turn (an assistant message is present)".
-//! Checking for an element after the first user message is used instead: it needs no scan past
-//! that point, and a few-shot prompt (an assistant message before the first user message) is
-//! correctly a first turn. A stateful Responses request (`previous_response_id`) usually carries
-//! only its new turn and so reads as `First`; Stargate handles those by D-SG-06 first.
+//! 1. After the first user message, skip JSON whitespace. `]` (the list ends) gives `First`.
+//! 2. `,`, then JSON whitespace, then the next element. That element is read member by member
+//!    (members before the deciding one are skipped and validated) until:
+//!    - its first `role` member is read: `assistant`, `tool` or `function` give `Continuing`;
+//!      `user`, `system` or `developer` give `First` (a first turn may carry several user
+//!      messages, for example a RAG prompt with documents and a question); any other string,
+//!      or a non-string role, gives `Unknown`;
+//!    - Responses only: its first `type` member is read and is a string other than `message`
+//!      (a function call or output, reasoning, ...): `Continuing`. `type` `message` keeps
+//!      reading for the role; a non-string `type` gives `Unknown`. In chat, `type` is skipped.
+//!
+//!    Reading stops at that member: the rest of the element is not read.
+//! 3. Everything else gives `Unknown`: the element is not an object, the object ends without a
+//!    deciding member, or the bytes are not valid JSON, including `,]` (trailing comma), `,}`,
+//!    a window that ends after the `,` or inside the element, and any other byte after the
+//!    first user message.
+//!
+//! A string Responses `input` gives `First`. Completions and requests without a key give
+//! `Unknown`. A failure while reading for the turn never changes the key.
+//!
+//! Design note (D-SG-12): the SDD's first wording was "a continuing turn (an assistant message is
+//! present)". Reading only the element after the first user message keeps the scan short, makes a
+//! few-shot prompt (an assistant message before the first user message) a first turn, and the
+//! role check keeps RAG prompts with several user messages first turns. Stateful Responses
+//! requests never use the key or the turn (D-SG-06).
 //!
 //! # Implementation
 //!
@@ -179,6 +205,30 @@
 //! long histories) would take about a millisecond (research D6, section 2). The unit test
 //! `scan_stops_after_first_user_message_in_1mb_body` shows the early stop: the body after the
 //! first user message is invalid JSON and the key is still computed.
+//!
+//! # Measured cost (D-PERF-01)
+//!
+//! Release build, one core, `bench_ck1` and `bench_ck1_worst_cases` on the development
+//! workstation (December 2026); times are per scan:
+//!
+//! | Body | Size | Time |
+//! |---|---|---|
+//! | Chat, messages first, long history after | 592 KB | 0.5 us |
+//! | Responses, token-dense function calls after the first user item | 1.0 MB | 0.4 us |
+//! | Chat, 40 KB tool list before the messages | 592 KB | 39 us |
+//! | Worst: 256 long system messages before the user message | 254 KB | 57 us |
+//! | Worst: 255 KiB of numeric tools before the messages | 261 KB | 0.36 ms |
+//! | Worst: one 255 KiB escaped string before the messages | 261 KB | 0.52 ms |
+//! | Worst: 256-part messages filling the window (about 9,500 parts) | 250 KB | 0.67 ms |
+//!
+//! Typical requests are far under the 50 us target; the worst cases are bounded by the window and
+//! the caps. Memory is proportional to the entries and parts kept (at most the window's worth of
+//! strings, mostly borrowed) plus `serde_json`'s scratch buffer for the longest escaped string.
+//!
+//! Design note (D-PERF-01): the SDD quotes about 0.3 ms for the worst case. The per-message part
+//! cap does not bound the total number of parts, so many small parts spread over up to 256
+//! messages reach 0.67 ms here. A cap on the total parts before the stop point (for example
+//! 1,024) would bound it near the tools case; it is left out until the SDD decides.
 
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
@@ -192,6 +242,10 @@ use xxhash_rust::xxh3::Xxh3;
 pub const PARSE_WINDOW_BYTES: usize = 256 * 1024;
 /// How much of a completions prompt is hashed, in bytes: 4 KiB.
 pub const COMPLETIONS_PROMPT_BYTES: usize = 4 * 1024;
+/// Most entries (messages or input items) allowed before the first user message (D-SG-11).
+pub const MAX_ENTRIES_BEFORE_USER: usize = 256;
+/// Most content parts allowed in one message (D-SG-11).
+pub const MAX_PARTS_PER_MESSAGE: usize = 256;
 
 /// The OpenAI endpoints a conversation key can be computed for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -231,6 +285,9 @@ pub enum NoKey {
     EmptyText,
     /// A tool call or other non-message item before the first user message.
     ToolCallBeforeUser,
+    /// More than [`MAX_ENTRIES_BEFORE_USER`] entries before the first user message, or more than
+    /// [`MAX_PARTS_PER_MESSAGE`] parts in one message.
+    TooManyEntries,
     /// A role, content, part, instructions or prompt shape that `ck1` does not cover.
     UnsupportedContent,
 }
@@ -245,6 +302,7 @@ impl NoKey {
             Self::NoUserMessage => "no_user_message",
             Self::EmptyText => "empty_text",
             Self::ToolCallBeforeUser => "tool_call_before_user",
+            Self::TooManyEntries => "too_many_entries",
             Self::UnsupportedContent => "unsupported_content",
         }
     }
@@ -259,11 +317,13 @@ impl fmt::Display for NoKey {
 /// Whether the request is a conversation's first turn (D-SG-12). Not part of the key.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Turn {
-    /// Nothing follows the first user message: a new conversation.
+    /// The list ends after the first user message, or the next element is another user, system
+    /// or developer message: a new conversation.
     First,
-    /// Another element follows the first user message: a later turn.
+    /// The next element is an assistant, tool or function message, or a Responses item that is
+    /// not a message: a later turn.
     Continuing,
-    /// Not known: completions, no key, or malformed bytes right after the first user message.
+    /// Not known: completions, no key, or a next element whose role or type cannot be read.
     #[default]
     Unknown,
 }
@@ -817,13 +877,22 @@ impl<'de> Visitor<'de> for Items<'_, 'de> {
 
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
         let scan = self.scan;
+        let mut before_user = 0usize;
         while let Some(entry) = seq.next_element_seed(Message { scan })? {
             let is_user = entry.role == "user";
+            if !is_user {
+                // D-SG-11 (SRD SEL-15): bounded scan cost (D-PERF-01).
+                before_user += 1;
+                if before_user > MAX_ENTRIES_BEFORE_USER {
+                    return Err(scan.no_key(NoKey::TooManyEntries));
+                }
+            }
             scan.entries.borrow_mut().push(entry);
             if is_user {
                 scan.user_found.set(true);
-                // D-SG-12 (SRD SEL-15): one more element or the end of the array decides the
-                // turn. The probe aborts before parsing the element, so the scan stops here.
+                // D-SG-12 (SRD SEL-15): the end of the array, or the role or type of the next
+                // element, decides the turn. The probe stops as soon as it knows, so the scan
+                // reads at most the start of one more element.
                 if seq.next_element_seed(TurnProbe { scan })?.is_none() {
                     scan.turn.set(Turn::First);
                 }
@@ -866,18 +935,96 @@ impl<'de> Visitor<'de> for Items<'_, 'de> {
     }
 }
 
-/// Called only when an element follows the first user message: marks the turn as continuing and
-/// aborts without reading the element.
+/// Called only when an element follows the first user message: reads the element's members up
+/// to its `role` (or, for Responses, a non-message `type`), sets the turn and aborts. Members
+/// before that are skipped (validated); nothing after it is read.
 struct TurnProbe<'s, 'de> {
     scan: &'s ScanState<'de>,
+}
+
+impl<'s, 'de> TurnProbe<'s, 'de> {
+    fn decide<T, E: de::Error>(self, turn: Turn) -> Result<T, E> {
+        self.scan.turn.set(turn);
+        Err(self.scan.finish())
+    }
+
+    fn unknown<T, E: de::Error>(self) -> Result<T, E> {
+        self.decide(Turn::Unknown)
+    }
+}
+
+/// The turn a next element with this `role` means.
+fn turn_for_role(role: &str) -> Turn {
+    match role {
+        "assistant" | "tool" | "function" => Turn::Continuing,
+        "user" | "system" | "developer" => Turn::First,
+        _ => Turn::Unknown,
+    }
 }
 
 impl<'de> DeserializeSeed<'de> for TurnProbe<'_, 'de> {
     type Value = ();
 
-    fn deserialize<D: de::Deserializer<'de>>(self, _: D) -> Result<(), D::Error> {
-        self.scan.turn.set(Turn::Continuing);
-        Err(self.scan.finish())
+    fn deserialize<D: de::Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for TurnProbe<'_, 'de> {
+    type Value = ();
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("the element after the first user message")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        let responses = self.scan.endpoint == Endpoint::Responses;
+        let mut seen = Seen::new(["role", "type"]);
+        while let Some(key) = map.next_key_seed(CowStr)? {
+            match seen.first(&key) {
+                Some(0) => {
+                    return match map.next_value_seed(AnyValue)? {
+                        Value::Str(role) => self.decide(turn_for_role(&role)),
+                        _ => self.unknown(),
+                    };
+                }
+                Some(1) if responses => match map.next_value_seed(AnyValue)? {
+                    Value::Str(kind) if kind == "message" => {}
+                    Value::Str(_) => return self.decide(Turn::Continuing),
+                    _ => return self.unknown(),
+                },
+                _ => map.next_value_seed(Skip)?,
+            }
+        }
+        self.unknown()
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, _: A) -> Result<(), A::Error> {
+        self.unknown()
+    }
+
+    fn visit_str<E: de::Error>(self, _: &str) -> Result<(), E> {
+        self.unknown()
+    }
+
+    fn visit_unit<E: de::Error>(self) -> Result<(), E> {
+        self.unknown()
+    }
+
+    fn visit_bool<E: de::Error>(self, _: bool) -> Result<(), E> {
+        self.unknown()
+    }
+
+    fn visit_i64<E: de::Error>(self, _: i64) -> Result<(), E> {
+        self.unknown()
+    }
+
+    fn visit_u64<E: de::Error>(self, _: u64) -> Result<(), E> {
+        self.unknown()
+    }
+
+    fn visit_f64<E: de::Error>(self, _: f64) -> Result<(), E> {
+        self.unknown()
     }
 }
 
@@ -1181,6 +1328,10 @@ impl<'de> Visitor<'de> for Content<'_, 'de> {
         let mut parts = Vec::new();
         while let Some(part) = seq.next_element_seed(ContentPart { scan: self.scan })? {
             parts.push(part);
+            // D-SG-11 (SRD SEL-15): bounded scan cost (D-PERF-01).
+            if parts.len() > MAX_PARTS_PER_MESSAGE {
+                return Err(self.scan.no_key(NoKey::TooManyEntries));
+            }
         }
         Ok(parts)
     }
@@ -1783,6 +1934,51 @@ mod tests {
         assert_eq!(chat(&format!("\x0c{{{user}}}")), Err(NoKey::NotAnObject));
     }
 
+    // D-SG-11 (SRD SEL-15): at most 256 entries before the first user message and 256 parts in a
+    // message (D-PERF-01 cost bound).
+    #[test]
+    fn entry_and_part_caps() {
+        let with_systems = |count: usize| {
+            let systems = vec![r#"{"role":"system","content":"s"}"#; count].join(",");
+            format!(r#"{{"messages":[{systems},{{"role":"user","content":"x"}}]}}"#)
+        };
+        assert!(chat(&with_systems(MAX_ENTRIES_BEFORE_USER)).is_ok());
+        assert_eq!(
+            chat(&with_systems(MAX_ENTRIES_BEFORE_USER + 1)),
+            Err(NoKey::TooManyEntries)
+        );
+        let with_parts = |count: usize| {
+            let parts = vec![r#"{"type":"text","text":"p"}"#; count].join(",");
+            format!(r#"{{"messages":[{{"role":"user","content":[{parts}]}}]}}"#)
+        };
+        assert!(chat(&with_parts(MAX_PARTS_PER_MESSAGE)).is_ok());
+        assert_eq!(
+            chat(&with_parts(MAX_PARTS_PER_MESSAGE + 1)),
+            Err(NoKey::TooManyEntries)
+        );
+        // Responses input items count the same way; instructions are not an entry.
+        let items =
+            vec![r#"{"role":"developer","content":"d"}"#; MAX_ENTRIES_BEFORE_USER].join(",");
+        assert!(
+            responses(&format!(
+                r#"{{"instructions":"i","input":[{items},{{"role":"user","content":"x"}}]}}"#
+            ))
+            .is_ok()
+        );
+    }
+
+    // D-SG-31 (SRD SVC-04): a number that overflows a 64-bit float is invalid before the stop.
+    #[test]
+    fn overflowing_number_before_the_stop_is_invalid() {
+        let user = r#""messages":[{"role":"user","content":"x"}]"#;
+        assert_eq!(
+            chat(&format!(r#"{{"top_p":1e400,{user}}}"#)),
+            Err(NoKey::InvalidJson)
+        );
+        assert!(chat(&format!(r#"{{"top_p":1e300,{user}}}"#)).is_ok());
+        assert!(chat(&format!(r#"{{{user},"top_p":1e400}}"#)).is_ok());
+    }
+
     // D-SG-31 (SRD SVC-04): nesting is limited to 127 arrays or objects, top-level included.
     #[test]
     fn nesting_limit_is_127_levels() {
@@ -1810,10 +2006,43 @@ mod tests {
             ),
             Turn::First
         );
+        // The next element's role decides, and nothing after it is read.
         assert_eq!(
-            chat_turn(r#"{"messages":[{"role":"user","content":"x"}, {"role":"assistant"#),
+            chat_turn(
+                r#"{"messages":[{"role":"user","content":"x"}, {"content":"y","role":"assistant","#
+            ),
             Turn::Continuing
         );
+        assert_eq!(
+            chat_turn(r#"{"messages":[{"role":"user","content":"x"},{"role":"tool","#),
+            Turn::Continuing
+        );
+        // Several user messages (a RAG prompt) or a system message next: still a first turn.
+        assert_eq!(
+            chat_turn(
+                r#"{"messages":[{"role":"user","content":"docs"},{"role":"user","content":"q"}]}"#
+            ),
+            Turn::First
+        );
+        assert_eq!(
+            chat_turn(r#"{"messages":[{"role":"user","content":"x"},{"role":"system","#),
+            Turn::First
+        );
+        // Anything else is unknown, and the key stands.
+        for tail in [
+            ",]}",
+            ",}",
+            ",",
+            ",1]",
+            r#",{"role":7}]"#,
+            r#",{"content":"y"}]"#,
+            r#",{"role":"x"#,
+        ] {
+            let body = format!(r#"{{"messages":[{{"role":"user","content":"x"}}{tail}"#);
+            let result = scan(Endpoint::ChatCompletions, body.as_bytes(), ACCOUNT, MODEL);
+            assert_eq!(result.turn, Turn::Unknown, "{tail}");
+            assert!(result.key.is_ok(), "{tail}");
+        }
         // A few-shot prompt (assistant before the first user message) is a first turn.
         assert_eq!(
             chat_turn(
@@ -1835,6 +2064,18 @@ mod tests {
         assert_eq!(
             responses_turn(r#"{"input":[{"role":"user","content":"x"},{"type":"function_call"}]}"#),
             Turn::Continuing
+        );
+        assert_eq!(
+            responses_turn(
+                r#"{"input":[{"role":"user","content":"x"},{"type":"message","role":"assistant"}]}"#
+            ),
+            Turn::Continuing
+        );
+        assert_eq!(
+            responses_turn(
+                r#"{"input":[{"role":"user","content":"x"},{"type":"message","role":"user"}]}"#
+            ),
+            Turn::First
         );
         assert_eq!(
             turn(Endpoint::Completions, r#"{"prompt":"x"}"#),
@@ -1872,7 +2113,8 @@ mod tests {
                 r#"{"messages":[{"role":"system","content":"S"},{"role":"user","content":"Q1"}]}"#
             )
         );
-        assert_eq!(result.turn, Turn::Continuing);
+        // The byte after the comma is not JSON, so the turn is unknown.
+        assert_eq!(result.turn, Turn::Unknown);
         // The same for Responses, which used to scan to the end of the window.
         let head = r#"{"input":[{"role":"user","content":"Q1"},"#;
         let mut body = head.as_bytes().to_vec();
@@ -2009,6 +2251,64 @@ mod tests {
             let per_call = start.elapsed() / iterations;
             println!(
                 "ck1 {name}: body {} bytes, {per_call:?} per call",
+                body.len()
+            );
+        }
+    }
+
+    /// Worst cases inside the window (D-PERF-01), with the entry and part caps. Run with
+    /// `cargo test --release -p dynamo-pool-link --lib bench_ck1_worst_cases -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "micro-benchmark; run explicitly in release mode"]
+    fn bench_ck1_worst_cases() {
+        let fill = |unit: &str, budget: usize| unit.repeat(budget / unit.len());
+        let user = r#"{"role":"user","content":"Summarize."}"#;
+        // 1. Token-dense tools filling the window before the messages.
+        let numbers = fill("0.125,", 255 * 1024);
+        let tools_first = format!(r#"{{"tools":[{}0],"messages":[{user}]}}"#, numbers);
+        // 2. The maximum 256 system messages, each long, filling the window.
+        let long_text = "x".repeat(250 * 1024 / 256 - 40);
+        let systems =
+            vec![format!(r#"{{"role":"system","content":"{long_text}"}}"#); 256].join(",");
+        let many_entries = format!(r#"{{"messages":[{systems},{user}]}}"#);
+        // 3. As many 256-part messages as fit in the window.
+        let part = r#"{"type":"text","text":"p"}"#;
+        let message = format!(
+            r#"{{"role":"system","content":[{}]}}"#,
+            vec![part; 256].join(",")
+        );
+        let count = 250 * 1024 / message.len();
+        let many_parts = format!(
+            r#"{{"messages":[{},{user}]}}"#,
+            vec![message.as_str(); count].join(",")
+        );
+        // 4. One escaped string filling the window (serde_json's scratch buffer grows).
+        let escaped = format!(
+            r#"{{"tools":"{}","messages":[{user}]}}"#,
+            fill("\\n", 255 * 1024)
+        );
+        for (name, body) in [
+            ("255 KiB numeric tools first", &tools_first),
+            ("256 long system messages", &many_entries),
+            ("256-part messages filling the window", &many_parts),
+            ("255 KiB escaped string first", &escaped),
+        ] {
+            assert!(body.len() <= PARSE_WINDOW_BYTES, "{name}: {}", body.len());
+            let result = scan(Endpoint::ChatCompletions, body.as_bytes(), ACCOUNT, MODEL);
+            assert!(result.key.is_ok(), "{name}: {:?}", result.key);
+            let iterations = 200;
+            let start = Instant::now();
+            for _ in 0..iterations {
+                std::hint::black_box(scan(
+                    Endpoint::ChatCompletions,
+                    std::hint::black_box(body.as_bytes()),
+                    ACCOUNT,
+                    MODEL,
+                ));
+            }
+            let per_call = start.elapsed() / iterations;
+            println!(
+                "ck1 worst case, {name}: body {} bytes, {per_call:?} per call",
                 body.len()
             );
         }

@@ -9,6 +9,10 @@
 //! Each keyed vector also carries `layout`, the byte string the spec hashes, built independently
 //! of this implementation, so the test checks the reference implementation against the written
 //! byte layout and not only against its own past output.
+//!
+//! `body` is a string or a list of parts (a string, `{"repeat": s, "times": n}` or
+//! `{"hex": h}`), so large and byte-level bodies (invalid UTF-8, a window cut inside a UTF-8
+//! sequence) are shared vectors too; the file's `about` describes the form.
 
 use std::collections::HashMap;
 
@@ -28,7 +32,7 @@ struct Vector {
     endpoint: String,
     caller_account: String,
     model: String,
-    body: String,
+    body: serde_json::Value,
     layout: Option<String>,
     expected: Option<String>,
     no_key: Option<String>,
@@ -40,6 +44,32 @@ fn vectors() -> Vec<Vector> {
         .expect("tests/vectors/ck1.json must parse");
     assert_eq!(file.spec, "ck1");
     file.vectors
+}
+
+/// The body bytes: a string, or the concatenation of its parts.
+fn body_bytes(body: &serde_json::Value) -> Vec<u8> {
+    match body {
+        serde_json::Value::String(text) => text.as_bytes().to_vec(),
+        serde_json::Value::Array(parts) => parts.iter().flat_map(part_bytes).collect(),
+        other => panic!("body must be a string or a list of parts: {other}"),
+    }
+}
+
+fn part_bytes(part: &serde_json::Value) -> Vec<u8> {
+    if let Some(text) = part.as_str() {
+        return text.as_bytes().to_vec();
+    }
+    if let (Some(repeat), Some(times)) = (part["repeat"].as_str(), part["times"].as_u64()) {
+        return repeat.repeat(times as usize).into_bytes();
+    }
+    let hex = part["hex"]
+        .as_str()
+        .unwrap_or_else(|| panic!("unknown body part {part}"));
+    assert!(hex.len().is_multiple_of(2), "odd hex part {hex}");
+    (0..hex.len())
+        .step_by(2)
+        .map(|at| u8::from_str_radix(&hex[at..at + 2], 16).expect("hex digits"))
+        .collect()
 }
 
 fn endpoint(name: &str) -> Endpoint {
@@ -66,7 +96,7 @@ fn every_ck1_vector_matches() {
         );
         let scanned = scan(
             endpoint(&vector.endpoint),
-            vector.body.as_bytes(),
+            &body_bytes(&vector.body),
             &vector.caller_account,
             &vector.model,
         );

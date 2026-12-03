@@ -120,7 +120,9 @@ impl From<PoolShare> for ModelState {
 
 // D-PRL-08 (SRD PRL-03): wire ModelState -> PoolShare, a direct field mapping.
 impl From<ModelState> for PoolShare {
-    /// No stats become stats with every field unknown.
+    /// No stats (`None`) and stats with every field unknown (`Some(ModelStats::default())`)
+    /// both become stats with every field unknown; converting back gives `None`. The two wire
+    /// forms mean the same (no known value), so this is the only normalisation in the mapping.
     fn from(state: ModelState) -> Self {
         Self {
             model: state.model,
@@ -302,17 +304,19 @@ pub const FRONTEND_LOAD_SOURCE: &str = "frontend_load";
 pub const MIN_RATE_INTERVAL: Duration = Duration::from_secs(1);
 
 #[cfg(feature = "dynamo")]
-pub use dynamo_conversion::{PreviousFrontendLoad, pool_shares_from_frontend_load};
+pub use dynamo_conversion::{PreviousFrontendLoad, RateBaseline, pool_shares_from_frontend_load};
 
 #[cfg(feature = "dynamo")]
 mod dynamo_conversion {
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use dynamo_metrics::load::{FrontendLoadFrame, FrontendModelLoad};
 
     use super::{FRONTEND_LOAD_SOURCE, MIN_RATE_INTERVAL, ModelStats, ModelStatus, PoolShare};
 
-    /// The relay role's previous frame, for rates.
+    /// The relay role's previous frame, for rates. It must be at least [`MIN_RATE_INTERVAL`]
+    /// old, so passing the immediately previous frame of a 10 ms coalescing loop gives no rate;
+    /// [`RateBaseline`] keeps a suitable frame.
     #[derive(Clone, Copy, Debug)]
     pub struct PreviousFrontendLoad<'a> {
         /// The previous frame.
@@ -320,6 +324,62 @@ mod dynamo_conversion {
         /// Monotonic time since it was read (for example `Instant::elapsed`); a wall-clock step
         /// cannot distort a rate.
         pub elapsed: Duration,
+    }
+
+    // D-PRL-08 (SRD PRL-07, SEL-04): rate baselines that are always at least MIN_RATE_INTERVAL old.
+    /// Keeps the baseline frames a relay role needs for `output_tps`, so every conversion after
+    /// the first [`MIN_RATE_INTERVAL`] or two gets a rate, however often the relay publishes.
+    ///
+    /// It holds two frames: the newest baseline, which advances to the current frame only once
+    /// it is [`MIN_RATE_INTERVAL`] old, and the baseline before it, which the rate is measured
+    /// against (so it is between one and two intervals old). A frame from another frontend
+    /// instance or incarnation resets both. The caller passes monotonic `Instant`s; nothing here
+    /// reads a clock.
+    #[derive(Clone, Debug, Default)]
+    pub struct RateBaseline {
+        newest: Option<(FrontendLoadFrame, Instant)>,
+        older: Option<(FrontendLoadFrame, Instant)>,
+    }
+
+    impl RateBaseline {
+        /// An empty baseline: the first conversions have no rate.
+        pub fn new() -> Self {
+            Self::default()
+        }
+
+        /// Convert `frame`, read at monotonic `now` and wall time `collected_at_unix_ms`, with
+        /// rates against the baseline, then advance the baseline if it is old enough.
+        pub fn pool_shares(
+            &mut self,
+            frame: &FrontendLoadFrame,
+            now: Instant,
+            collected_at_unix_ms: u64,
+            draining: bool,
+        ) -> Vec<PoolShare> {
+            let same_source = |(baseline, _): &(FrontendLoadFrame, Instant)| {
+                baseline.frontend_instance_id == frame.frontend_instance_id
+                    && baseline.incarnation == frame.incarnation
+            };
+            if !self.newest.as_ref().is_some_and(same_source) {
+                self.older = None;
+                self.newest = Some((frame.clone(), now));
+            }
+            let previous = self
+                .older
+                .as_ref()
+                .map(|(baseline, at)| PreviousFrontendLoad {
+                    frame: baseline,
+                    elapsed: now.saturating_duration_since(*at),
+                });
+            let shares =
+                pool_shares_from_frontend_load(frame, collected_at_unix_ms, draining, previous);
+            if let Some((_, at)) = &self.newest
+                && now.saturating_duration_since(*at) >= MIN_RATE_INTERVAL
+            {
+                self.older = self.newest.replace((frame.clone(), now));
+            }
+            shares
+        }
     }
 
     // D-PRL-08 (SRD PRL-07, SEL-04): FrontendLoadFrame -> PoolShare, unknown fields stay None.
@@ -511,6 +571,34 @@ mod dynamo_conversion {
             assert_eq!(shares[0].stats.output_tps, None);
         }
 
+        // D-PRL-08 (SRD PRL-07, SEL-04): a 10 ms publish loop still gets a rate once the baseline
+        // is old enough, and a new incarnation resets it.
+        #[test]
+        fn rate_baseline_gives_rates_at_any_publish_rate() {
+            let start = Instant::now();
+            let mut baseline = RateBaseline::new();
+            let at = |ms: u64| start + Duration::from_millis(ms);
+            let mut rates = Vec::new();
+            // 2,000 output tokens per second, published every 10 ms for 3 s.
+            for step in 0..=300u64 {
+                let current = frame(1, step * 20, true);
+                let shares = baseline.pool_shares(&current, at(step * 10), step * 10, false);
+                rates.push(shares[0].stats.output_tps);
+            }
+            assert!(
+                rates[..100].iter().all(Option::is_none),
+                "no rate before 1 s"
+            );
+            for rate in &rates[200..] {
+                let rate = rate.expect("a rate once the older baseline exists");
+                assert!((rate - 2_000.0).abs() < 1e-6, "{rate}");
+            }
+            // A new incarnation resets the baseline: no rate until it is old enough again.
+            let restarted = frame(2, 10, true);
+            let shares = baseline.pool_shares(&restarted, at(3_010), 3_010, false);
+            assert_eq!(shares[0].stats.output_tps, None);
+        }
+
         // D-PRL-08 (SRD PRL-03): draining never hides a model that cannot serve.
         #[test]
         fn frontend_load_status_prefers_not_ready_over_draining() {
@@ -671,6 +759,22 @@ mod tests {
             bare_state
         );
         assert_eq!(ModelState::from(PoolShare::from(state.clone())), state);
+
+        // The one normalisation: stats with every field unknown are the same as no stats.
+        let empty_stats = ModelState {
+            model: "m".to_owned(),
+            stats: Some(ModelStats::default()),
+            ..ModelState::default()
+        };
+        let share = PoolShare::from(empty_stats.clone());
+        assert_eq!(share, PoolShare::unknown("m"));
+        assert_eq!(
+            ModelState::from(share),
+            ModelState {
+                stats: None,
+                ..empty_stats
+            }
+        );
     }
 
     // D-PRL-08 (SRD PRL-03, SEL-04): a share survives the control-stream encoding unchanged.

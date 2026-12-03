@@ -68,10 +68,13 @@ const FORBIDDEN: [&str; 30] = [
     "extern crate",
 ];
 
-/// The only allowed matches: the ignored micro-benchmark in `conversation_key` times itself.
-const ALLOWED: [(&str, &str); 2] = [
+/// The only allowed matches: the micro-benchmarks in `conversation_key` time themselves, and a
+/// `state` test takes a monotonic reference point.
+const ALLOWED: [(&str, &str); 3] = [
     ("conversation_key", "use std::time::Instant;"),
     ("conversation_key", "let start = Instant::now();"),
+    // The RateBaseline test needs a monotonic reference; RateBaseline itself takes `now`.
+    ("state", "let start = Instant::now();"),
 ];
 
 /// Replace every `/* ... */` block comment (nested ones included) by spaces, keeping newlines so
