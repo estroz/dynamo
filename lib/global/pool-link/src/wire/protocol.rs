@@ -3,10 +3,11 @@
 
 //! Request-stream frames and the tunnel handshake (SDD 3.8, D-API-04; SRD PXY-01, SVC-04).
 //!
-//! Moved byte-compatibly from nvcf `stargate-protocol/src/protocol.rs`. Request streams are
-//! unchanged: one headers frame, any number of body frames, an optional trailers frame. The
-//! handshake gains the v2 fields of D-API-04 with new ordinals, so released v1 peers and this
-//! code read each other's handshakes.
+//! Moved wire-compatibly from nvcf `stargate-protocol/src/protocol.rs`. Request streams are
+//! unchanged, byte for byte: one headers frame, any number of body frames, an optional trailers
+//! frame. The handshake gains the v2 fields of D-API-04 with new ordinals, so released v1 peers
+//! and this code read each other's handshakes. `ALPN_PROTOCOL` is removed (see the `wire`
+//! module docs).
 
 use crate::wire::ProtocolError;
 use crate::wire::common::{append_header_entry, header_value_to_str};
@@ -16,12 +17,10 @@ use capnp::message::{TypedBuilder, TypedReader};
 use capnp::traits::Owned;
 use http::HeaderMap;
 use quinn::VarInt;
-
-/// Historical ALPN name of the raw QUIC tunnel. Unused, as it was in `stargate-protocol`: raw
-/// QUIC tunnels negotiate no ALPN (see [`crate::wire::TunnelTransportProtocol::alpn_protocols`]).
-/// Kept so the nvcf re-export stays source-compatible; D-API-04 leaves using it as
-/// `stargate-quic/2` or removing it to a later version.
-pub const ALPN_PROTOCOL: &str = "stargate-quic/1";
+use std::collections::hash_map::RandomState;
+use std::hash::{BuildHasher, Hasher};
+use std::sync::OnceLock;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 // D-SG-17 (SRD SEC-L2-08): handshakes arrive before authentication, so their size is capped
 // before decoding instead of using the 1 GB request-stream limit.
@@ -517,10 +516,12 @@ fn validate_quic_header_count(entry_count: usize) -> Result<(), ProtocolError> {
 /// The first message a tunnel client writes, on the first bidirectional stream.
 ///
 /// Fields 0-1 are the released v1 handshake. The v2 fields default to what a v1 peer leaves on
-/// the wire, so `HandshakeRequest { inference_server_id, auth_token, ..Default::default() }` is
-/// exactly a v1 handshake and a decoded v1 handshake has `protocol_version == 0`,
-/// `replica_id == None` and `incarnation == 0`.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// the wire, so `HandshakeRequest { inference_server_id, auth_token, ..Default::default() }`
+/// decodes as a v1 handshake (in released readers and here), and a decoded v1 handshake has
+/// `protocol_version == 0`, `replica_id == None` and `incarnation == 0`.
+///
+/// `Debug` redacts `auth_token`.
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct HandshakeRequest {
     /// Legacy registration join key. A v2 pool proxy sets it to its replica ID.
     pub inference_server_id: String,
@@ -531,15 +532,82 @@ pub struct HandshakeRequest {
     pub protocol_version: u16,
     /// Pool proxy replica ID (pod UID). `None` for v1 clients.
     pub replica_id: Option<String>,
-    /// Replica incarnation, a random non-zero value chosen at process start (D-SG-08). 0 means
-    /// not sent; a v2 client must never choose 0.
+    /// Replica incarnation, from [`new_incarnation_for_process_start`]: ordered, non-zero
+    /// (D-SG-08). 0 means not sent, which only a v1 client may do.
     pub incarnation: u64,
+}
+
+impl std::fmt::Debug for HandshakeRequest {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("HandshakeRequest")
+            .field("inference_server_id", &self.inference_server_id)
+            .field(
+                "auth_token",
+                &self.auth_token.as_ref().map(|_| "<redacted>"),
+            )
+            .field("protocol_version", &self.protocol_version)
+            .field("replica_id", &self.replica_id)
+            .field("incarnation", &self.incarnation)
+            .finish()
+    }
+}
+
+// D-SG-08 (SRD DSC-06, DSC-07, PRL-02, DSC-14): ordered incarnations, so "higher replaces,
+// lower is dropped" holds across restarts.
+/// Builds an incarnation from a process start time and 16 random bits:
+/// `(start_unix_ms << 16) | random_low_bits`, never 0 (0 maps to 1).
+///
+/// A later start time always gives a higher incarnation; the random bits separate replicas that
+/// share a replica ID and start in the same millisecond. Start times beyond the year 10889 lose
+/// their top bits.
+pub fn incarnation_from_parts(start_unix_ms: u64, random_low_bits: u16) -> u64 {
+    ((start_unix_ms << 16) | u64::from(random_low_bits)).max(1)
+}
+
+// D-SG-08 (SRD DSC-06, DSC-07, PRL-02): the incarnation every v2 client sends.
+/// This process's incarnation, fixed by the first call (call it at startup): the current Unix
+/// time in milliseconds and 16 random bits, combined by [`incarnation_from_parts`]. Every later
+/// call returns the same value. A clock before the Unix epoch counts as time 0.
+pub fn new_incarnation_for_process_start() -> u64 {
+    static INCARNATION: OnceLock<u64> = OnceLock::new();
+    *INCARNATION.get_or_init(|| {
+        let start_unix_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|elapsed| u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX))
+            .unwrap_or(0);
+        // RandomState is seeded from the OS per process; an empty hash of it is a random value.
+        let random_low_bits = RandomState::new().build_hasher().finish() as u16;
+        incarnation_from_parts(start_unix_ms, random_low_bits)
+    })
 }
 
 impl HandshakeRequest {
     /// Whether the client is a legacy v1 peer (request streams only, no control stream).
     pub fn is_legacy(&self) -> bool {
         crate::wire::is_legacy_protocol_version(self.protocol_version)
+    }
+
+    // D-SG-08 (SRD DSC-07, PRL-02): a v2 client must identify its replica and incarnation.
+    /// Checks the v2 rules: when `protocol_version` is 2 or more, `replica_id` must be present
+    /// and non-empty and `incarnation` non-zero. v1 handshakes always pass. The acceptor calls
+    /// this after [`read_handshake`] and rejects the handshake with the error's message as the
+    /// ack reason; [`read_handshake`] itself does not, so the acceptor can still answer.
+    pub fn validate(&self) -> Result<(), ProtocolError> {
+        if self.is_legacy() {
+            return Ok(());
+        }
+        if self.replica_id.as_deref().is_none_or(str::is_empty) {
+            return Err(ProtocolError::ProtocolViolation(
+                "v2 handshake without replica_id".to_string(),
+            ));
+        }
+        if self.incarnation == 0 {
+            return Err(ProtocolError::ProtocolViolation(
+                "v2 handshake with incarnation 0".to_string(),
+            ));
+        }
+        Ok(())
     }
 
     pub fn to_builder(&self) -> Result<TypedBuilder<quic_capnp::handshake::Owned>, ProtocolError> {
@@ -953,5 +1021,119 @@ mod tests {
             HandshakeRequest::from_reader(reader),
             "non-UTF8 inference_server_id in handshake:",
         );
+    }
+
+    fn v2_request(token_len: usize) -> HandshakeRequest {
+        HandshakeRequest {
+            inference_server_id: "pod-uid-1".to_owned(),
+            auth_token: Some("t".repeat(token_len)),
+            protocol_version: crate::wire::PROTOCOL_VERSION,
+            replica_id: Some("pod-uid-1".to_owned()),
+            incarnation: incarnation_from_parts(1_764_720_000_000, 7),
+        }
+    }
+
+    // D-SG-08 (SRD DSC-07, PRL-02): v2 handshakes must carry a replica ID and incarnation.
+    #[test]
+    fn validate_rejects_v2_handshakes_without_identity() {
+        assert!(v2_request(8).validate().is_ok());
+        for (request, expected) in [
+            (
+                HandshakeRequest {
+                    replica_id: None,
+                    ..v2_request(8)
+                },
+                "without replica_id",
+            ),
+            (
+                HandshakeRequest {
+                    replica_id: Some(String::new()),
+                    ..v2_request(8)
+                },
+                "without replica_id",
+            ),
+            (
+                HandshakeRequest {
+                    incarnation: 0,
+                    ..v2_request(8)
+                },
+                "incarnation 0",
+            ),
+        ] {
+            assert_protocol_violation(request.validate(), expected);
+        }
+        let legacy = HandshakeRequest {
+            inference_server_id: "pylon-a".to_owned(),
+            ..Default::default()
+        };
+        assert!(legacy.validate().is_ok());
+    }
+
+    // D-SG-08 (SRD DSC-07, PRL-02): incarnations are ordered by start time and never 0.
+    #[test]
+    fn incarnations_are_ordered_and_non_zero() {
+        assert_eq!(incarnation_from_parts(0, 0), 1);
+        assert!(incarnation_from_parts(1_000, 0) > incarnation_from_parts(999, u16::MAX));
+        assert_eq!(incarnation_from_parts(1, 2), (1 << 16) | 2);
+        let incarnation = new_incarnation_for_process_start();
+        assert_ne!(incarnation, 0);
+        assert_eq!(incarnation, new_incarnation_for_process_start());
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        assert!(incarnation >> 16 <= now_ms);
+    }
+
+    #[test]
+    fn handshake_debug_redacts_auth_token() {
+        let rendered = format!("{:?}", v2_request(4));
+        assert!(!rendered.contains("tttt"), "{rendered}");
+        assert!(rendered.contains("<redacted>"));
+    }
+
+    // D-SG-17 (SRD SEC-L2-08): realistic tokens fit the handshake cap; a handshake over it is
+    // rejected by the size limit.
+    #[tokio::test]
+    async fn handshake_cap_accepts_large_tokens_and_rejects_oversize() {
+        let (client, server, _client_endpoint, _server_endpoint) =
+            crate::wire::test_support::quic_pair().await;
+        for token_len in [8 * 1024, 60 * 1024, 70 * 1024] {
+            let request = v2_request(token_len);
+            let (mut tx, _rx) = client.open_bi().await.unwrap();
+            write_handshake(&mut tx, &request).await.unwrap();
+            tx.finish().unwrap();
+            let (_server_tx, mut server_rx) = server.accept_bi().await.unwrap();
+            let result = read_handshake(&mut server_rx).await;
+            if token_len < MAX_HANDSHAKE_BYTES {
+                assert_eq!(result.unwrap(), request, "token of {token_len} bytes");
+            } else {
+                let Err(ProtocolError::Capnp(error)) = result else {
+                    panic!("expected a size error for a {token_len}-byte token");
+                };
+                assert!(error.to_string().contains("too large"), "{error}");
+            }
+        }
+    }
+
+    // The handshake and control caps must not leak into request streams: a body frame larger
+    // than both still reads (request streams keep the released 1 GB limit).
+    #[tokio::test]
+    async fn request_streams_keep_their_limit() {
+        let (client, server, _client_endpoint, _server_endpoint) =
+            crate::wire::test_support::quic_pair().await;
+        let body = Bytes::from(vec![7_u8; 1024 * 1024]);
+        let (mut tx, _rx) = client.open_bi().await.unwrap();
+        write_body_to_stream(&mut tx, body.clone()).await.unwrap();
+        tx.finish().unwrap();
+        let (_server_tx, mut server_rx) = server.accept_bi().await.unwrap();
+        let Some(QuicBodyOrTrailer::Body(received)) =
+            read_body_or_trailer_from_stream(&mut server_rx)
+                .await
+                .unwrap()
+        else {
+            panic!("expected a body frame");
+        };
+        assert_eq!(received, body);
     }
 }

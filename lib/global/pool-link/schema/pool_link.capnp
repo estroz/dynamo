@@ -74,7 +74,8 @@ struct Handshake {
     replicaId         @3 :Text;
     # Pool proxy replica identity (pod UID). Null for v1 peers.
     incarnation       @4 :UInt64;
-    # Random non-zero 64-bit value chosen at process start (D-SG-08). 0 means not sent.
+    # (process start Unix ms << 16) | 16 random bits, never 0 (D-SG-08): a restarted replica
+    # has a higher incarnation. 0 means not sent; v2 clients must send it.
 }
 
 struct HandshakeAck {
@@ -94,7 +95,8 @@ struct HandshakeAck {
 
 # ---------------------------------------------------------------------------------------------
 # Control stream (D-API-05). The first bidirectional stream the pool proxy opens after an
-# accepted v2 handshake. Each frame is one Cap'n Proto message, size-capped before decoding.
+# accepted v2 handshake. Each frame is one Cap'n Proto message, size-capped before decoding,
+# and every list has an element limit checked before decoding (src/wire/control.rs).
 # ---------------------------------------------------------------------------------------------
 
 struct ControlFrame {
@@ -119,6 +121,7 @@ struct PoolHello {
     # changes (DSC-14). Replaces everything earlier hellos from this replica said.
     replicaId           @0 :Text;
     incarnation         @1 :UInt64;
+    # Same value as the handshake's; never 0. replicaId must be non-empty.
     revision            @2 :UInt64;
     # Monotonic within one incarnation, shared with stateUpdate.
     backendKind         @3 :Text;
@@ -150,6 +153,11 @@ struct StateUpdate {
     # not listed keep their previous state. An update with no models is a heartbeat.
     revision @0 :UInt64;
     models   @1 :List(ModelState);
+    observedAtUnixMs @2 :UInt64;
+    # When the sender sampled this update. Freshness of a value uses its group's own observed
+    # time when non-zero, else this, else the receipt time. Every update (an empty one too)
+    # confirms that all values this replica incarnation reported earlier and did not list are
+    # still current as of this time. 0 means not sent.
 }
 
 enum ModelStatus {
@@ -173,11 +181,13 @@ struct ModelState {
     status                 @1 :ModelStatus;
     admission              @2 :Admission;
     stateObservedAtUnixMs  @3 :UInt64;
-    # When status and admission were observed. 0 means unknown age.
+    # When status and admission were observed. 0: use StateUpdate.observedAtUnixMs.
     stats                  @4 :ModelStats;
     # Null when no stats are known.
     statsObservedAtUnixMs  @5 :UInt64;
-    # When the stats were observed. 0 means unknown age.
+    # When the proxy collected the stats; governs their freshness. 0: use
+    # StateUpdate.observedAtUnixMs. ModelStats.statsObservedAtUnixMs (@15) is the engine's own
+    # time, informational only.
 }
 
 struct ModelStats {

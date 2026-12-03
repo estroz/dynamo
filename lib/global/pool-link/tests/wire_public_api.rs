@@ -55,9 +55,10 @@ async fn raw_stream_methods_remain_public(send: &mut quinn::SendStream, recv: &m
     let _ = recv.recv_any().await.unwrap();
 }
 
-// D-API-04 (SRD SVC-04): every name nvcf's Stargate and Pylon import from `stargate_protocol`
-// resolves under `wire` with the same path, so `pub use dynamo_pool_link::wire::*;` is a
-// source-compatible replacement.
+// D-API-04 (SRD SVC-04): the public API kept from `stargate-protocol`. Every name nvcf's
+// Stargate and Pylon import from `stargate_protocol` resolves under `wire` with the same path.
+// `pub use dynamo_pool_link::wire::*;` is a source-compatible replacement except for three
+// struct literals that must add `..Default::default()` (see the `wire` module docs).
 #[allow(unused_imports)]
 mod nvcf_names {
     use dynamo_pool_link::wire::common::{
@@ -66,7 +67,7 @@ mod nvcf_names {
         header_value_to_str, is_hop_by_hop_header, queue_time_delta_ms, valid_last_mean_input_tps,
     };
     use dynamo_pool_link::wire::protocol::{
-        ALPN_PROTOCOL, QuicBodyOrTrailer, read_body_or_trailer_from_stream, read_from_stream,
+        QuicBodyOrTrailer, read_body_or_trailer_from_stream, read_from_stream,
         read_header_map_from_stream, write_body_to_stream, write_header_map_to_stream,
         write_trailer_map_to_stream,
     };
@@ -99,7 +100,7 @@ mod nvcf_names {
 }
 
 // D-API-04 (SRD SVC-04): v1 construction sites in nvcf compile against v2 types once they add
-// `..Default::default()`, and produce exactly a v1 handshake.
+// `..Default::default()`, and then decode as a v1 handshake.
 #[test]
 fn v1_construction_with_defaults_is_legacy() {
     let request = dynamo_pool_link::wire::HandshakeRequest {
@@ -115,7 +116,20 @@ fn v1_construction_with_defaults_is_legacy() {
     };
     assert!(ack.is_legacy());
     assert_eq!(dynamo_pool_link::wire::PROTOCOL_VERSION, 2);
-    assert_eq!(dynamo_pool_link::wire::negotiate_protocol_version(0), 1);
-    assert_eq!(dynamo_pool_link::wire::negotiate_protocol_version(2), 2);
-    assert_eq!(dynamo_pool_link::wire::negotiate_protocol_version(7), 2);
+    assert_eq!(
+        dynamo_pool_link::wire::negotiate_protocol_version(0),
+        Some(1)
+    );
+    assert_eq!(
+        dynamo_pool_link::wire::negotiate_protocol_version(1),
+        Some(1)
+    );
+    assert_eq!(
+        dynamo_pool_link::wire::negotiate_protocol_version(2),
+        Some(2)
+    );
+    assert_eq!(
+        dynamo_pool_link::wire::negotiate_protocol_version(7),
+        Some(2)
+    );
 }

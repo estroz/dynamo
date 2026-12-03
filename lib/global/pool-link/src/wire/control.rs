@@ -8,16 +8,38 @@
 //! Cap'n Proto messages, each one [`ControlFrame`]. The proxy sends [`PoolHello`] first and on any
 //! change of its announcement (D-PRL-01), then [`StateUpdate`]s, change-driven with a heartbeat
 //! (D-PRL-03), and [`Withdraw`] when its pool declaration is deleted (D-PRL-02). Stargate answers
-//! with [`Ack`] and, on shutdown, [`GoAway`] (D-SG-21). Membership and incarnation rules are in
-//! SDD 3.3, D-SG-08: a higher incarnation replaces a replica's state, a lower one is dropped.
+//! with [`Ack`] and, on shutdown, [`GoAway`] (D-SG-21). Membership rules are in SDD 3.3, D-SG-08.
+//! Incarnations are ordered (`wire` module docs, "Incarnation"): Stargate keeps the highest it has
+//! seen per replica ID and drops frames from lower ones. [`PoolHello`] must carry a replica ID and
+//! a non-zero incarnation.
 //!
 //! This module defines the frames and their codec only. The relay role that sends them
 //! (`control`, D-PRL-01..03) and the Stargate acceptor that consumes them live elsewhere, and the
 //! pool state type (`state`, D-PRL-08) maps to and from [`ModelStats`] in a later step.
 //!
-//! Size cap (SRD SEC-L2-08, D-SG-17): every frame is at most [`MAX_CONTROL_FRAME_BYTES`]. Readers
-//! reject a larger frame from its segment table, before allocating or parsing it; writers refuse
-//! to send one. The cap is not the 1 GB request-stream limit.
+//! Size limits (SRD SEC-L2-08, D-SG-17), both checked by readers before the data they bound is
+//! allocated, and by writers before sending:
+//!
+//! - every frame is at most [`MAX_CONTROL_FRAME_BYTES`] of Cap'n Proto segments, checked from the
+//!   segment table (not the 1 GB request-stream limit);
+//! - every list has an element limit ([`MAX_MODELS_PER_FRAME`], [`MAX_FEATURES`],
+//!   [`MAX_CONNECTED_STARGATES`], [`MAX_METADATA_ENTRIES_PER_MODEL`], [`MAX_PRIORITIES`],
+//!   [`MAX_STATS_LABELS`]), checked from the list pointer before any element is read.
+//!
+//! The byte cap alone does not bound decoded memory: a list of zero-sized structs costs no bytes
+//! and one traversal word per element, so a 56-byte frame can declare 32,000 models. With the
+//! element limits, and the traversal limit of one word per element across all lists, a decoded
+//! frame stays under about 2 MiB.
+//!
+//! Freshness (D-SG-07, D-PRL-03, SEL-04). The observation time that governs a value's freshness
+//! is, in order: the group's own time in [`ModelState`] (`state_observed_at_unix_ms` for status
+//! and admission, `stats_observed_at_unix_ms` for stats) when present; else the update's
+//! [`StateUpdate::observed_at_unix_ms`]; else the time Stargate received the update. Every
+//! update, including an empty one (a heartbeat), also confirms that all values this replica
+//! incarnation reported earlier and did not list are still current as of the update's
+//! observation time, so they refresh to it. [`ModelStats::stats_observed_at_unix_ms`] (protobuf
+//! field 15) is the engine-reported time, carried for compatibility; it does not govern
+//! freshness.
 //!
 //! Absent means unknown (SRD SEL-04): every optional value decodes to `None`, never to zero.
 //!
@@ -26,8 +48,9 @@
 //!   is a free-form string map until the SDD names its keys.
 //! - D-PRL-03 says heartbeats "carry changed values or nothing". This codec makes the unit of
 //!   change one model: each [`ModelState`] replaces that model's state as a whole, models not
-//!   listed are unchanged, and an empty update is a heartbeat. Per-field deltas would make
-//!   "absent" ambiguous between "unchanged" and "unknown", which SEL-04 forbids.
+//!   listed are unchanged (and refreshed, see Freshness), and an empty update is a heartbeat.
+//!   Per-field deltas would make "absent" ambiguous between "unchanged" and "unknown", which
+//!   SEL-04 forbids.
 //! - D-API-05 shows `withdraw` and `tokenRefresh` as `Text`; they are structs here so they can
 //!   gain fields compatibly.
 
@@ -48,9 +71,27 @@ use crate::wire::protocol::{
 ///
 /// Sized for a `poolHello` or full `stateUpdate` of a pool serving a few hundred models with
 /// stats; one model's full state is under 1 KiB. A frame over the cap fails with
-/// [`ProtocolError::ProtocolViolation`] on write and a [`ProtocolError::Capnp`] error on read,
-/// and the reader never allocates more than the cap for it.
+/// [`ProtocolError::ProtocolViolation`] on write and a [`ProtocolError::Capnp`] error
+/// ("Message is too large") on read, before the reader allocates the frame's segments. This cap
+/// bounds the received bytes only; the list limits below bound decoded memory.
 pub const MAX_CONTROL_FRAME_BYTES: usize = 256 * 1024;
+
+// D-SG-17 (SRD SEC-L2-08): per-list element limits; together with the traversal limit they bound
+// decoded memory, which the byte cap alone does not.
+/// Most models in one [`PoolHello`] or [`StateUpdate`]. Larger pools than this are not expected
+/// in the POC scale envelope (D-PERF-02); raise it with the frame cap if they appear.
+pub const MAX_MODELS_PER_FRAME: usize = 1024;
+/// Most feature names in one [`PoolHello`]. The `names` registry has a few dozen.
+pub const MAX_FEATURES: usize = 256;
+/// Most Stargate replica IDs in [`PoolHello::connected_stargates`] (every replica in every
+/// region).
+pub const MAX_CONNECTED_STARGATES: usize = 256;
+/// Most metadata entries per [`ModelAnnouncement`].
+pub const MAX_METADATA_ENTRIES_PER_MODEL: usize = 64;
+/// Most entries in [`ModelStats::queue_time_estimate_ms_by_priority`].
+pub const MAX_PRIORITIES: usize = 64;
+/// Most labels in [`ModelStats::stats_capabilities`] and in [`ModelStats::stats_sources`].
+pub const MAX_STATS_LABELS: usize = 64;
 
 const CAPNP_BYTES_PER_WORD: usize = 8;
 
@@ -145,22 +186,46 @@ pub struct ModelAnnouncement {
     pub metadata: Vec<(String, String)>,
 }
 
-// D-PRL-03 (SRD PRL-03, PRL-06, PRL-10): state publication.
+// D-PRL-03 (SRD PRL-03, PRL-06, PRL-10): state publication; D-SG-07 (SRD SEL-04, PRL-04,
+// RES-09): the observation time that keeps unchanged values fresh.
 /// Per-model state. Each [`ModelState`] replaces that model's state; models not listed are
-/// unchanged. An update with no models is a heartbeat that only renews freshness.
+/// unchanged and stay current as of [`Self::observed_at_unix_ms`]. An update with no models is
+/// a heartbeat that only renews freshness. See the module docs, "Freshness".
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct StateUpdate {
     /// Revision within the incarnation; Stargate acks the highest it applied.
     pub revision: u64,
-    /// Changed models.
+    /// Changed models, at most [`MAX_MODELS_PER_FRAME`].
     pub models: Vec<ModelState>,
+    /// When the sender sampled this update, Unix milliseconds. Refreshes every value this
+    /// replica incarnation reported earlier and did not list here. `None`: the reader uses its
+    /// receipt time.
+    pub observed_at_unix_ms: Option<u64>,
+}
+
+impl StateUpdate {
+    // D-SG-07 (SRD SEL-04): which observation time governs freshness.
+    /// Observation time that governs the freshness of `entry`'s status and admission: its own
+    /// time, else this update's, else `None` (use the receipt time).
+    pub fn state_observed_at(&self, entry: &ModelState) -> Option<u64> {
+        entry.state_observed_at_unix_ms.or(self.observed_at_unix_ms)
+    }
+
+    /// Observation time that governs the freshness of `entry`'s stats: its own time, else this
+    /// update's, else `None` (use the receipt time).
+    pub fn stats_observed_at(&self, entry: &ModelState) -> Option<u64> {
+        entry.stats_observed_at_unix_ms.or(self.observed_at_unix_ms)
+    }
 }
 
 /// Serving status of a model in a pool, as in Stargate's `InferenceServerStatus` plus draining.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ModelStatus {
+    /// Serving.
     Active,
+    /// Registered but not serving.
     Inactive,
+    /// Serving only continuing turns until its drain deadline (D-SG-23).
     Draining,
 }
 
@@ -179,13 +244,20 @@ pub enum Admission {
 /// times give each group its age (PRL-03), and `None` there means the age is unknown.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ModelState {
+    /// Model name, as announced in [`PoolHello::models`].
     pub model: String,
+    /// Serving status; `None` when unknown.
     pub status: Option<ModelStatus>,
+    /// Admission state; `None` when unknown.
     pub admission: Option<Admission>,
-    /// When `status` and `admission` were observed, Unix milliseconds.
+    /// When `status` and `admission` were observed by the proxy, Unix milliseconds. Governs
+    /// their freshness when present ([`StateUpdate::state_observed_at`]).
     pub state_observed_at_unix_ms: Option<u64>,
+    /// Stats; `None` when no stats are known.
     pub stats: Option<ModelStats>,
-    /// When `stats` were observed, Unix milliseconds.
+    /// When the proxy collected `stats`, Unix milliseconds. Governs their freshness when
+    /// present ([`StateUpdate::stats_observed_at`]); the engine's own time inside
+    /// [`ModelStats::stats_observed_at_unix_ms`] does not.
     pub stats_observed_at_unix_ms: Option<u64>,
 }
 
@@ -228,7 +300,8 @@ pub struct ModelStats {
     pub input_processing_queries: Option<u64>,
     /// 14: live requests in output/decode generation.
     pub output_generation_queries: Option<u64>,
-    /// 15: engine-side observation time, Unix milliseconds.
+    /// 15: engine-reported observation time, Unix milliseconds. Informational, copied from the
+    /// protobuf; freshness uses [`ModelState::stats_observed_at_unix_ms`].
     pub stats_observed_at_unix_ms: Option<u64>,
     /// 16: sticky capability labels.
     pub stats_capabilities: Option<Vec<String>>,
@@ -275,6 +348,7 @@ pub struct Ack {
 /// rest of the discovered replicas.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct GoAway {
+    /// Human-readable reason, for logs.
     pub reason: String,
     /// Drain deadline, Unix milliseconds; `None` when not given.
     pub drain_deadline_unix_ms: Option<u64>,
@@ -288,26 +362,55 @@ fn nonzero(value: u64) -> Option<u64> {
     (value != 0).then_some(value)
 }
 
-fn list_len(len: usize, label: &str) -> Result<u32, ProtocolError> {
-    // The frame cap bounds every list far below u32::MAX; this only guards the cast.
-    u32::try_from(len).map_err(|_| violation(format!("too many {label} in control frame")))
+// D-SG-17 (SRD SEC-L2-08): every list length is checked against its limit, on write and on
+// read before any element is decoded or any vector is allocated.
+/// Checks a list length against its limit and returns it as a Cap'n Proto list length.
+fn list_len(len: usize, max: usize, label: &str) -> Result<u32, ProtocolError> {
+    if len > max {
+        return Err(violation(format!(
+            "too many {label} in control frame: {len}, limit {max}"
+        )));
+    }
+    // Every limit is far below u32::MAX.
+    Ok(len as u32)
+}
+
+/// Index into a list whose length already passed [`list_len`].
+fn list_index(index: usize) -> u32 {
+    index as u32
 }
 
 fn text_list(
     list: capnp::text_list::Reader<'_>,
+    max: usize,
     label: &str,
 ) -> Result<Vec<String>, ProtocolError> {
+    list_len(list.len() as usize, max, label)?;
     list.iter()
         .map(|text| protocol_text(text?, label))
         .collect()
 }
 
-fn set_text_list(
-    mut list: capnp::text_list::Builder<'_>,
+fn init_text_list<'a>(
+    list: impl FnOnce(u32) -> capnp::text_list::Builder<'a>,
     values: &[String],
+    max: usize,
+    label: &str,
 ) -> Result<(), ProtocolError> {
+    let mut list = list(list_len(values.len(), max, label)?);
     for (index, value) in values.iter().enumerate() {
-        list.set(list_len(index, "entries")?, value);
+        list.set(list_index(index), value);
+    }
+    Ok(())
+}
+
+// D-SG-08 (SRD DSC-07, PRL-02): announcements must identify replica and incarnation.
+fn check_replica_identity(replica_id: &str, incarnation: u64) -> Result<(), ProtocolError> {
+    if replica_id.is_empty() {
+        return Err(violation("pool hello without replica_id"));
+    }
+    if incarnation == 0 {
+        return Err(violation("pool hello with incarnation 0"));
     }
     Ok(())
 }
@@ -381,31 +484,35 @@ impl ControlFrame {
 
 impl PoolHello {
     fn write(&self, mut out: schema::pool_hello::Builder<'_>) -> Result<(), ProtocolError> {
+        check_replica_identity(&self.replica_id, self.incarnation)?;
         out.set_replica_id(&self.replica_id);
         out.set_incarnation(self.incarnation);
         out.set_revision(self.revision);
         out.set_backend_kind(&self.backend_kind);
-        set_text_list(
-            out.reborrow()
-                .init_features(list_len(self.features.len(), "features")?),
+        init_text_list(
+            |len| out.reborrow().init_features(len),
             &self.features,
+            MAX_FEATURES,
+            "features",
         )?;
         if let Some(routing_key) = &self.routing_key {
             out.set_routing_key(routing_key);
         }
-        let mut models = out
-            .reborrow()
-            .init_models(list_len(self.models.len(), "models")?);
+        let mut models = out.reborrow().init_models(list_len(
+            self.models.len(),
+            MAX_MODELS_PER_FRAME,
+            "models",
+        )?);
         for (index, model) in self.models.iter().enumerate() {
-            let mut entry = models.reborrow().get(list_len(index, "models")?);
+            let mut entry = models.reborrow().get(list_index(index));
             entry.set_name(&model.name);
-            let mut metadata = entry
-                .init_metadata()
-                .init_entries(list_len(model.metadata.len(), "metadata entries")?);
+            let mut metadata = entry.init_metadata().init_entries(list_len(
+                model.metadata.len(),
+                MAX_METADATA_ENTRIES_PER_MODEL,
+                "metadata entries",
+            )?);
             for (index, (key, value)) in model.metadata.iter().enumerate() {
-                let mut pair = metadata
-                    .reborrow()
-                    .get(list_len(index, "metadata entries")?);
+                let mut pair = metadata.reborrow().get(list_index(index));
                 pair.set_key(key)?;
                 pair.set_value(value)?;
             }
@@ -423,22 +530,33 @@ impl PoolHello {
             out.set_weight(weight);
             out.set_presence(PRESENCE_WEIGHT);
         }
-        set_text_list(
-            out.reborrow().init_connected_stargates(list_len(
-                self.connected_stargates.len(),
-                "connected stargates",
-            )?),
+        init_text_list(
+            |len| out.reborrow().init_connected_stargates(len),
             &self.connected_stargates,
+            MAX_CONNECTED_STARGATES,
+            "connected stargates",
         )?;
         Ok(())
     }
 
     fn read(hello: schema::pool_hello::Reader<'_>) -> Result<Self, ProtocolError> {
-        let mut models = Vec::new();
-        for model in hello.get_models()? {
+        let replica_id = protocol_text(hello.get_replica_id()?, "pool hello replica_id")?;
+        check_replica_identity(&replica_id, hello.get_incarnation())?;
+        let model_list = hello.get_models()?;
+        let mut models =
+            Vec::with_capacity(
+                list_len(model_list.len() as usize, MAX_MODELS_PER_FRAME, "models")? as usize,
+            );
+        for model in model_list {
             let mut metadata = Vec::new();
             if model.has_metadata() {
-                for entry in model.get_metadata()?.get_entries()? {
+                let entries = model.get_metadata()?.get_entries()?;
+                metadata.reserve(list_len(
+                    entries.len() as usize,
+                    MAX_METADATA_ENTRIES_PER_MODEL,
+                    "metadata entries",
+                )? as usize);
+                for entry in entries {
                     metadata.push((
                         protocol_text(entry.get_key()?, "model metadata key")?,
                         protocol_text(entry.get_value()?, "model metadata value")?,
@@ -469,11 +587,11 @@ impl PoolHello {
             None
         };
         Ok(Self {
-            replica_id: protocol_text(hello.get_replica_id()?, "pool hello replica_id")?,
+            replica_id,
             incarnation: hello.get_incarnation(),
             revision: hello.get_revision(),
             backend_kind: protocol_text(hello.get_backend_kind()?, "pool hello backend kind")?,
-            features: text_list(hello.get_features()?, "pool hello feature")?,
+            features: text_list(hello.get_features()?, MAX_FEATURES, "features")?,
             routing_key: hello
                 .has_routing_key()
                 .then(|| protocol_text(hello.get_routing_key()?, "pool hello routing key"))
@@ -484,7 +602,8 @@ impl PoolHello {
             weight,
             connected_stargates: text_list(
                 hello.get_connected_stargates()?,
-                "pool hello connected stargate",
+                MAX_CONNECTED_STARGATES,
+                "connected stargates",
             )?,
         })
     }
@@ -493,9 +612,11 @@ impl PoolHello {
 impl StateUpdate {
     fn write(&self, mut out: schema::state_update::Builder<'_>) -> Result<(), ProtocolError> {
         out.set_revision(self.revision);
-        let mut models = out.init_models(list_len(self.models.len(), "models")?);
+        out.set_observed_at_unix_ms(self.observed_at_unix_ms.unwrap_or(0));
+        let mut models =
+            out.init_models(list_len(self.models.len(), MAX_MODELS_PER_FRAME, "models")?);
         for (index, state) in self.models.iter().enumerate() {
-            let mut entry = models.reborrow().get(list_len(index, "models")?);
+            let mut entry = models.reborrow().get(list_index(index));
             entry.set_model(&state.model);
             entry.set_status(match state.status {
                 None => schema::ModelStatus::Unknown,
@@ -519,8 +640,12 @@ impl StateUpdate {
     }
 
     fn read(update: schema::state_update::Reader<'_>) -> Result<Self, ProtocolError> {
-        let mut models = Vec::new();
-        for entry in update.get_models()? {
+        let entries = update.get_models()?;
+        let mut models =
+            Vec::with_capacity(
+                list_len(entries.len() as usize, MAX_MODELS_PER_FRAME, "models")? as usize,
+            );
+        for entry in entries {
             let status = match entry
                 .get_status()
                 .map_err(|error| violation(format!("unknown model status: {error}")))?
@@ -554,6 +679,7 @@ impl StateUpdate {
         Ok(Self {
             revision: update.get_revision(),
             models,
+            observed_at_unix_ms: nonzero(update.get_observed_at_unix_ms()),
         })
     }
 }
@@ -590,9 +716,13 @@ impl ModelStats {
         if let Some(map) = &self.queue_time_estimate_ms_by_priority {
             let mut list = out
                 .reborrow()
-                .init_queue_time_estimate_ms_by_priority(list_len(map.len(), "priorities")?);
+                .init_queue_time_estimate_ms_by_priority(list_len(
+                    map.len(),
+                    MAX_PRIORITIES,
+                    "priorities",
+                )?);
             for (index, (priority, queue_time_ms)) in map.iter().enumerate() {
-                let mut entry = list.reborrow().get(list_len(index, "priorities")?);
+                let mut entry = list.reborrow().get(list_index(index));
                 entry.set_priority(*priority);
                 entry.set_queue_time_ms(*queue_time_ms);
             }
@@ -602,18 +732,20 @@ impl ModelStats {
         scalar!(output_generation_queries, set_output_generation_queries, 14);
         scalar!(stats_observed_at_unix_ms, set_stats_observed_at_unix_ms, 15);
         if let Some(values) = &self.stats_capabilities {
-            set_text_list(
-                out.reborrow()
-                    .init_stats_capabilities(list_len(values.len(), "capabilities")?),
+            init_text_list(
+                |len| out.reborrow().init_stats_capabilities(len),
                 values,
+                MAX_STATS_LABELS,
+                "stats capabilities",
             )?;
             presence |= stat_bit(16);
         }
         if let Some(values) = &self.stats_sources {
-            set_text_list(
-                out.reborrow()
-                    .init_stats_sources(list_len(values.len(), "sources")?),
+            init_text_list(
+                |len| out.reborrow().init_stats_sources(len),
                 values,
+                MAX_STATS_LABELS,
+                "stats sources",
             )?;
             presence |= stat_bit(17);
         }
@@ -633,8 +765,10 @@ impl ModelStats {
             };
         }
         let queue_time_estimate_ms_by_priority = if known(12) {
+            let entries = stats.get_queue_time_estimate_ms_by_priority()?;
+            list_len(entries.len() as usize, MAX_PRIORITIES, "priorities")?;
             let mut map = BTreeMap::new();
-            for entry in stats.get_queue_time_estimate_ms_by_priority()? {
+            for entry in entries {
                 map.insert(entry.get_priority(), entry.get_queue_time_ms());
             }
             Some(map)
@@ -642,10 +776,22 @@ impl ModelStats {
             None
         };
         let stats_capabilities = known(16)
-            .then(|| text_list(stats.get_stats_capabilities()?, "stats capability"))
+            .then(|| {
+                text_list(
+                    stats.get_stats_capabilities()?,
+                    MAX_STATS_LABELS,
+                    "stats capabilities",
+                )
+            })
             .transpose()?;
         let stats_sources = known(17)
-            .then(|| text_list(stats.get_stats_sources()?, "stats source"))
+            .then(|| {
+                text_list(
+                    stats.get_stats_sources()?,
+                    MAX_STATS_LABELS,
+                    "stats sources",
+                )
+            })
             .transpose()?;
         Ok(Self {
             last_mean_input_tps: scalar!(get_last_mean_input_tps, 1),
@@ -797,8 +943,13 @@ mod tests {
     fn every_frame() -> Vec<ControlFrame> {
         vec![
             ControlFrame::PoolHello(pool_hello()),
-            ControlFrame::PoolHello(PoolHello::default()),
+            ControlFrame::PoolHello(PoolHello {
+                replica_id: "r".to_owned(),
+                incarnation: 1,
+                ..Default::default()
+            }),
             ControlFrame::StateUpdate(StateUpdate {
+                observed_at_unix_ms: Some(1_764_720_000_200),
                 revision: 8,
                 models: vec![
                     ModelState {
@@ -831,7 +982,9 @@ mod tests {
             ControlFrame::StateUpdate(StateUpdate {
                 revision: 9,
                 models: Vec::new(),
+                observed_at_unix_ms: Some(1_764_720_001_200),
             }),
+            ControlFrame::StateUpdate(StateUpdate::default()),
             ControlFrame::Withdraw(Withdraw {
                 reason: "declaration deleted".to_owned(),
             }),
@@ -891,6 +1044,7 @@ mod tests {
                 stats: Some(zeros.clone()),
                 ..Default::default()
             }],
+            observed_at_unix_ms: None,
         });
         let ControlFrame::StateUpdate(decoded) =
             decode_control_frame(&encode_control_frame(&frame).unwrap()).unwrap()
@@ -952,6 +1106,8 @@ mod tests {
         let mut builder = typed_builder::<schema::control_frame::Owned>();
         {
             let mut out = builder.get_root().unwrap().init_pool_hello();
+            out.set_replica_id("r");
+            out.set_incarnation(1);
             out.set_weight(101);
             out.set_presence(PRESENCE_WEIGHT);
         }
@@ -975,20 +1131,263 @@ mod tests {
         let oversize = frame_with_name(MAX_CONTROL_FRAME_BYTES);
         assert_violation(encode_control_frame(&oversize), "control frame too large");
 
+        // Every byte is present, so only the size limit can reject this frame.
         let raw =
             capnp::serialize::write_message_to_words(oversize.to_builder().unwrap().borrow_inner());
-        assert!(matches!(
-            decode_control_frame(&raw),
-            Err(ProtocolError::Capnp(_))
-        ));
+        assert_too_large(decode_control_frame(&raw));
 
-        // A segment table that claims 1 GiB is rejected without the bytes being present.
+        // A segment table that claims 1 GiB is rejected as too large, not as truncated: the
+        // check runs on the segment table, before the claimed bytes are read.
         let mut header = vec![0_u8; 8];
         header[4..8].copy_from_slice(&(128_u32 * 1024 * 1024).to_le_bytes());
-        assert!(matches!(
-            decode_control_frame(&header),
-            Err(ProtocolError::Capnp(_))
-        ));
+        assert_too_large(decode_control_frame(&header));
+    }
+
+    fn assert_too_large<T: fmt::Debug>(result: Result<T, ProtocolError>) {
+        match result {
+            Err(ProtocolError::Capnp(error)) => assert!(
+                error.to_string().contains("too large"),
+                "expected the size limit to reject the frame, got {error}"
+            ),
+            other => panic!("expected a capnp size error, got {other:?}"),
+        }
+    }
+
+    /// Serializes one segment of words with the standard stream framing.
+    fn frame_from_words(words: &[u64]) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(8 + words.len() * 8);
+        bytes.extend_from_slice(&0_u32.to_le_bytes());
+        bytes.extend_from_slice(&(words.len() as u32).to_le_bytes());
+        for word in words {
+            bytes.extend_from_slice(&word.to_le_bytes());
+        }
+        bytes
+    }
+
+    // D-SG-17 (SRD SEC-L2-08): the review's 56-byte frame declares 32,000 zero-sized models.
+    // It fits the byte cap and the traversal limit, so only the list limit can reject it, and it
+    // does so before any ModelState is decoded or allocated.
+    #[test]
+    fn zero_sized_list_amplification_is_rejected() {
+        let amplified = |union_discriminant: u64| {
+            frame_from_words(&[
+                0x0001_0001_0000_0000, // root: struct, 1 data word, 1 pointer
+                union_discriminant,    // ControlFrame union discriminant
+                0x0001_0001_0000_0000, // member struct: 1 data word, 1 pointer
+                0,                     // first data word of the member
+                0x0000_0007_0000_0001, // list pointer: inline composite, 0 words of content
+                32_000 << 2,           // tag: 32,000 elements of 0 data words, 0 pointers
+            ])
+        };
+        let state_update = amplified(1);
+        assert_eq!(state_update.len(), 56);
+        assert_violation(
+            decode_control_frame(&state_update),
+            "too many models in control frame: 32000, limit 1024",
+        );
+        // In PoolHello, pointer 0 is replicaId, so the same layout hits the identity check
+        // first; build a PoolHello whose models list is amplified instead.
+        let mut builder = typed_builder::<schema::control_frame::Owned>();
+        {
+            let mut hello = builder.get_root().unwrap().init_pool_hello();
+            hello.set_replica_id("r");
+            hello.set_incarnation(1);
+            hello.init_models((MAX_MODELS_PER_FRAME + 1) as u32);
+        }
+        let encoded = capnp::serialize::write_message_to_words(builder.borrow_inner());
+        assert_violation(decode_control_frame(&encoded), "too many models");
+    }
+
+    // D-SG-17 (SRD SEC-L2-08): every list limit is enforced on write and on read.
+    #[test]
+    fn every_list_limit_is_enforced() {
+        let labels = |count: usize| (0..count).map(|i| i.to_string()).collect::<Vec<_>>();
+        let hello = || PoolHello {
+            replica_id: "r".to_owned(),
+            incarnation: 1,
+            ..Default::default()
+        };
+        let stats_frame = |stats: ModelStats| {
+            ControlFrame::StateUpdate(StateUpdate {
+                models: vec![ModelState {
+                    model: "m".to_owned(),
+                    stats: Some(stats),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })
+        };
+        let cases = [
+            (
+                ControlFrame::PoolHello(PoolHello {
+                    features: labels(MAX_FEATURES + 1),
+                    ..hello()
+                }),
+                "too many features",
+            ),
+            (
+                ControlFrame::PoolHello(PoolHello {
+                    connected_stargates: labels(MAX_CONNECTED_STARGATES + 1),
+                    ..hello()
+                }),
+                "too many connected stargates",
+            ),
+            (
+                ControlFrame::PoolHello(PoolHello {
+                    models: vec![ModelAnnouncement::default(); MAX_MODELS_PER_FRAME + 1],
+                    ..hello()
+                }),
+                "too many models",
+            ),
+            (
+                ControlFrame::PoolHello(PoolHello {
+                    models: vec![ModelAnnouncement {
+                        name: "m".to_owned(),
+                        metadata: vec![
+                            ("k".to_owned(), "v".to_owned());
+                            MAX_METADATA_ENTRIES_PER_MODEL + 1
+                        ],
+                    }],
+                    ..hello()
+                }),
+                "too many metadata entries",
+            ),
+            (
+                ControlFrame::StateUpdate(StateUpdate {
+                    models: vec![ModelState::default(); MAX_MODELS_PER_FRAME + 1],
+                    ..Default::default()
+                }),
+                "too many models",
+            ),
+            (
+                stats_frame(ModelStats {
+                    queue_time_estimate_ms_by_priority: Some(
+                        (0..=MAX_PRIORITIES as u32).map(|p| (p, 1)).collect(),
+                    ),
+                    ..Default::default()
+                }),
+                "too many priorities",
+            ),
+            (
+                stats_frame(ModelStats {
+                    stats_capabilities: Some(labels(MAX_STATS_LABELS + 1)),
+                    ..Default::default()
+                }),
+                "too many stats capabilities",
+            ),
+            (
+                stats_frame(ModelStats {
+                    stats_sources: Some(labels(MAX_STATS_LABELS + 1)),
+                    ..Default::default()
+                }),
+                "too many stats sources",
+            ),
+        ];
+        for (frame, expected) in cases {
+            assert_violation(encode_control_frame(&frame), expected);
+        }
+
+        // Read side: lists over their limit written with the raw builder are rejected.
+        let mut builder = typed_builder::<schema::control_frame::Owned>();
+        {
+            let mut hello = builder.get_root().unwrap().init_pool_hello();
+            hello.set_replica_id("r");
+            hello.set_incarnation(1);
+            hello.reborrow().init_features((MAX_FEATURES + 1) as u32);
+            hello.init_connected_stargates(1);
+        }
+        let encoded = capnp::serialize::write_message_to_words(builder.borrow_inner());
+        assert_violation(decode_control_frame(&encoded), "too many features");
+
+        let mut builder = typed_builder::<schema::control_frame::Owned>();
+        {
+            let mut stats = builder
+                .get_root()
+                .unwrap()
+                .init_state_update()
+                .init_models(1)
+                .get(0)
+                .init_stats();
+            stats.set_presence(stat_bit(12) | stat_bit(17));
+            stats
+                .reborrow()
+                .init_queue_time_estimate_ms_by_priority((MAX_PRIORITIES + 1) as u32);
+            stats.init_stats_sources((MAX_STATS_LABELS + 1) as u32);
+        }
+        let encoded = capnp::serialize::write_message_to_words(builder.borrow_inner());
+        assert_violation(decode_control_frame(&encoded), "too many priorities");
+
+        // Exactly at the limits is accepted.
+        let at_limits = ControlFrame::PoolHello(PoolHello {
+            features: labels(MAX_FEATURES),
+            connected_stargates: labels(MAX_CONNECTED_STARGATES),
+            ..hello()
+        });
+        assert_eq!(
+            decode_control_frame(&encode_control_frame(&at_limits).unwrap()).unwrap(),
+            at_limits
+        );
+    }
+
+    // D-SG-08 (SRD DSC-07, PRL-02): a hello without replica ID or with incarnation 0 is
+    // refused on write and rejected on read.
+    #[test]
+    fn pool_hello_requires_replica_identity() {
+        for (replica_id, incarnation, expected) in
+            [("", 1, "without replica_id"), ("r", 0, "incarnation 0")]
+        {
+            let frame = ControlFrame::PoolHello(PoolHello {
+                replica_id: replica_id.to_owned(),
+                incarnation,
+                ..Default::default()
+            });
+            assert_violation(encode_control_frame(&frame), expected);
+
+            let mut builder = typed_builder::<schema::control_frame::Owned>();
+            {
+                let mut hello = builder.get_root().unwrap().init_pool_hello();
+                hello.set_replica_id(replica_id);
+                hello.set_incarnation(incarnation);
+            }
+            let encoded = capnp::serialize::write_message_to_words(builder.borrow_inner());
+            assert_violation(decode_control_frame(&encoded), expected);
+        }
+    }
+
+    // D-SG-07 (SRD SEL-04): a group's own observation time wins; else the update's; else none.
+    #[test]
+    fn freshness_uses_group_time_then_update_time() {
+        let update = StateUpdate {
+            revision: 1,
+            observed_at_unix_ms: Some(2_000),
+            models: vec![
+                ModelState {
+                    model: "own".to_owned(),
+                    state_observed_at_unix_ms: Some(1_500),
+                    stats_observed_at_unix_ms: Some(1_200),
+                    ..Default::default()
+                },
+                ModelState {
+                    model: "inherit".to_owned(),
+                    ..Default::default()
+                },
+            ],
+        };
+        let decoded = match decode_control_frame(
+            &encode_control_frame(&ControlFrame::StateUpdate(update.clone())).unwrap(),
+        )
+        .unwrap()
+        {
+            ControlFrame::StateUpdate(decoded) => decoded,
+            other => panic!("expected stateUpdate, got {other}"),
+        };
+        assert_eq!(decoded, update);
+        assert_eq!(decoded.state_observed_at(&decoded.models[0]), Some(1_500));
+        assert_eq!(decoded.stats_observed_at(&decoded.models[0]), Some(1_200));
+        assert_eq!(decoded.state_observed_at(&decoded.models[1]), Some(2_000));
+        assert_eq!(decoded.stats_observed_at(&decoded.models[1]), Some(2_000));
+        let unstamped = StateUpdate::default();
+        assert_eq!(unstamped.state_observed_at(&decoded.models[1]), None);
     }
 
     #[test]
@@ -1038,7 +1437,8 @@ mod tests {
         let ack = HandshakeAck {
             accepted: true,
             reason: String::new(),
-            protocol_version: crate::wire::negotiate_protocol_version(request.protocol_version),
+            protocol_version: crate::wire::negotiate_protocol_version(request.protocol_version)
+                .unwrap(),
             stargate_id: Some("sg-a-0".to_owned()),
             lease_ms: 30_000,
             heartbeat_ms: 1_000,
@@ -1084,17 +1484,11 @@ mod tests {
         let (mut tx, _rx) = client.open_bi().await.unwrap();
         tx.write_all(&claim).await.unwrap();
         let (_server_tx, mut server_rx) = server.accept_bi().await.unwrap();
-        assert!(matches!(
-            read_control_frame(&mut server_rx).await,
-            Err(ProtocolError::Capnp(_))
-        ));
+        assert_too_large(read_control_frame(&mut server_rx).await);
 
         let (mut tx, _rx) = client.open_bi().await.unwrap();
         tx.write_all(&claim).await.unwrap();
         let (_server_tx, mut server_rx) = server.accept_bi().await.unwrap();
-        assert!(matches!(
-            read_handshake(&mut server_rx).await,
-            Err(ProtocolError::Capnp(_))
-        ));
+        assert_too_large(read_handshake(&mut server_rx).await);
     }
 }

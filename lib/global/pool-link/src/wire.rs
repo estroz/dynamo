@@ -12,27 +12,36 @@
 //! # Origin and compatibility
 //!
 //! This module is Stargate's `stargate-protocol` crate (NVIDIA/nvcf,
-//! `src/libraries/rust/stargate/crates/protocol`) moved here byte-compatibly, so that crate can
+//! `src/libraries/rust/stargate/crates/protocol`) moved here wire-compatibly, so that crate can
 //! become `pub use dynamo_pool_link::wire::*;`. Kept unchanged:
 //!
 //! - every public name and module path below `wire` (`protocol`, `stream`, `common`,
-//!   `tunnel_contract`, `webtransport`, `webtransport_http`, and the root re-exports);
+//!   `tunnel_contract`, `webtransport`, `webtransport_http`, and the root re-exports), except
+//!   `protocol::ALPN_PROTOCOL`, removed (see below);
 //! - the Cap'n Proto schema's file ID and every released struct, field, ordinal and type
 //!   (`schema/pool_link.capnp`, continuing nvcf's `quic.capnp`);
 //! - the optimized header and body encoders, which emit exactly the bytes the capnp builder does;
 //! - the released v0.19.2 fixtures in `released_contract_fixtures`, which must keep decoding.
+//!
+//! Not source-compatible: [`HandshakeRequest`] and [`HandshakeAck`] gained public fields (handshake
+//! v2), so struct literals that name only the v1 fields stop compiling. The nvcf re-export must
+//! add `..Default::default()` at the three such sites in the nvcf Stargate workspace:
+//! `crates/stargate/src/tunnel/reverse/handshake.rs` lines 128 and 153 (`HandshakeAck`) and
+//! `crates/pylon-lib/src/quic_http_tunnel/reverse.rs` line 304 (`HandshakeRequest`). With the
+//! defaults they encode a handshake that decodes exactly as the v1 one did (the encoding itself
+//! is longer: the v2 data section and pointer are present, zeroed).
 //!
 //! Two facts of the existing protocol that its schema comments got wrong, kept as behaviour:
 //!
 //! - Raw QUIC request streams carry the HTTP request line as the pseudo headers `x-method` and
 //!   `x-path`, and responses carry `x-status`; the old schema comments said `path` and
 //!   `status_code`. Response trailers do carry `status_code`.
-//! - [`protocol::ALPN_PROTOCOL`] (`stargate-quic/1`) is referenced nowhere: raw QUIC negotiates
-//!   no ALPN ([`TunnelTransportProtocol::alpn_protocols`] returns an empty list for it), and
-//!   HTTP/3 and WebTransport use [`HTTP3_ALPN`]. D-API-04 allows either using it as
-//!   `stargate-quic/2` or removing it; this POC keeps it unchanged so a re-export stays
-//!   source-compatible, and does not start sending it, because released Stargates offer no ALPN
-//!   and a client that required one would fail the TLS handshake with them.
+//! - Raw QUIC negotiates no ALPN ([`TunnelTransportProtocol::alpn_protocols`] returns an empty
+//!   list for it); HTTP/3 and WebTransport use [`HTTP3_ALPN`]. `stargate-protocol` also defined
+//!   `ALPN_PROTOCOL = "stargate-quic/1"`, which nothing referenced. D-API-04 says to use it as
+//!   `stargate-quic/2` or remove it; it is removed here (nvcf never imports it). Using it would
+//!   need Stargate to accept "no ALPN or stargate-quic/2" for as long as released peers exist,
+//!   for no gain.
 //!
 //! # Versions (SVC-04, DSC-13)
 //!
@@ -40,7 +49,17 @@
 //! [`HandshakeAck`]); a peer that sends 0 (field absent) or 1 is a legacy v1 peer: request streams
 //! only, no control stream, membership through the gRPC registration path. A v2 Stargate answers
 //! with the lower of the two versions ([`negotiate_protocol_version`]), so each side knows
-//! whether the control stream exists.
+//! whether the control stream exists. The control stream is versioned by the handshake; its
+//! frames carry no version of their own.
+//!
+//! # Incarnation (D-SG-08)
+//!
+//! A v2 client sets `incarnation` to `(process start time in Unix ms << 16) | 16 random bits`,
+//! never 0 ([`protocol::new_incarnation_for_process_start`]). Incarnations are then ordered:
+//! a restarted replica has a higher one (barring clock steps larger than the restart time), so
+//! Stargate keeps state from the highest incarnation it has seen for a replica ID and drops
+//! frames from lower ones. [`HandshakeRequest::validate`] rejects v2 handshakes without a replica
+//! ID or with incarnation 0; the acceptor calls it and NACKs with its message.
 //!
 //! Rules for changing this module's wire contract (also at the top of the schema):
 //!
@@ -63,6 +82,13 @@
 //! - The handshake read is capped at [`protocol::MAX_HANDSHAKE_BYTES`] instead of the 1 GB
 //!   traversal limit the request-stream reader keeps (SEC-L2-08: the handshake is read before
 //!   authentication).
+//! - D-SG-17's "traversal limit set per message type" is implemented per stream type (64 KiB
+//!   handshake, 256 KiB control frame, 1 GB request frame) plus per-list element limits on
+//!   control frames, because a byte cap alone does not bound decoded memory in Cap'n Proto
+//!   (lists of zero-sized structs cost no bytes). See [`control`].
+//! - D-SG-08's "random 64-bit incarnation" is replaced by the ordered form above, because a
+//!   random value would make a restarted replica lose to its old incarnation half the time.
+//! - `ALPN_PROTOCOL` is removed (see above).
 
 #[allow(dead_code, clippy::all, missing_docs)]
 pub mod pool_link_capnp {
@@ -90,8 +116,8 @@ pub use control::{
     read_control_frame, write_control_frame,
 };
 pub use protocol::{
-    HandshakeAck, HandshakeRequest, StreamStopCode, read_handshake, read_handshake_ack,
-    write_handshake, write_handshake_ack,
+    HandshakeAck, HandshakeRequest, StreamStopCode, new_incarnation_for_process_start,
+    read_handshake, read_handshake_ack, write_handshake, write_handshake_ack,
 };
 pub use stream::{RecvBodyFrame, RecvStream, SendStream};
 pub use webtransport::{
@@ -105,7 +131,8 @@ pub use webtransport_http::{
     write_webtransport_http_request_head_after_prefix, write_webtransport_http_response_head,
 };
 
-// D-API-04 (SRD SVC-04, DSC-13): the tunnel protocol version this build speaks.
+// D-API-04 (SRD SVC-04); D-DSC-06 (SRD DSC-13, SVC-04): the tunnel protocol version this build
+// speaks.
 /// Tunnel protocol version written by this build: 2 adds the handshake v2 fields and the control
 /// stream (D-API-04, D-API-05).
 ///
@@ -131,9 +158,11 @@ pub fn is_legacy_protocol_version(version: u16) -> bool {
 // D-API-04 (SRD SVC-04): version selection on the accepting side.
 /// The version an accepting Stargate selects for a client that offered `offered`: the lower of
 /// the two, with 0 (absent) read as 1. The result is what the ack carries; both sides then open
-/// a control stream only when it is at least 2.
-pub fn negotiate_protocol_version(offered: u16) -> u16 {
-    offered.clamp(LEGACY_PROTOCOL_VERSION, PROTOCOL_VERSION)
+/// a control stream only when it is at least 2. `None` when the offer is older than
+/// [`MIN_SUPPORTED_PROTOCOL_VERSION`]: the acceptor rejects the handshake.
+pub fn negotiate_protocol_version(offered: u16) -> Option<u16> {
+    let offered = offered.max(LEGACY_PROTOCOL_VERSION);
+    (offered >= MIN_SUPPORTED_PROTOCOL_VERSION).then(|| offered.min(PROTOCOL_VERSION))
 }
 
 /// ALPN used by the HTTP/3 and WebTransport tunnel transports.
