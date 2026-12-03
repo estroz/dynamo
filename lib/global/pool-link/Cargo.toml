@@ -20,16 +20,20 @@ repository.workspace = true
 [features]
 default = []
 # Conversion from the Dynamo frontend's load frame (D-PRL-08). Off in Pylon builds (PXY-12).
-dynamo = []
+dynamo = ["dep:dynamo-metrics"]
 
 [dependencies]
 bytes = "1"
 capnp = "0.23"
 capnp-futures = "0.23"
+# Only with the `dynamo` feature: `FrontendLoadFrame` for the `state` conversion (D-PRL-08).
+dynamo-metrics = { path = "../../metrics", version = "1.8.0", optional = true }
 http = "1"
+httpdate = "1"
 # `futures-io`: the tunnel framing reads and writes quinn streams through capnp-futures (wire).
 quinn = { version = "0.11", default-features = false, features = ["futures-io", "runtime-tokio", "rustls-ring"] }
 serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 thiserror = "2"
 tracing = "0.1"
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
@@ -41,5 +45,4 @@ capnpc = "0.23"
 proptest = "1"
 rcgen = "0.13"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
-serde_json = "1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
