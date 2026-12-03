@@ -3576,10 +3576,14 @@ dependencies = [
  "capnp-futures",
  "capnpc",
  "http 1.4.1",
+ "proptest",
  "quinn",
+ "rcgen",
+ "rustls",
  "serde",
  "serde_json",
  "thiserror 2.0.18",
+ "tokio",
  "tracing",
  "xxhash-rust",
 ]
@@ -8834,6 +8838,7 @@ checksum = "4051e23e9185c255a7e33ef59cdbca87a22d359052eecd22fc6b901fb37d9d11"
 dependencies = [
  "bytes",
  "cfg_aliases",
+ "futures-io",
  "pin-project-lite",
  "quinn-proto",
  "quinn-udp",

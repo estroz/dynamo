@@ -27,7 +27,8 @@ bytes = "1"
 capnp = "0.23"
 capnp-futures = "0.23"
 http = "1"
-quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+# `futures-io`: the tunnel framing reads and writes quinn streams through capnp-futures (wire).
+quinn = { version = "0.11", default-features = false, features = ["futures-io", "runtime-tokio", "rustls-ring"] }
 serde = { version = "1", features = ["derive"] }
 thiserror = "2"
 tracing = "0.1"
@@ -37,4 +38,8 @@ xxhash-rust = { version = "0.8", features = ["xxh3"] }
 capnpc = "0.23"
 
 [dev-dependencies]
+proptest = "1"
+rcgen = "0.13"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 serde_json = "1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
