@@ -20,21 +20,22 @@ repository.workspace = true
 [features]
 default = []
 # Conversion from the Dynamo frontend's load frame (D-PRL-08). Off in Pylon builds (PXY-12).
-dynamo = []
+dynamo = ["dep:dynamo-metrics"]
 
 [dependencies]
 bytes = "1"
 capnp = "0.23"
 capnp-futures = "0.23"
+# Only with the `dynamo` feature: `FrontendLoadFrame` for the `state` conversion (D-PRL-08).
+dynamo-metrics = { path = "../../metrics", version = "1.8.0", optional = true }
 http = "1"
+httpdate = "1"
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
 serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 thiserror = "2"
 tracing = "0.1"
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
 
 [build-dependencies]
 capnpc = "0.23"
-
-[dev-dependencies]
-serde_json = "1"

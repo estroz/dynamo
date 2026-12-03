@@ -1,0 +1,319 @@
+{
+  "spec": "ck1",
+  "about": "Golden vectors for the ck1 conversation key (SDD D-SG-11, D-SG-31). The spec is the module documentation of dynamo-pool-link src/conversation_key.rs. body is the exact request body; layout is the byte string B the spec hashes (null when there is no key); expected is the x-stargate-conversation-key value, or null with no_key giving the reason. A change to any expected value is a new spec version (ck2), never an edit.",
+  "vectors": [
+    {
+      "name": "chat_system_user",
+      "endpoint": "chat_completions",
+      "caller_account": "acct-7f3a",
+      "model": "llama-3.1-70b",
+      "body": "{\"model\":\"ignored\",\"messages\":[{\"role\":\"system\",\"content\":\"You are a support agent.\"},{\"role\":\"user\",\"content\":\"Where is my order 1234?\"}],\"stream\":true,\"temperature\":0.7}",
+      "layout": "acct-7f3a\u0000llama-3.1-70b\u0000system\u0000You are a support agent.\u0000user\u0000Where is my order 1234?\u0000",
+      "no_key": null,
+      "expected": "ck1:b20298e052af2f03",
+      "note": "System message plus first user message."
+    },
+    {
+      "name": "chat_continuing_turn",
+      "endpoint": "chat_completions",
+      "caller_account": "acct-7f3a",
+      "model": "llama-3.1-70b",
+      "body": "{\"messages\":[{\"role\":\"system\",\"content\":\"You are a support agent.\"},{\"role\":\"user\",\"content\":\"Where is my order 1234?\"},{\"role\":\"assistant\",\"content\":\"It shipped yesterday.\"},{\"role\":\"user\",\"content\":\"When will it arrive?\"}],\"stream\":true}",
+      "layout": "acct-7f3a\u0000llama-3.1-70b\u0000system\u0000You are a support agent.\u0000user\u0000Where is my order 1234?\u0000",
+      "no_key": null,
+      "expected": "ck1:b20298e052af2f03",
+      "note": "A later turn repeats the first turn, so it has the same key as chat_system_user."
+    },
+    {
+      "name": "chat_other_account",
+      "endpoint": "chat_completions",
+      "caller_account": "acct-0000",
+      "model": "llama-3.1-70b",
+      "body": "{\"messages\":[{\"role\":\"system\",\"content\":\"You are a support agent.\"},{\"role\":\"user\",\"content\":\"Where is my order 1234?\"}]}",
+      "layout": "acct-0000\u0000llama-3.1-70b\u0000system\u0000You are a support agent.\u0000user\u0000Where is my order 1234?\u0000",
+      "no_key": null,
+      "expected": "ck1:296510e2a3b84739",
+      "note": "Same body as chat_system_user, other caller account: a different key."
+    },
+    {
+      "name": "chat_escaped_strings",
+      "endpoint": "chat_completions",
+      "caller_account": "acct-7f3a",
+      "model": "llama-3.1-70b",
+      "body": "{\"messages\":[{\"role\":\"system\",\"content\":\"You are a support \\u0061gent.\"},{\"role\":\"user\",\"content\":\"Where is my order 1234\\u003f\"}]}",
+      "layout": "acct-7f3a\u0000llama-3.1-70b\u0000system\u0000You are a support agent.\u0000user\u0000Where is my order 1234?\u0000",
+      "no_key": null,
+      "expected": "ck1:b20298e052af2f03",
+      "note": "JSON escapes are decoded before hashing: same key as chat_system_user."
+    },
+    {
+      "name": "chat_developer_role",
+      "endpoint": "chat_completions",
+      "caller_account": "acct-7f3a",
+      "model": "llama-3.1-70b",
+      "body": "{\"messages\":[{\"role\":\"developer\",\"content\":\"Answer in French.\"},{\"role\":\"user\",\"content\":\"Hello\"}]}",
+      "layout": "acct-7f3a\u0000llama-3.1-70b\u0000developer\u0000Answer in French.\u0000user\u0000Hello\u0000",
+      "no_key": null,
+      "expected": "ck1:988cfeae8487c540"
+    },
+    {
+      "name": "chat_multipart_text",
+      "endpoint": "chat_completions",
+      "caller_account": "acct-7f3a",
+      "model": "llama-3.1-70b",
+      "body": "{\"messages\":[{\"role\":\"system\",\"content\":[{\"type\":\"text\",\"text\":\"You are a support agent.\"}]},{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Where is my order\"},{\"type\":\"text\",\"text\":\" 1234?\",\"cache_control\":{\"type\":\"ephemeral\"}}]}]}",
+      "layout": "acct-7f3a\u0000llama-3.1-70b\u0000system\u0000You are a support agent.\u0000user\u0000Where is my order\u0000 1234?\u0000",
+      "no_key": null,
+      "expected": "ck1:f98c5a6541fe8d28",
+      "note": "Each text part is one field; a one-part array equals a string content."
+    },
+    {
+      "name": "chat_single_text_part_equals_string",
+      "endpoint": "chat_completions",
+      "caller_account": "acct-7f3a",
+      "model": "llama-3.1-70b",
+      "body": "{\"messages\":[{\"role\":\"system\",\"content\":[{\"type\":\"text\",\"text\":\"You are a support agent.\"}]},{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Where is my order 1234?\"}]}]}",
+      "layout": "acct-7f3a\u0000llama-3.1-70b\u0000system\u0000You are a support agent.\u0000user\u0000Where is my order 1234?\u0000",
+      "no_key": null,
+      "expected": "ck1:b20298e052af2f03",
+      "note": "Same key as chat_system_user."
+    },
+    {
+      "name": "chat_image_url",
+      "endpoint": "chat_completions",
+      "caller_account": "acct-7f3a",
+      "model": "llama-3.1-70b",
+      "body": "{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"What is in this picture?\"},{\"type\":\"image_url\",\"image_url\":{\"url\":\"https://example.com/cat.png\",\"detail\":\"high\"}}]}]}",
+      "layout": "acct-7f3a\u0000llama-3.1-70b\u0000user\u0000What is in this picture?\u0000\u0001image\u0000https://example.com/cat.png\u0000",
+      "no_key": null,
+      "expected": "ck1:b3da396ca4e350e9"
+    },
+    {
+      "name": "chat_image_data_url",
+      "endpoint": "chat_completions",
+      "caller_account": "acct-7f3a",
+      "model": "llama-3.1-70b",
+      "body": "{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64,iVBORw0KGgo=\"}}]}]}",
+      "layout": "acct-7f3a\u0000llama-3.1-70b\u0000user\u0000\u0001image\u0000data:image/png;base64,iVBORw0KGgo=\u0000",
+      "no_key": null,
+      "expected": "ck1:c29be7d91749e0da",
+      "note": "A media-only first user message has a key; the data URL is hashed as given."
+    },
+    {
+      "name": "chat_input_audio",
+      "endpoint": "chat_completions",
+      "caller_account": "acct-7f3a",
+      "model": "llama-3.1-70b",
+      "body": "{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"input_audio\",\"input_audio\":{\"data\":\"UklGRiQAAABXQVZF\",\"format\":\"wav\"}}]}]}",
+      "layout": "acct-7f3a\u0000llama-3.1-70b\u0000user\u0000\u0001audio\u0000UklGRiQAAABXQVZF\u0000",
+      "no_key": null,
+      "expected": "ck1:7d4a4d7f4f74d213"
+    },
+    {
+      "name": "chat_few_shot_assistant_before_user",
+      "endpoint": "chat_completions",
+      "caller_account": "acct-7f3a",
+      "model": "llama-3.1-70b",
+      "body": "{\"messages\":[{\"role\":\"system\",\"content\":\"Classify.\"},{\"role\":\"user\",\"content\":\"great!\"},{\"role\":\"assistant\",\"content\":\"positive\"}]}",
+      "layout": "acct-7f3a\u0000llama-3.1-70b\u0000system\u0000Classify.\u0000user\u0000great!\u0000",
+      "no_key": null,
+      "expected": "ck1:c29030df8d4df590",
+      "note": "Entries stop at the first user message."
+    },
+    {
+      "name": "chat_long_tool_list_with_tools",
+      "endpoint": "chat_completions",
+      "caller_account": "acct-7f3a",
+      "model": "llama-3.1-70b",
+      "body": "{\"model\":\"m\",\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"tool_00\",\"description\":\"Look up an order by id and return its status, items and shipping details.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"order_id\":{\"type\":\"string\"},\"include_items\":{\"type\":\"boolean\"}},\"required\":[\"order_id\"]}}},{\"type\":\"function\",\"function\":{\"name\":\"tool_01\",\"description\":\"Look up an order by id and return its status, items and shipping details.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"order_id\":{\"type\":\"string\"},\"include_items\":{\"type\":\"boolean\"}},\"required\":[\"order_id\"]}}},{\"type\":\"function\",\"function\":{\"name\":\"tool_02\",\"description\":\"Look up an order by id and return its status, items and shipping details.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"order_id\":{\"type\":\"string\"},\"include_items\":{\"type\":\"boolean\"}},\"required\":[\"order_id\"]}}},{\"type\":\"function\",\"function\":{\"name\":\"tool_03\",\"description\":\"Look up an order by id and return its status, items and shipping details.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"order_id\":{\"type\":\"string\"},\"include_items\":{\"type\":\"boolean\"}},\"required\":[\"order_id\"]}}},{\"type\":\"function\",\"function\":{\"name\":\"tool_04\",\"description\":\"Look up an order by id and return its status, items and shipping details.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"order_id\":{\"type\":\"string\"},\"include_items\":{\"type\":\"boolean\"}},\"required\":[\"order_id\"]}}},{\"type\":\"function\",\"function\":{\"name\":\"tool_05\",\"description\":\"Look up an order by id and return its status, items and shipping details.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"order_id\":{\"type\":\"string\"},\"include_items\":{\"type\":\"boolean\"}},\"required\":[\"order_id\"]}}},{\"type\":\"function\",\"function\":{\"name\":\"tool_06\",\"description\":\"Look up an order by id and return its status, items and shipping details.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"order_id\":{\"type\":\"string\"},\"include_items\":{\"type\":\"boolean\"}},\"required\":[\"order_id\"]}}},{\"type\":\"function\",\"function\":{\"name\":\"tool_07\",\"description\":\"Look up an order by id and return its status, items and shipping details.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"order_id\":{\"type\":\"string\"},\"include_items\":{\"type\":\"boolean\"}},\"required\":[\"order_id\"]}}},{\"type\":\"function\",\"function\":{\"name\":\"tool_08\",\"description\":\"Look up an order by id and return its status, items and shipping details.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"order_id\":{\"type\":\"string\"},\"include_items\":{\"type\":\"boolean\"}},\"required\":[\"order_id\"]}}},{\"type\":\"function\",\"function\":{\"name\":\"tool_09\",\"description\":\"Look up an order by id and return its status, items and shipping details.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"order_id\":{\"type\":\"string\"},\"include_items\":{\"type\":\"boolean\"}},\"required\":[\"order_id\"]}}},{\"type\":\"function\",\"function\":{\"name\":\"tool_10\",\"description\":\"Look up an order by id and return its status, items and shipping details.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"order_id\":{\"type\":\"string\"},\"include_items\":{\"type\":\"boolean\"}},\"required\":[\"order_id\"]}}},{\"type\":\"function\",\"function\":{\"name\":\"tool_11\",\"description\":\"Look up an order by id and return its status, items and shipping details.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"order_id\":{\"type\":\"string\"},\"include_items\":{\"type\":\"boolean\"}},\"required\":[\"order_id\"]}}},{\"type\":\"function\",\"function\":{\"name\":\"tool_12\",\"description\":\"Look up an order by id and return its status, items and shipping details.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"order_id\":{\"type\":\"string\"},\"include_items\":{\"type\":\"boolean\"}},\"required\":[\"order_id\"]}}},{\"type\":\"function\",\"function\":{\"name\":\"tool_13\",\"description\":\"Look up an order by id and return its status, items and shipping details.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"order_id\":{\"type\":\"string\"},\"include_items\":{\"type\":\"boolean\"}},\"required\":[\"order_id\"]}}},{\"type\":\"function\",\"function\":{\"name\":\"tool_14\",\"description\":\"Look up an order by id and return its status, items and shipping details.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"order_id\":{\"type\":\"string\"},\"include_items\":{\"type\":\"boolean\"}},\"required\":[\"order_id\"]}}},{\"type\":\"function\",\"function\":{\"name\":\"tool_15\",\"description\":\"Look up an order by id and return its status, items and shipping details.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"order_id\":{\"type\":\"string\"},\"include_items\":{\"type\":\"boolean\"}},\"required\":[\"order_id\"]}}},{\"type\":\"function\",\"function\":{\"name\":\"tool_16\",\"description\":\"Look up an order by id and return its status, items and shipping details.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"order_id\":{\"type\":\"string\"},\"include_items\":{\"type\":\"boolean\"}},\"required\":[\"order_id\"]}}},{\"type\":\"function\",\"function\":{\"name\":\"tool_17\",\"description\":\"Look up an order by id and return its status, items and shipping details.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"order_id\":{\"type\":\"string\"},\"include_items\":{\"type\":\"boolean\"}},\"required\":[\"order_id\"]}}},{\"type\":\"function\",\"function\":{\"name\":\"tool_18\",\"description\":\"Look up an order by id and return its status, items and shipping details.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"order_id\":{\"type\":\"string\"},\"include_items\":{\"type\":\"boolean\"}},\"required\":[\"order_id\"]}}},{\"type\":\"function\",\"function\":{\"name\":\"tool_19\",\"description\":\"Look up an order by id and return its status, items and shipping details.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"order_id\":{\"type\":\"string\"},\"include_items\":{\"type\":\"boolean\"}},\"required\":[\"order_id\"]}}},{\"type\":\"function\",\"function\":{\"name\":\"tool_20\",\"description\":\"Look up an order by id and return its status, items and shipping details.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"order_id\":{\"type\":\"string\"},\"include_items\":{\"type\":\"boolean\"}},\"required\":[\"order_id\"]}}},{\"type\":\"function\",\"function\":{\"name\":\"tool_21\",\"description\":\"Look up an order by id and return its status, items and shipping details.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"order_id\":{\"type\":\"string\"},\"include_items\":{\"type\":\"boolean\"}},\"required\":[\"order_id\"]}}},{\"type\":\"function\",\"function\":{\"name\":\"tool_22\",\"description\":\"Look up an order by id and return its status, items and shipping details.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"order_id\":{\"type\":\"string\"},\"include_items\":{\"type\":\"boolean\"}},\"required\":[\"order_id\"]}}},{\"type\":\"function\",\"function\":{\"name\":\"tool_23\",\"description\":\"Look up an order by id and return its status, items and shipping details.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"order_id\":{\"type\":\"string\"},\"include_items\":{\"type\":\"boolean\"}},\"required\":[\"order_id\"]}}},{\"type\":\"function\",\"function\":{\"name\":\"tool_24\",\"description\":\"Look up an order by id and return its status, items and shipping details.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"order_id\":{\"type\":\"string\"},\"include_items\":{\"type\":\"boolean\"}},\"required\":[\"order_id\"]}}},{\"type\":\"function\",\"function\":{\"name\":\"tool_25\",\"description\":\"Look up an order by id and return its status, items and shipping details.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"order_id\":{\"type\":\"string\"},\"include_items\":{\"type\":\"boolean\"}},\"required\":[\"order_id\"]}}},{\"type\":\"function\",\"function\":{\"name\":\"tool_26\",\"description\":\"Look up an order by id and return its status, items and shipping details.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"order_id\":{\"type\":\"string\"},\"include_items\":{\"type\":\"boolean\"}},\"required\":[\"order_id\"]}}},{\"type\":\"function\",\"function\":{\"name\":\"tool_27\",\"description\":\"Look up an order by id and return its status, items and shipping details.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"order_id\":{\"type\":\"string\"},\"include_items\":{\"type\":\"boolean\"}},\"required\":[\"order_id\"]}}},{\"type\":\"function\",\"function\":{\"name\":\"tool_28\",\"description\":\"Look up an order by id and return its status, items and shipping details.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"order_id\":{\"type\":\"string\"},\"include_items\":{\"type\":\"boolean\"}},\"required\":[\"order_id\"]}}},{\"type\":\"function\",\"function\":{\"name\":\"tool_29\",\"description\":\"Look up an order by id and return its status, items and shipping details.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"order_id\":{\"type\":\"string\"},\"include_items\":{\"type\":\"boolean\"}},\"required\":[\"order_id\"]}}},{\"type\":\"function\",\"function\":{\"name\":\"tool_30\",\"description\":\"Look up an order by id and return its status, items and shipping details.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"order_id\":{\"type\":\"string\"},\"include_items\":{\"type\":\"boolean\"}},\"required\":[\"order_id\"]}}},{\"type\":\"function\",\"function\":{\"name\":\"tool_31\",\"description\":\"Look up an order by id and return its status, items and shipping details.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"order_id\":{\"type\":\"string\"},\"include_items\":{\"type\":\"boolean\"}},\"required\":[\"order_id\"]}}},{\"type\":\"function\",\"function\":{\"name\":\"tool_32\",\"description\":\"Look up an order by id and return its status, items and shipping details.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"order_id\":{\"type\":\"string\"},\"include_items\":{\"type\":\"boolean\"}},\"required\":[\"order_id\"]}}},{\"type\":\"function\",\"function\":{\"name\":\"tool_33\",\"description\":\"Look up an order by id and return its status, items and shipping details.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"order_id\":{\"type\":\"string\"},\"include_items\":{\"type\":\"boolean\"}},\"required\":[\"order_id\"]}}},{\"type\":\"function\",\"function\":{\"name\":\"tool_34\",\"description\":\"Look up an order by id and return its status, items and shipping details.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"order_id\":{\"type\":\"string\"},\"include_items\":{\"type\":\"boolean\"}},\"required\":[\"order_id\"]}}},{\"type\":\"function\",\"function\":{\"name\":\"tool_35\",\"description\":\"Look up an order by id and return its status, items and shipping details.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"order_id\":{\"type\":\"string\"},\"include_items\":{\"type\":\"boolean\"}},\"required\":[\"order_id\"]}}},{\"type\":\"function\",\"function\":{\"name\":\"tool_36\",\"description\":\"Look up an order by id and return its status, items and shipping details.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"order_id\":{\"type\":\"string\"},\"include_items\":{\"type\":\"boolean\"}},\"required\":[\"order_id\"]}}},{\"type\":\"function\",\"function\":{\"name\":\"tool_37\",\"description\":\"Look up an order by id and return its status, items and shipping details.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"order_id\":{\"type\":\"string\"},\"include_items\":{\"type\":\"boolean\"}},\"required\":[\"order_id\"]}}},{\"type\":\"function\",\"function\":{\"name\":\"tool_38\",\"description\":\"Look up an order by id and return its status, items and shipping details.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"order_id\":{\"type\":\"string\"},\"include_items\":{\"type\":\"boolean\"}},\"required\":[\"order_id\"]}}},{\"type\":\"function\",\"function\":{\"name\":\"tool_39\",\"description\":\"Look up an order by id and return its status, items and shipping details.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"order_id\":{\"type\":\"string\"},\"include_items\":{\"type\":\"boolean\"}},\"required\":[\"order_id\"]}}},{\"type\":\"function\",\"function\":{\"name\":\"tool_40\",\"description\":\"Look up an order by id and return its status, items and shipping details.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"order_id\":{\"type\":\"string\"},\"include_items\":{\"type\":\"boolean\"}},\"required\":[\"order_id\"]}}},{\"type\":\"function\",\"function\":{\"name\":\"tool_41\",\"description\":\"Look up an order by id and return its status, items and shipping details.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"order_id\":{\"type\":\"string\"},\"include_items\":{\"type\":\"boolean\"}},\"required\":[\"order_id\"]}}},{\"type\":\"function\",\"function\":{\"name\":\"tool_42\",\"description\":\"Look up an order by id and return its status, items and shipping details.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"order_id\":{\"type\":\"string\"},\"include_items\":{\"type\":\"boolean\"}},\"required\":[\"order_id\"]}}},{\"type\":\"function\",\"function\":{\"name\":\"tool_43\",\"description\":\"Look up an order by id and return its status, items and shipping details.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"order_id\":{\"type\":\"string\"},\"include_items\":{\"type\":\"boolean\"}},\"required\":[\"order_id\"]}}},{\"type\":\"function\",\"function\":{\"name\":\"tool_44\",\"description\":\"Look up an order by id and return its status, items and shipping details.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"order_id\":{\"type\":\"string\"},\"include_items\":{\"type\":\"boolean\"}},\"required\":[\"order_id\"]}}},{\"type\":\"function\",\"function\":{\"name\":\"tool_45\",\"description\":\"Look up an order by id and return its status, items and shipping details.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"order_id\":{\"type\":\"string\"},\"include_items\":{\"type\":\"boolean\"}},\"required\":[\"order_id\"]}}},{\"type\":\"function\",\"function\":{\"name\":\"tool_46\",\"description\":\"Look up an order by id and return its status, items and shipping details.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"order_id\":{\"type\":\"string\"},\"include_items\":{\"type\":\"boolean\"}},\"required\":[\"order_id\"]}}},{\"type\":\"function\",\"function\":{\"name\":\"tool_47\",\"description\":\"Look up an order by id and return its status, items and shipping details.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"order_id\":{\"type\":\"string\"},\"include_items\":{\"type\":\"boolean\"}},\"required\":[\"order_id\"]}}},{\"type\":\"function\",\"function\":{\"name\":\"tool_48\",\"description\":\"Look up an order by id and return its status, items and shipping details.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"order_id\":{\"type\":\"string\"},\"include_items\":{\"type\":\"boolean\"}},\"required\":[\"order_id\"]}}},{\"type\":\"function\",\"function\":{\"name\":\"tool_49\",\"description\":\"Look up an order by id and return its status, items and shipping details.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"order_id\":{\"type\":\"string\"},\"include_items\":{\"type\":\"boolean\"}},\"required\":[\"order_id\"]}}},{\"type\":\"function\",\"function\":{\"name\":\"tool_50\",\"description\":\"Look up an order by id and return its status, items and shipping details.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"order_id\":{\"type\":\"string\"},\"include_items\":{\"type\":\"boolean\"}},\"required\":[\"order_id\"]}}},{\"type\":\"function\",\"function\":{\"name\":\"tool_51\",\"description\":\"Look up an order by id and return its status, items and shipping details.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"order_id\":{\"type\":\"string\"},\"include_items\":{\"type\":\"boolean\"}},\"required\":[\"order_id\"]}}},{\"type\":\"function\",\"function\":{\"name\":\"tool_52\",\"description\":\"Look up an order by id and return its status, items and shipping details.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"order_id\":{\"type\":\"string\"},\"include_items\":{\"type\":\"boolean\"}},\"required\":[\"order_id\"]}}},{\"type\":\"function\",\"function\":{\"name\":\"tool_53\",\"description\":\"Look up an order by id and return its status, items and shipping details.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"order_id\":{\"type\":\"string\"},\"include_items\":{\"type\":\"boolean\"}},\"required\":[\"order_id\"]}}},{\"type\":\"function\",\"function\":{\"name\":\"tool_54\",\"description\":\"Look up an order by id and return its status, items and shipping details.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"order_id\":{\"type\":\"string\"},\"include_items\":{\"type\":\"boolean\"}},\"required\":[\"order_id\"]}}},{\"type\":\"function\",\"function\":{\"name\":\"tool_55\",\"description\":\"Look up an order by id and return its status, items and shipping details.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"order_id\":{\"type\":\"string\"},\"include_items\":{\"type\":\"boolean\"}},\"required\":[\"order_id\"]}}},{\"type\":\"function\",\"function\":{\"name\":\"tool_56\",\"description\":\"Look up an order by id and return its status, items and shipping details.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"order_id\":{\"type\":\"string\"},\"include_items\":{\"type\":\"boolean\"}},\"required\":[\"order_id\"]}}},{\"type\":\"function\",\"function\":{\"name\":\"tool_57\",\"description\":\"Look up an order by id and return its status, items and shipping details.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"order_id\":{\"type\":\"string\"},\"include_items\":{\"type\":\"boolean\"}},\"required\":[\"order_id\"]}}},{\"type\":\"function\",\"function\":{\"name\":\"tool_58\",\"description\":\"Look up an order by id and return its status, items and shipping details.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"order_id\":{\"type\":\"string\"},\"include_items\":{\"type\":\"boolean\"}},\"required\":[\"order_id\"]}}},{\"type\":\"function\",\"function\":{\"name\":\"tool_59\",\"description\":\"Look up an order by id and return its status, items and shipping details.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"order_id\":{\"type\":\"string\"},\"include_items\":{\"type\":\"boolean\"}},\"required\":[\"order_id\"]}}}],\"tool_choice\":\"auto\",\"messages\":[{\"role\":\"system\",\"content\":\"You are a support agent.\"},{\"role\":\"user\",\"content\":\"Where is my order 1234?\"}],\"stream\":true}",
+      "layout": "acct-7f3a\u0000llama-3.1-70b\u0000system\u0000You are a support agent.\u0000user\u0000Where is my order 1234?\u0000",
+      "no_key": null,
+      "expected": "ck1:b20298e052af2f03",
+      "note": "60 tools before the messages: same key as chat_long_tool_list_without_tools."
+    },
+    {
+      "name": "chat_long_tool_list_without_tools",
+      "endpoint": "chat_completions",
+      "caller_account": "acct-7f3a",
+      "model": "llama-3.1-70b",
+      "body": "{\"model\":\"m\",\"messages\":[{\"role\":\"system\",\"content\":\"You are a support agent.\"},{\"role\":\"user\",\"content\":\"Where is my order 1234?\"}],\"stream\":true}",
+      "layout": "acct-7f3a\u0000llama-3.1-70b\u0000system\u0000You are a support agent.\u0000user\u0000Where is my order 1234?\u0000",
+      "no_key": null,
+      "expected": "ck1:b20298e052af2f03"
+    },
+    {
+      "name": "chat_tool_call_first",
+      "endpoint": "chat_completions",
+      "caller_account": "acct-7f3a",
+      "model": "llama-3.1-70b",
+      "body": "{\"messages\":[{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"f\",\"arguments\":\"{}\"}}]},{\"role\":\"tool\",\"tool_call_id\":\"call_1\",\"content\":\"42\"},{\"role\":\"user\",\"content\":\"Thanks\"}]}",
+      "layout": null,
+      "no_key": "tool_call_before_user",
+      "expected": null
+    },
+    {
+      "name": "chat_tool_role_first",
+      "endpoint": "chat_completions",
+      "caller_account": "acct-7f3a",
+      "model": "llama-3.1-70b",
+      "body": "{\"messages\":[{\"role\":\"tool\",\"tool_call_id\":\"call_1\",\"content\":\"42\"},{\"role\":\"user\",\"content\":\"Thanks\"}]}",
+      "layout": null,
+      "no_key": "tool_call_before_user",
+      "expected": null
+    },
+    {
+      "name": "chat_empty_user_text",
+      "endpoint": "chat_completions",
+      "caller_account": "acct-7f3a",
+      "model": "llama-3.1-70b",
+      "body": "{\"messages\":[{\"role\":\"system\",\"content\":\"S\"},{\"role\":\"user\",\"content\":\"\"}]}",
+      "layout": null,
+      "no_key": "empty_text",
+      "expected": null
+    },
+    {
+      "name": "chat_no_user_message",
+      "endpoint": "chat_completions",
+      "caller_account": "acct-7f3a",
+      "model": "llama-3.1-70b",
+      "body": "{\"messages\":[{\"role\":\"system\",\"content\":\"S\"}]}",
+      "layout": null,
+      "no_key": "no_user_message",
+      "expected": null
+    },
+    {
+      "name": "chat_unknown_part_type",
+      "endpoint": "chat_completions",
+      "caller_account": "acct-7f3a",
+      "model": "llama-3.1-70b",
+      "body": "{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"hologram\",\"hologram\":{\"id\":\"h\"}}]}]}",
+      "layout": null,
+      "no_key": "unsupported_content",
+      "expected": null
+    },
+    {
+      "name": "responses_string_input",
+      "endpoint": "responses",
+      "caller_account": "acct-7f3a",
+      "model": "llama-3.1-70b",
+      "body": "{\"model\":\"m\",\"input\":\"Where is my order 1234?\",\"stream\":true}",
+      "layout": "acct-7f3a\u0000llama-3.1-70b\u0000user\u0000Where is my order 1234?\u0000",
+      "no_key": null,
+      "expected": "ck1:135732ca7da0fcba"
+    },
+    {
+      "name": "responses_instructions_and_string_input",
+      "endpoint": "responses",
+      "caller_account": "acct-7f3a",
+      "model": "llama-3.1-70b",
+      "body": "{\"model\":\"m\",\"instructions\":\"You are a support agent.\",\"input\":\"Where is my order 1234?\",\"stream\":true}",
+      "layout": "acct-7f3a\u0000llama-3.1-70b\u0000system\u0000You are a support agent.\u0000user\u0000Where is my order 1234?\u0000",
+      "no_key": null,
+      "expected": "ck1:b20298e052af2f03",
+      "note": "Instructions encode as a system entry: same key as chat_system_user."
+    },
+    {
+      "name": "responses_instructions_after_input",
+      "endpoint": "responses",
+      "caller_account": "acct-7f3a",
+      "model": "llama-3.1-70b",
+      "body": "{\"input\":\"Where is my order 1234?\",\"stream\":true,\"instructions\":\"You are a support agent.\"}",
+      "layout": "acct-7f3a\u0000llama-3.1-70b\u0000system\u0000You are a support agent.\u0000user\u0000Where is my order 1234?\u0000",
+      "no_key": null,
+      "expected": "ck1:b20298e052af2f03",
+      "note": "Member order does not matter."
+    },
+    {
+      "name": "responses_array_input",
+      "endpoint": "responses",
+      "caller_account": "acct-7f3a",
+      "model": "llama-3.1-70b",
+      "body": "{\"input\":[{\"role\":\"developer\",\"content\":\"Be terse.\"},{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"Describe:\"},{\"type\":\"input_image\",\"image_url\":\"https://example.com/dog.jpg\",\"detail\":\"auto\"}]},{\"type\":\"function_call\",\"call_id\":\"c1\",\"name\":\"f\",\"arguments\":\"{}\"}]}",
+      "layout": "acct-7f3a\u0000llama-3.1-70b\u0000developer\u0000Be terse.\u0000user\u0000Describe:\u0000\u0001image\u0000https://example.com/dog.jpg\u0000",
+      "no_key": null,
+      "expected": "ck1:3b349b1ef65f1475",
+      "note": "Items after the first user item, including tool calls, are skipped."
+    },
+    {
+      "name": "responses_input_file",
+      "endpoint": "responses",
+      "caller_account": "acct-7f3a",
+      "model": "llama-3.1-70b",
+      "body": "{\"input\":[{\"role\":\"user\",\"content\":[{\"type\":\"input_file\",\"file_id\":\"file-abc123\"},{\"type\":\"input_text\",\"text\":\"Summarize.\"}]}]}",
+      "layout": "acct-7f3a\u0000llama-3.1-70b\u0000user\u0000\u0001file\u0000file-abc123\u0000Summarize.\u0000",
+      "no_key": null,
+      "expected": "ck1:6d53c4b23a8544d9"
+    },
+    {
+      "name": "responses_previous_response_id",
+      "endpoint": "responses",
+      "caller_account": "acct-7f3a",
+      "model": "llama-3.1-70b",
+      "body": "{\"previous_response_id\":\"resp_123\",\"input\":\"And then?\"}",
+      "layout": null,
+      "no_key": "stateful_request",
+      "expected": null
+    },
+    {
+      "name": "responses_previous_response_id_after_input",
+      "endpoint": "responses",
+      "caller_account": "acct-7f3a",
+      "model": "llama-3.1-70b",
+      "body": "{\"input\":\"And then?\",\"previous_response_id\":\"resp_123\"}",
+      "layout": null,
+      "no_key": "stateful_request",
+      "expected": null
+    },
+    {
+      "name": "responses_conversation",
+      "endpoint": "responses",
+      "caller_account": "acct-7f3a",
+      "model": "llama-3.1-70b",
+      "body": "{\"conversation\":\"conv_123\",\"input\":[{\"role\":\"user\",\"content\":\"Hi\"}]}",
+      "layout": null,
+      "no_key": "stateful_request",
+      "expected": null
+    },
+    {
+      "name": "responses_function_call_first",
+      "endpoint": "responses",
+      "caller_account": "acct-7f3a",
+      "model": "llama-3.1-70b",
+      "body": "{\"input\":[{\"type\":\"function_call_output\",\"call_id\":\"c1\",\"output\":\"42\"},{\"role\":\"user\",\"content\":\"Thanks\"}]}",
+      "layout": null,
+      "no_key": "tool_call_before_user",
+      "expected": null
+    },
+    {
+      "name": "completions_prompt",
+      "endpoint": "completions",
+      "caller_account": "acct-7f3a",
+      "model": "llama-3.1-70b",
+      "body": "{\"model\":\"m\",\"prompt\":\"Once upon a time\",\"max_tokens\":16}",
+      "layout": "acct-7f3a\u0000llama-3.1-70b\u0000prompt\u0000Once upon a time\u0000",
+      "no_key": null,
+      "expected": "ck1:f30c797f94ab2aa4"
+    },
+    {
+      "name": "completions_long_prompt",
+      "endpoint": "completions",
+      "caller_account": "acct-7f3a",
+      "model": "llama-3.1-70b",
+      "body": "{\"prompt\":\"The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. \"}",
+      "layout": "acct-7f3a\u0000llama-3.1-70b\u0000prompt\u0000The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. T\u0000",
+      "no_key": null,
+      "expected": "ck1:e531930c38d5644d",
+      "note": "Only the first 4096 bytes of the prompt are hashed."
+    },
+    {
+      "name": "completions_token_prompt",
+      "endpoint": "completions",
+      "caller_account": "acct-7f3a",
+      "model": "llama-3.1-70b",
+      "body": "{\"prompt\":[1,2,3]}",
+      "layout": null,
+      "no_key": "unsupported_content",
+      "expected": null
+    }
+  ]
+}
