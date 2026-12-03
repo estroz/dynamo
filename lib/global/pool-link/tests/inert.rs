@@ -11,9 +11,14 @@
 //! (`refusal::retry_after_millis` takes the current time as a parameter for this reason.)
 //!
 //! `lib.rs` is scanned too, so the crate root cannot start anything on load. The transport modules
-//! (`wire`, and later `client` and `control`) are out of scope: they do I/O by design and start
-//! only when the caller asks (D-PXY-13's flag gating, tested in the frontend, D-TST-02). The
-//! policy modules use `wire`'s plain data types and frame codec only.
+//! (`wire`, `client`, `auth`, and later `control`) do I/O by design and start only when the caller
+//! asks (D-PXY-13's flag gating, tested in the frontend, D-TST-02). The policy modules use
+//! `wire`'s plain data types and frame codec only.
+//!
+//! For `client` and `auth` this file checks the "only when the caller asks" half: building a
+//! `TunnelClient`, a `ReplicaTunnel` or a `TokenProvider` works with no async runtime at all (so
+//! it cannot spawn a task or bind a socket), and their source starts tasks only at the two sites
+//! inside `TunnelConnection::serve` and holds no process-wide lazy state.
 //!
 //! This is a source lint, not a proof: it catches the usual forms (`tokio::spawn`, `std::fs`,
 //! `.await`, `SystemTime::now`, grouped `std::{..}` imports, lazily initialized statics), after
@@ -175,4 +180,112 @@ fn policy_modules_spawn_no_tasks_and_do_no_io() {
         "policy modules must stay pure (D-PXY-13):\n{}",
         violations.join("\n")
     );
+}
+
+/// The tunnel client and token provider: they do I/O, but only from `connect`, `run`, `serve` and
+/// `token`.
+const TRANSPORT_MODULES: [(&str, &str); 8] = [
+    ("auth", include_str!("../src/auth.rs")),
+    ("client", include_str!("../src/client.rs")),
+    ("client/config", include_str!("../src/client/config.rs")),
+    ("client/connect", include_str!("../src/client/connect.rs")),
+    ("client/error", include_str!("../src/client/error.rs")),
+    ("client/handler", include_str!("../src/client/handler.rs")),
+    ("client/replica", include_str!("../src/client/replica.rs")),
+    ("client/serve", include_str!("../src/client/serve.rs")),
+];
+
+/// Tokens that would start work at import or construction time, keep process-wide state, or
+/// change the process's TLS defaults.
+const TRANSPORT_FORBIDDEN: [&str; 9] = [
+    "spawn",
+    "std::thread",
+    "static mut",
+    "lazy_static",
+    "LazyLock",
+    "OnceLock",
+    "OnceCell",
+    "thread_local",
+    "install_default",
+];
+
+/// The only places the transport modules start tasks: one per accepted request stream and one
+/// for the control-stream hook, both inside `TunnelConnection::serve`.
+const TRANSPORT_ALLOWED: [(&str, &str); 2] = [
+    ("client/serve", "streams.spawn(dispatch_stream("),
+    (
+        "client/serve",
+        "Some(tokio::spawn(hook.run(ControlContext {",
+    ),
+];
+
+// D-PXY-13 (SRD PXY-12, PRC-03): the tunnel client starts tasks only while serving a connection.
+#[test]
+fn transport_modules_spawn_only_while_serving() {
+    let mut violations = Vec::new();
+    for (module, source) in TRANSPORT_MODULES {
+        for (number, line) in strip_block_comments(source).lines().enumerate() {
+            let code = line.trim();
+            if code.starts_with("//") {
+                continue;
+            }
+            if TRANSPORT_ALLOWED
+                .iter()
+                .any(|(allowed_module, allowed)| *allowed_module == module && code == *allowed)
+            {
+                continue;
+            }
+            for token in TRANSPORT_FORBIDDEN {
+                if contains_token(code, token) {
+                    violations.push(format!(
+                        "src/{module}.rs:{}: `{token}` in `{code}`",
+                        number + 1
+                    ));
+                }
+            }
+        }
+    }
+    assert!(
+        violations.is_empty(),
+        "the tunnel client may start tasks only in TunnelConnection::serve (D-PXY-13):\n{}",
+        violations.join("\n")
+    );
+}
+
+mod construction {
+    use dynamo_pool_link::auth::TokenProvider;
+    use dynamo_pool_link::client::{
+        HandlerError, ReplicaStatus, ReplicaTarget, TlsTrust, TunnelClient, TunnelClientConfig,
+        TunnelHandler, TunnelRequest, TunnelResponse,
+    };
+
+    struct NoResponse;
+
+    impl TunnelHandler for NoResponse {
+        async fn handle(
+            &self,
+            _request: TunnelRequest,
+            _response: &mut TunnelResponse,
+        ) -> Result<(), HandlerError> {
+            Ok(())
+        }
+    }
+
+    // D-PXY-13 (SRD PXY-12, PRC-03): building the client, a replica tunnel and a file token
+    // provider opens nothing and starts nothing. No async runtime exists on this thread, so a
+    // spawned task or a bound QUIC endpoint would panic or fail here.
+    #[test]
+    fn tunnel_client_construction_needs_no_runtime() {
+        assert!(tokio::runtime::Handle::try_current().is_err());
+        let mut config = TunnelClientConfig::new("pod-uid", TlsTrust::InsecureSkipVerify);
+        config.token = Some(TokenProvider::File("/nonexistent/pool-token".into()));
+        let client = TunnelClient::new(config, NoResponse).unwrap();
+        let (replica, status) = client
+            .replica(ReplicaTarget::from_dial_addr("127.0.0.1:9"))
+            .unwrap();
+        assert_eq!(*status.borrow(), ReplicaStatus::Idle);
+        drop(replica);
+        drop(client);
+        assert_eq!(*status.borrow(), ReplicaStatus::Idle);
+    }
 }

@@ -1,0 +1,139 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+//! The L2 tunnel client: how a pool proxy connects out to a Stargate replica and serves the
+//! requests Stargate sends over that connection.
+//!
+//! Pool proxies can only dial out (SRD PXY-01), so every request reaches a pool over a QUIC
+//! connection the pool opened. This module is that client, shared by Pylon and the Dynamo frontend
+//! so both stay wire-identical with Stargate.
+//!
+//! Implements:
+//! - SDD 3.5, D-PXY-01 (SRD PXY-01, RES-07): dial a replica over raw QUIC with its name as SNI and
+//!   ordered dial candidates ([`TunnelClient::connect`]), QUIC keep-alive and stream limits on the
+//!   client ([`QuicTransportSettings`], [`build_quic_client_config`]), handshake v2, one task per
+//!   request stream ([`TunnelConnection::serve`]), and reconnects with jittered backoff from 1 s
+//!   to 30 s ([`ReplicaTunnel::run`]).
+//! - SDD 3.5, D-PXY-02 (SRD PXY-02, PXY-03, BKD-01, BKD-02, BKD-03): the handler trait
+//!   [`TunnelHandler`], called per request stream with the decoded [`RequestHead`], a streaming
+//!   [`RequestBody`] and a [`TunnelResponse`]. The Pylon and Dynamo adapters are not here.
+//! - SDD 3.8, D-API-04 (SRD PXY-01, SVC-04): the client side of handshake v2 (version, pool
+//!   token, replica ID, incarnation; ack with Stargate ID, lease and heartbeat) using the `wire`
+//!   codec, and the unchanged request-stream framing.
+//! - SDD 3.8, D-API-05 (SRD PRL-01, PRL-03): only the seam for the control stream,
+//!   [`ControlStreamHook`]; its behaviour is the control slice's (D-PRL-01..03).
+//! - SDD 4.7, D-SEC-02 (SRD SEC-L2-02, PSA-01): Stargate's certificate is verified against the
+//!   configured trust anchors and the replica's name ([`TlsTrust`]).
+//! - SDD 4.7, D-SEC-03 (SRD PSA-02, PSA-06): the pool token is read from its provider
+//!   (`crate::auth`) for every handshake.
+//! - SDD 4.7, D-SEC-10 (SRD SEC-L2-06, OBS-06): neither the token nor any body is logged; logs
+//!   carry stream IDs, request IDs, addresses and error messages only.
+//! - SDD 3.5, D-PXY-13 (SRD PXY-12, PRC-03): inert unless used. Constructing a [`TunnelClient`],
+//!   a [`TunnelClientConfig`] or a [`ReplicaTunnel`] opens nothing and starts nothing; only
+//!   [`TunnelClient::connect`] and [`ReplicaTunnel::run`] resolve, bind, dial or spawn. The module
+//!   does not use the `dynamo` feature, so Pylon links it without Dynamo code (PXY-12).
+//! - SDD 2.1, D-DEP-07 (SRD PXY-01, PSA-02, SVC-04, PXY-12) and D-DEP-01 (SRD PRC-03, SVC-07):
+//!   the `client` row of the pool-link module table; it is here because both pool proxies must
+//!   run exactly this code.
+//!
+//! # Use
+//!
+//! ```no_run
+//! # async fn example(handler: impl dynamo_pool_link::client::TunnelHandler) -> Result<(), Box<dyn std::error::Error>> {
+//! use dynamo_pool_link::auth::TokenProvider;
+//! use dynamo_pool_link::client::{ReplicaTarget, TlsTrust, TunnelClient, TunnelClientConfig};
+//! use tokio_util::sync::CancellationToken;
+//!
+//! let mut config = TunnelClientConfig::new("pod-uid", TlsTrust::from_pem(b"...")?);
+//! config.token = Some(TokenProvider::File("/var/run/secrets/stargate/token".into()));
+//! let client = TunnelClient::new(config, handler)?;
+//! let (replica, status) = client.replica(ReplicaTarget::new(
+//!     "stargate.us-east.l2.example:4433",
+//!     "stargate-0.us-east.l2.example",
+//! ))?;
+//! let shutdown = CancellationToken::new();
+//! let task = tokio::spawn(replica.run(shutdown.clone()));
+//! // ... watch `status` for readiness; on SIGTERM:
+//! shutdown.cancel();
+//! task.await?;
+//! # drop(status);
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! # Source in nvcf and what changed
+//!
+//! Extracted from Pylon's reverse-tunnel client, nvcf `src/libraries/rust/stargate/crates/`:
+//! `pylon-lib/src/quic_http_tunnel/{reverse,raw_quic,core,endpoint}.rs`,
+//! `pylon-lib/src/registration/reverse_tunnel.rs` (reconnect loop) and the client half of
+//! `stargate-tls`. Each submodule's docs list what it kept and changed. In short:
+//!
+//! - Raw QUIC only: the HTTP/3 and WebTransport transports are not ported (L2 uses raw QUIC).
+//! - Handshake v2 instead of v1; v1 acks from released Stargates still work (below).
+//! - The client sets QUIC keep-alive (5 s) and idle timeout (15 s), Stargate's values, besides
+//!   the 16,384 stream limit Pylon set.
+//! - Pylon's `TunnelServerApp` coupling becomes the [`TunnelHandler`] trait, so Pylon's request
+//!   forwarding stays in Pylon.
+//! - Reconnect delays are jittered (RES-07), and shutdown bounds the in-flight wait.
+//!
+//! # Compatibility kept
+//!
+//! - Request streams use the released framing unchanged (`wire::stream`): pseudo headers
+//!   `x-method` and `x-path` on requests, `x-status` on responses, body frames, end of stream;
+//!   a failed stream is reset with code 0, as released Pylon does.
+//! - Raw QUIC offers no ALPN, as released Stargates require.
+//! - Handshake v2 against a released (v1) Stargate: the v2 fields use new ordinals, so a v1
+//!   reader (the generated code of the released `quic.capnp`) reads `inferenceServerId` and
+//!   `authToken` as before and skips the rest; `inferenceServerId` carries the replica ID. A v1
+//!   ack has no version and reads as a legacy session (protocol 1): request streams only, no
+//!   control stream. The test `client::tests::released_v1_acceptor_accepts_v2_handshake`
+//!   runs this against the released v0.19.2 reader and writer.
+//!
+//! # Deviations and design notes
+//!
+//! - D-PXY-01 says the client "opens the control stream" after the handshake. This slice leaves
+//!   the seam only ([`ControlStreamHook`]); a v2 tunnel without a hook carries request streams
+//!   only.
+//! - Design note (RES-07, D-PXY-01): "backoff with jitter from 1 s to 30 s" does not fix the
+//!   jitter. Each delay is uniform over the upper half of a doubling window, clamped to
+//!   `[1 s, 30 s]` (see [`ReplicaTunnel::run`]), so no delay is below 1 s and synchronized
+//!   proxies spread over a factor of two.
+//! - Design note (D-SEC-02): trust anchors are fixed for the client's life. Rotating the L2 CA
+//!   bundle without a restart (PSA-06 "rotating ... Stargate certificates shall fail no request"
+//!   holds for leaf rotation, not CA rotation) needs a reloadable trust store; not built.
+//! - Design note (D-SEC-02): [`TlsTrust::InsecureSkipVerify`] is kept for Pylon's
+//!   `--quic-insecure`; D-SEC-02 requires production configuration checks to reject it.
+//! - Design note (D-API-04, PSA-13): a released Stargate decodes the v2 handshake, but it also
+//!   requires a gRPC registration whose `inferenceServerId` equals the handshake's (it NACKs
+//!   `unauthorized inference_server_id` otherwise). A v2 client therefore reaches a v1 Stargate
+//!   only where the legacy registration path names the replica ID; that is a deployment matter of
+//!   the migration window, not of the wire format.
+//! - On shutdown, request streams Stargate opens after the client stopped accepting are never
+//!   read; they fail when the connection closes, before any response byte, so Stargate can retry
+//!   them elsewhere. Telling Stargate to stop sending first is the control stream's draining
+//!   state (D-PXY-06), in the control slice.
+
+mod config;
+mod connect;
+mod error;
+mod handler;
+mod replica;
+mod serve;
+
+#[cfg(test)]
+mod tests;
+
+pub use config::{
+    BackoffConfig, DEFAULT_CLOSE_LINGER, DEFAULT_CONNECT_TIMEOUT, DEFAULT_DRAIN_TIMEOUT,
+    DEFAULT_KEEP_ALIVE_INTERVAL, DEFAULT_MAX_IDLE_TIMEOUT, DEFAULT_RESPONSE_DELIVERY_TIMEOUT,
+    FALLBACK_SERVER_NAME, MAX_CONCURRENT_TUNNEL_STREAMS, QuicTransportSettings, ReplicaTarget,
+    TlsTrust, TunnelClientConfig, build_quic_client_config,
+};
+pub use connect::{TunnelClient, TunnelSession, ordered_dial_candidates};
+pub use error::{StreamError, TunnelError};
+pub use handler::{
+    HEADER_METHOD, HEADER_PATH, HEADER_STATUS, HandlerError, RequestBody, RequestHead,
+    TunnelHandler, TunnelRequest, TunnelResponse,
+};
+pub use replica::{ReplicaStatus, ReplicaTunnel};
+pub use serve::{ConnectionEnd, ControlContext, ControlStreamHook, TunnelConnection};
