@@ -202,6 +202,15 @@ pub struct State {
     systemone_max_inflight_branches: usize,
     systemone_max_input_tokens: usize,
     systemone_request_timeout: Duration,
+    /// Extra conditions `/health` requires (see [`State::add_readiness_condition`]); empty
+    /// unless a component adds one.
+    readiness_conditions: parking_lot::RwLock<Vec<ReadinessCondition>>,
+}
+
+/// A named condition `/health` requires besides the service stage.
+struct ReadinessCondition {
+    name: &'static str,
+    met: Arc<dyn Fn() -> bool + Send + Sync>,
 }
 
 const DEFAULT_SYSTEMONE_MAX_INFLIGHT_BRANCHES: usize = 256;
@@ -537,7 +546,33 @@ impl State {
                 300,
                 MAX_SYSTEMONE_REQUEST_TIMEOUT_SECS,
             ) as u64),
+            readiness_conditions: parking_lot::RwLock::new(Vec::new()),
         }
+    }
+
+    // D-PXY-05 (SRD PXY-08, MDL-02): `/health` can require more than the service stage; the L2
+    // pool proxy adds its membership. Additive: nothing adds a condition in the default build.
+    /// Makes `/health` report not ready, naming `name`, while `met` returns `false`. It does not
+    /// change request admission ([`Self::is_ready`]): only the readiness probe. `met` is called on
+    /// every probe, so it must be cheap and must not block.
+    pub fn add_readiness_condition(
+        &self,
+        name: &'static str,
+        met: impl Fn() -> bool + Send + Sync + 'static,
+    ) {
+        self.readiness_conditions.write().push(ReadinessCondition {
+            name,
+            met: Arc::new(met),
+        });
+    }
+
+    /// The first readiness condition (see [`Self::add_readiness_condition`]) that is not met.
+    pub fn unmet_readiness_condition(&self) -> Option<&'static str> {
+        self.readiness_conditions
+            .read()
+            .iter()
+            .find(|condition| !(condition.met)())
+            .map(|condition| condition.name)
     }
 
     /// Get the Prometheus [`Metrics`] object which tracks request counts and inflight requests
@@ -963,6 +998,46 @@ impl HttpService {
 
     pub fn model_manager(&self) -> &ModelManager {
         self.state().manager()
+    }
+
+    // D-PXY-02 (SRD PXY-02, PXY-03, BKD-01): the router the L2 tunnel handler calls in process.
+    /// The axum router the HTTP listener serves, for callers that serve requests in process
+    /// (the L2 tunnel handler, `l2_tunnel`, behind the `l2` feature).
+    ///
+    /// It is the same router value [`Self::run`] hands to the listener, with every route and
+    /// layer: the system routes, the inference routes behind the readiness gate and inflight
+    /// tracking (`track_inflight_inference`, so a request served through it counts toward the
+    /// graceful drain and is refused once the service drains), the unmatched-route fallback and
+    /// the `x-request-id` echo. Only the per-connection wrapping of
+    /// `dynamo_http_server::server::serve` is not part of it: the write-idle timeout and the
+    /// `ConnectionDeadline` request extension belong to a TCP connection (the one route that
+    /// reads the extension, the batch proxy, treats it as optional).
+    ///
+    /// Call it as a tower service after `with_state(())`, as the listener does, so each route's
+    /// handler is built once. Dropping the response future or the response body cancels the
+    /// request exactly as an HTTP client disconnect does (the handlers' disconnect monitors).
+    ///
+    /// Additive (SDD 3.5, D-PXY-13): nothing in the default build calls it.
+    pub fn router(&self) -> axum::Router {
+        self.router.clone()
+    }
+
+    // D-PXY-13 (SRD PXY-12, PRC-03): additive; the L2 entrypoint binds before it dials.
+    /// Binds `{host}:{port}` as [`Self::run`] does, with the same backlog and the same error for
+    /// a port in use, for a caller that must know the listener is bound before it starts serving
+    /// requests through [`Self::router`] (the L2 tunnel): a bind failure then ends startup
+    /// before any request was accepted. Pass the listener to [`Self::run_with_listener`].
+    pub fn bind_listener(&self) -> Result<tokio::net::TcpListener> {
+        let protocol = if self.enable_tls { "HTTPS" } else { "HTTP" };
+        let addr = listen_socket_addr(&self.host, self.port)?;
+        dynamo_http_server::server::bind_listener(addr).map_err(|error| match error.kind() {
+            std::io::ErrorKind::AddrInUse => anyhow::anyhow!(
+                "Failed to start {protocol} server: port {} already in use. Use --http-port to \
+                 specify a different port.",
+                self.port
+            ),
+            _ => anyhow::anyhow!("Failed to start {protocol} server on {addr}: {error}"),
+        })
     }
 
     pub fn anthropic_api_enabled(&self) -> bool {

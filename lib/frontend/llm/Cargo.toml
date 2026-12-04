@@ -27,6 +27,12 @@ mm-routing = ["dynamo-preprocessor/mm-routing"]
 request-trace-bench = ["dynamo-telemetry/request-trace-bench"]
 # S3 destination for the request-trace sink, which lives in dynamo-telemetry.
 request-trace-s3 = ["dynamo-telemetry/request-trace-s3"]
+# L2 pool proxy (SDD 3.5, D-PXY-13): the tunnel client, the relay role, the replica-list follower
+# (pool-link's `discovery`, D-DSC-03) and the tunnel handler, from dynamo-pool-link. Off in this
+# crate's default build; the Python wheel turns it on by default (lib/bindings/python, feature
+# `l2`). Inert unless `--l2-pool-config` with `--l2-discovery-seed` or `--l2-seed` (or their
+# DYN_L2_* variables) are set. Needs no schema compiler: pool-link's generated code is checked in.
+l2 = ["dep:dynamo-pool-link"]
 
 [[bench]]
 name = "kv_router_bench"
@@ -60,6 +66,9 @@ dynamo-state-sync = { workspace = true }
 dynamo-rl = { workspace = true }
 dynamo-runtime = { workspace = true }
 dynamo-tokenizers = { workspace = true }
+# L2 pool proxy, behind the `l2` feature (D-PXY-13). The `dynamo` feature adds the
+# FrontendLoadFrame conversion the relay load source uses (D-PRL-08).
+dynamo-pool-link = { workspace = true, features = ["discovery", "dynamo"], optional = true }
 
 # workspace
 anyhow = { workspace = true }
@@ -174,6 +183,8 @@ dynamo-bench = { path = "../../bench", default-features = false, features = [
 # kv_router_bench replays the mocker's load sequences.
 dynamo-mocker = { workspace = true }
 tokio-tungstenite = "0.26"
+# In-process Stargate replica for the L2 tunnel tests (tests/l2_tunnel.rs, `l2` feature).
+quinn = { workspace = true }
 
 [[bin]]
 name = "generate-frontend-openapi"

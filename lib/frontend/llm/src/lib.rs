@@ -11,6 +11,9 @@ pub mod entrypoint;
 mod frontend_load;
 pub mod grpc;
 pub mod http;
+// D-PXY-13 (SRD PXY-12, PRC-03): the L2 pool proxy, compiled only with the `l2` feature.
+#[cfg(feature = "l2")]
+pub mod l2;
 
 #[cfg(test)]
 #[path = "../../../runtime/src/test_utils.rs"]

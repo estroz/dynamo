@@ -227,6 +227,8 @@ pub struct ModelWatcher {
     generate_engine_capabilities: Vec<&'static str>,
     systemone_enabled: bool,
     plugins: RouterPluginBuilder,
+    /// `true` once the first discovery sync settled; see [`Self::initial_sync`].
+    initial_sync: tokio::sync::watch::Sender<bool>,
 }
 
 pub(crate) struct PreparedWorkerSet {
@@ -340,7 +342,17 @@ impl ModelWatcher {
             generate_engine_capabilities: Vec::new(),
             systemone_enabled: false,
             plugins,
+            initial_sync: tokio::sync::watch::Sender::new(false),
         }
+    }
+
+    /// Becomes `true`, once, when the first discovery sync has settled: [`Self::watch`] applied
+    /// the discovery backend's startup snapshot and every WorkerSet build that snapshot started
+    /// has committed or failed. Until then a model the deployment serves may be missing from the
+    /// model manager only because this frontend has not discovered it yet. The L2 pool proxy
+    /// waits for it before it dials Stargate (`dynamo_llm::l2`).
+    pub fn initial_sync(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.initial_sync.subscribe()
     }
 
     pub fn set_notify_on_model_update(&mut self, tx: Sender<ModelUpdate>) {
@@ -1563,6 +1575,11 @@ impl ControllerHost for ModelWatcher {
         query: DiscoveryQuery,
     ) -> anyhow::Result<Vec<DiscoveryInstance>> {
         self.drt.discovery().list(query).await
+    }
+
+    fn initial_sync_complete(&self) {
+        tracing::debug!("first model discovery sync settled");
+        self.initial_sync.send_replace(true);
     }
 }
 

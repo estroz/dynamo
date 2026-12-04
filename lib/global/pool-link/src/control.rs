@@ -90,8 +90,9 @@
 //! - A [`LoadSource`]: Pylon from its stats collector and queue admission, the Dynamo frontend
 //!   from its `FrontendLoadFrame` through `crate::state`'s `RateBaseline` (behind the `dynamo`
 //!   feature). Call [`RelayRole::load_changed`] when counters move.
-//! - A [`PoolDeclaration`] from the pool's declaration file, and [`RelayRole::set_declaration`]
-//!   when the file changes.
+//! - A [`PoolDeclaration`] from the pool's declaration file ([`read_declaration`], the one
+//!   bounded reader and parser of the file format both proxies read), and
+//!   [`RelayRole::set_declaration`] when the file changes.
 //! - The same `TokenProvider` the tunnel client uses, and the same `ConnectedStargates`.
 //! - Lifecycle calls: on SIGTERM, `report_replica_draining(timeout)` and then cancel the tunnel
 //!   client's shutdown token; when the declaration is deleted, `withdraw(reason, timeout)` and
@@ -135,7 +136,11 @@ mod session;
 #[cfg(test)]
 pub(crate) mod tests;
 
-pub use declaration::{DEFAULT_POOL_DRAIN, PoolDeclaration};
+pub use declaration::{
+    ANNOUNCEMENT_STARGATE_ID_BYTES, DEFAULT_POOL_DRAIN, DeclarationFileError,
+    MAX_DECLARATION_FILE_BYTES, ParsedDeclaration, PoolDeclaration, ReadDeclaration,
+    read_declaration,
+};
 pub use role::{
     LoadSource, MemberState, RelayRole, RelayRoleBuilder, RelayStats, RelayStatusWatch,
     RelayTiming, RolePhase, SystemClock, WallClock,
