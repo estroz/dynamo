@@ -28,7 +28,11 @@
 //! [`HEADER_METHOD`] and [`HEADER_PATH`] carry the request line, then body frames, then the end of
 //! the stream; the response is a headers frame with [`HEADER_STATUS`], body frames, and the end
 //! of the stream. Responses carry no trailers (Pylon sends none, and Stargate ends the body at a
-//! trailers frame).
+//! trailers frame). As in Pylon, a request stream's receiving half stays open until its response
+//! is delivered, even when the handler drops the body unread (see [`RequestBody`]).
+//!
+//! One rule is stricter than Pylon's: an empty `x-path` is refused ([`RequestHead::from_tunnel_headers`]).
+//! Pylon accepted it; released Stargates always send a path, so nothing they send is refused.
 //!
 //! Design note (D-PXY-02): [`RequestHead::headers`] no longer contains the pseudo headers. Pylon
 //! passed them through and dropped them in `should_forward_header`; the shared header policy
@@ -39,6 +43,7 @@ use std::future::Future;
 
 use bytes::{Bytes, BytesMut};
 use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
+use tokio::sync::oneshot;
 
 use crate::client::StreamError;
 use crate::wire::tunnel_contract::HEADER_REQUEST_ID;
@@ -68,8 +73,11 @@ pub type HandlerError = Box<dyn std::error::Error + Send + Sync + 'static>;
 ///   then return `Ok(())`. The client finishes the response if the handler did not, and then
 ///   waits (bounded) until Stargate acknowledges the last bytes.
 /// - Returning `Ok(())` without a head, or returning `Err`, resets the stream. Stargate then sees
-///   a failed attempt; before any response byte it may retry the request elsewhere (D-SG-04).
-///   To refuse a request deliberately, send a refusal response instead (D-API-10, D-PXY-03).
+///   a failed attempt. D-SG-04 lets Stargate retry it elsewhere because no response byte was
+///   sent, but today's Stargate does not: once it handed the request body to the tunnel, it
+///   classifies a transport failure as an ambiguous delivery and answers 502 (nvcf
+///   `http_proxy/retry.rs`). To refuse a request so that Stargate retries it, send a refusal
+///   response built with `crate::refusal` instead (D-API-10, D-PXY-03).
 /// - Stop the request's work when [`TunnelResponse::stopped`] completes or a write fails: Stargate
 ///   cancelled the request (D-SG-05) or the connection is gone (BKD-02). On shutdown past the drain
 ///   deadline, and when the connection is lost, the handler's future is dropped.
@@ -135,10 +143,32 @@ impl RequestHead {
 }
 
 // D-PXY-02 (SRD PXY-02, PXY-03, BKD-02): the request body, streamed as Stargate sends it.
-/// The request body, read frame by frame as it arrives; nothing is buffered here.
+/// The request body, read frame by frame as it arrives; nothing is buffered here beyond the
+/// stream's flow-control window
+/// ([`crate::client::QuicTransportSettings::stream_receive_window`]).
+///
+/// Dropping the body before its end does not stop Stargate's upload at once: the client keeps the
+/// stream's receiving half open until the response is delivered, as released Pylon did. Today's
+/// Stargate reads a response head only if its body upload has not failed first (nvcf
+/// `tunnel/body/upload.rs`, a race biased to the upload), so stopping the upload early could
+/// turn a refusal sent before the body was read into a failed attempt. Stargate stops uploading
+/// on its own once it sees a non-success head.
 pub struct RequestBody {
-    recv: RecvStream,
+    recv: Option<RecvStream>,
     ended: bool,
+    keeper: Option<oneshot::Sender<RecvStream>>,
+}
+
+impl Drop for RequestBody {
+    fn drop(&mut self) {
+        // D-PXY-03 (SRD PXY-04, OVL-03): a refusal sent before the body was read must reach
+        // Stargate, so the dispatcher, not this drop, ends the stream.
+        if !self.ended
+            && let (Some(recv), Some(keeper)) = (self.recv.take(), self.keeper.take())
+        {
+            let _ = keeper.send(recv);
+        }
+    }
 }
 
 impl std::fmt::Debug for RequestBody {
@@ -150,8 +180,14 @@ impl std::fmt::Debug for RequestBody {
 }
 
 impl RequestBody {
-    pub(crate) fn new(recv: RecvStream) -> Self {
-        Self { recv, ended: false }
+    /// A body read from `recv`. When dropped before its end, it hands `recv` to `keeper`, which
+    /// holds the stream open until the response is delivered.
+    pub(crate) fn new(recv: RecvStream, keeper: oneshot::Sender<RecvStream>) -> Self {
+        Self {
+            recv: Some(recv),
+            ended: false,
+            keeper: Some(keeper),
+        }
     }
 
     /// The next body chunk, or `None` once the body has ended. A trailers frame also ends the
@@ -160,7 +196,11 @@ impl RequestBody {
         if self.ended {
             return Ok(None);
         }
-        match self.recv.recv_body().await? {
+        let recv = self
+            .recv
+            .as_mut()
+            .expect("the stream is present until the body is dropped");
+        match recv.recv_body().await? {
             RecvBodyFrame::Body(chunk) => Ok(Some(chunk)),
             RecvBodyFrame::TrailersReady | RecvBodyFrame::End => {
                 self.ended = true;

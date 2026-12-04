@@ -27,6 +27,7 @@
 use std::future::Future;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime};
 
 use quinn::{Connection, Endpoint, VarInt};
@@ -51,18 +52,19 @@ use crate::wire::{
 /// to clone; clones share the handler.
 pub struct TunnelClient<H> {
     pub(crate) config: Arc<TunnelClientConfig>,
-    pub(crate) quic: quinn::ClientConfig,
     pub(crate) handler: Arc<H>,
     pub(crate) control: Option<Arc<dyn ControlStreamHook>>,
+    /// Set once the insecure-trust warning was logged, so it is logged once per client.
+    insecure_warned: Arc<AtomicBool>,
 }
 
 impl<H> Clone for TunnelClient<H> {
     fn clone(&self) -> Self {
         Self {
             config: self.config.clone(),
-            quic: self.quic.clone(),
             handler: self.handler.clone(),
             control: self.control.clone(),
+            insecure_warned: self.insecure_warned.clone(),
         }
     }
 }
@@ -78,16 +80,20 @@ impl<H> std::fmt::Debug for TunnelClient<H> {
 
 impl<H: TunnelHandler> TunnelClient<H> {
     /// A client for `config` that serves every request stream with `handler`. Validates the
-    /// configuration ([`TunnelClientConfig::validate`]) and builds the QUIC client configuration;
-    /// opens nothing.
+    /// configuration ([`TunnelClientConfig::validate`], and a trial
+    /// [`build_quic_client_config`]); opens nothing.
+    ///
+    /// The QUIC client configuration is built again for every connection attempt, so it uses the
+    /// rustls crypto provider installed when the attempt starts (Pylon installs aws-lc-rs after
+    /// building its tunnel configuration); without one, ring.
     pub fn new(config: TunnelClientConfig, handler: H) -> Result<Self, TunnelError> {
         config.validate()?;
-        let quic = build_quic_client_config(&config.tls, &config.transport)?;
+        build_quic_client_config(&config.tls, &config.transport)?;
         Ok(Self {
             config: Arc::new(config),
-            quic,
             handler: Arc::new(handler),
             control: None,
+            insecure_warned: Arc::default(),
         })
     }
 
@@ -174,17 +180,15 @@ impl<H: TunnelHandler> TunnelClient<H> {
             candidates = ?candidates,
             "dialing Stargate replica"
         );
-        let (endpoint, connection) = dial(
-            &candidates,
-            server_name,
-            &self.quic,
-            self.config.connect_timeout,
-        )
-        .await
-        .map_err(|failures| TunnelError::Connect {
-            addr: target.dial_addr.clone(),
-            failures,
-        })?;
+        let quic = build_quic_client_config(&self.config.tls, &self.config.transport)?;
+        self.warn_if_token_unverified();
+        let (endpoint, connection) =
+            dial(&candidates, server_name, &quic, self.config.connect_timeout)
+                .await
+                .map_err(|failures| TunnelError::Connect {
+                    addr: target.dial_addr.clone(),
+                    failures,
+                })?;
 
         match handshake(&connection, &self.config, target).await {
             Ok(session) => Ok(TunnelConnection::new(
@@ -198,6 +202,29 @@ impl<H: TunnelHandler> TunnelClient<H> {
                 Err(error)
             }
         }
+    }
+}
+
+impl<H> TunnelClient<H> {
+    // D-SEC-02 (SRD SEC-L2-02, PSA-01): say so when a token goes to an unverified server.
+    /// Logs once per client, without the token, that the pool token is sent to a server whose
+    /// certificate is not verified ([`crate::client::TlsTrust::InsecureSkipVerify`]).
+    fn warn_if_token_unverified(&self) {
+        if matches!(self.config.tls, crate::client::TlsTrust::InsecureSkipVerify)
+            && self.config.token.is_some()
+            && !self.insecure_warned.swap(true, Ordering::Relaxed)
+        {
+            warn!(
+                replica_id = %self.config.replica_id,
+                "pool token sent without server certificate verification \
+                 (TlsTrust::InsecureSkipVerify); for development only"
+            );
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn warned_insecure_token(&self) -> bool {
+        self.insecure_warned.load(Ordering::Relaxed)
     }
 }
 
@@ -288,8 +315,8 @@ async fn dial_candidate(
     Ok((endpoint, connection))
 }
 
-// D-API-04 (SRD PXY-01, SVC-04), D-SEC-03 (SRD PSA-02, PSA-06): handshake v2 with the current
-// pool token.
+// D-API-04 (SRD PXY-01, SVC-04): handshake v2. D-SEC-03 (SRD PSA-02, PSA-06): presents the
+// current token on every handshake; renewing it in band is the control slice's `tokenRefresh`.
 async fn handshake(
     connection: &Connection,
     config: &TunnelClientConfig,

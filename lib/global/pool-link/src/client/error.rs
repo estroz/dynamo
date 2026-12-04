@@ -77,6 +77,10 @@ pub enum StreamError {
     /// valid.
     #[error("request head has a missing or invalid `{0}` pseudo header")]
     InvalidHead(&'static str),
+    /// The request head did not arrive within
+    /// [`crate::client::TunnelClientConfig::request_head_timeout`].
+    #[error("request head did not arrive within {} ms", .0.as_millis())]
+    HeadTimeout(Duration),
     /// [`crate::client::RequestBody::collect`] stopped at its limit.
     #[error("request body exceeds {limit} bytes")]
     BodyTooLarge { limit: usize },

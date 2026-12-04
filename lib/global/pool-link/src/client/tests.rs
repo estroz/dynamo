@@ -213,6 +213,54 @@ async fn assert_reset(recv: &mut wire::RecvStream) {
     }
 }
 
+/// Today's Stargate decision on a pool's response head, with retry budget left and a replayable
+/// body: nvcf `stargate/src/http_proxy/retry.rs` `decide_upstream_response_retry` and
+/// `should_retry_upstream_response` under the default `require_pylon_retry_signal`, with
+/// `header_str` and `retry_reason_from_headers` read as there. `Some(reason)` when Stargate
+/// retries the request on another pool (`AlternateCluster`), `None` when it does not.
+fn stargate_retries_on_another_pool(status: u16, headers: &HeaderMap) -> Option<String> {
+    let header_str = |name: &str| {
+        let mut values = headers.get_all(name).iter();
+        let value = values.next()?.to_str().ok()?;
+        values.next().is_none().then_some(value)
+    };
+    let retryable = header_str("x-stargate-retryable")?;
+    if !retryable.eq_ignore_ascii_case("true") || (200..300).contains(&status) {
+        return None;
+    }
+    let reason = header_str("x-stargate-retry-reason")
+        .map(str::trim)
+        .filter(|reason| !reason.is_empty())
+        .unwrap_or("retryable_upstream_response");
+    // `queue_estimate_mismatch` retries another backend of the same cluster instead.
+    (reason != "queue_estimate_mismatch").then(|| reason.to_owned())
+}
+
+/// Asserts that `response` is the draining refusal and that today's Stargate retries it on
+/// another pool.
+fn assert_draining_refusal(response: &TestResponse, request_id: &str) {
+    assert_eq!(response.status, 503);
+    let headers = &response.headers;
+    assert_eq!(headers["x-stargate-retryable"], "true");
+    assert_eq!(headers["x-stargate-retry-reason"], "draining");
+    assert_eq!(headers["x-stargate-refusal-scope"], "transient");
+    assert_eq!(headers["x-stargate-retry-after-ms"], "1000");
+    assert_eq!(headers["x-stargate-error-code"], "draining");
+    assert_eq!(headers["x-request-id"], request_id);
+    assert_eq!(
+        stargate_retries_on_another_pool(response.status, headers).as_deref(),
+        Some("draining")
+    );
+    let signal = crate::refusal::RefusalSignal::parse(StatusCode::SERVICE_UNAVAILABLE, headers);
+    assert!(signal.retryable);
+    assert_eq!(
+        signal.known_reason(),
+        Some(crate::refusal::RetryReason::Draining)
+    );
+    let body: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
+    assert_eq!(body["error"]["code"], "draining");
+}
+
 /// One whole request: head, body chunks, end of stream; then the whole response.
 async fn request(connection: &quinn::Connection, path: &str, body: &[&str]) -> TestResponse {
     let (mut send, mut recv) = open_request(connection, path, &[("x-request-id", "req-1")]).await;
@@ -492,7 +540,10 @@ async fn request_round_trip_streams_the_body() {
     shutdown.cancel();
     assert!(matches!(
         within(serving).await.unwrap(),
-        ConnectionEnd::Shutdown { aborted_streams: 0 }
+        ConnectionEnd::Shutdown(DrainReport {
+            aborted_streams: 0,
+            ..
+        })
     ));
 }
 
@@ -597,10 +648,11 @@ async fn reconnects_after_stargate_drops_the_connection() {
     assert_eq!(*status.borrow(), ReplicaStatus::Stopped);
 }
 
-// D-PXY-01 (SRD PXY-01): shutdown stops accepting at once, lets the in-flight request finish,
-// then closes the connection; a stream opened after shutdown is never handled and fails.
+// D-PXY-06 (SRD PXY-09, MDL-08), D-SG-04 (SRD ING-08, SEL-08): on shutdown the in-flight request
+// finishes; a stream opened meanwhile is answered at once with the retryable `draining` refusal,
+// which today's Stargate retries on another pool; then the connection closes.
 #[tokio::test]
-async fn shutdown_finishes_in_flight_requests_and_accepts_no_more() {
+async fn shutdown_refuses_new_streams_and_finishes_in_flight_ones() {
     let stargate = TestStargate::start();
     let mut control = gate();
     let client = TunnelClient::new(stargate.config(), control.gate.clone()).unwrap();
@@ -616,9 +668,19 @@ async fn shutdown_finishes_in_flight_requests_and_accepts_no_more() {
     );
 
     shutdown.cancel();
-    let (mut late_send, mut late) = open_request(&peer.connection, "/late", &[]).await;
-    late_send.finish().unwrap();
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    let (mut late_send, mut late) = open_request(
+        &peer.connection,
+        "/late",
+        &[("x-request-id", "req-late"), ("x-model", "model-a")],
+    )
+    .await;
+    // The refusal arrives before the late request's body ends: it is not read.
+    late_send
+        .send_body(Bytes::from_static(b"{\"model\":\"model-a\"}"))
+        .await
+        .unwrap();
+    let refusal = read_response(&mut late).await;
+    assert_draining_refusal(&refusal, "req-late");
     assert_eq!(control.gate.calls.load(Ordering::SeqCst), 1);
     assert!(
         !serving.is_finished(),
@@ -634,13 +696,48 @@ async fn shutdown_finishes_in_flight_requests_and_accepts_no_more() {
         within(in_flight.recv_body()).await.unwrap(),
         RecvBodyFrame::End
     );
-    assert!(matches!(
-        within(serving).await.unwrap(),
-        ConnectionEnd::Shutdown { aborted_streams: 0 }
-    ));
+    let end = within(serving).await.unwrap();
+    assert!(
+        matches!(
+            end,
+            ConnectionEnd::Shutdown(DrainReport {
+                aborted_streams: 0,
+                refused_streams: 1,
+                connection_lost: false,
+            })
+        ),
+        "{end:?}"
+    );
     assert_eq!(control.gate.cancelled.load(Ordering::SeqCst), 0);
-    assert!(within(late.recv_header()).await.is_err());
     assert_eq!(control.gate.calls.load(Ordering::SeqCst), 1);
+}
+
+// D-PXY-06 (SRD PXY-09, MDL-08): a drain with nothing in flight still refuses streams during the
+// close linger, so none is left to fail when the connection closes.
+#[tokio::test]
+async fn idle_drain_refuses_during_the_close_linger() {
+    let stargate = TestStargate::start();
+    let mut config = stargate.config();
+    config.close_linger = Duration::from_millis(500);
+    let client = TunnelClient::new(config, Echo).unwrap();
+    let (connection, peer, _) = connect(&stargate, &client, v2_ack()).await;
+    let (shutdown, serving) = serve(connection);
+
+    shutdown.cancel();
+    let response = request(&peer.connection, "/v1/chat/completions", &["x"]).await;
+    assert_draining_refusal(&response, "req-1");
+    let end = within(serving).await.unwrap();
+    assert!(
+        matches!(
+            end,
+            ConnectionEnd::Shutdown(DrainReport {
+                aborted_streams: 0,
+                refused_streams: 1,
+                connection_lost: false,
+            })
+        ),
+        "{end:?}"
+    );
 }
 
 // D-PXY-01 (SRD PXY-01), D-PXY-02 (SRD BKD-02): a request still running at the drain deadline is
@@ -659,10 +756,18 @@ async fn shutdown_cancels_requests_running_at_the_drain_deadline() {
     within(control.started.recv()).await.unwrap();
     let cancelled_at = Instant::now();
     shutdown.cancel();
-    assert!(matches!(
-        within(serving).await.unwrap(),
-        ConnectionEnd::Shutdown { aborted_streams: 1 }
-    ));
+    let end = within(serving).await.unwrap();
+    assert!(
+        matches!(
+            end,
+            ConnectionEnd::Shutdown(DrainReport {
+                aborted_streams: 1,
+                connection_lost: false,
+                ..
+            })
+        ),
+        "{end:?}"
+    );
     assert!(cancelled_at.elapsed() >= Duration::from_millis(200));
     assert_eq!(control.gate.cancelled.load(Ordering::SeqCst), 1);
     assert_reset(&mut stuck).await;
@@ -685,6 +790,41 @@ async fn connection_loss_cancels_in_flight_requests() {
     peer.connection.close(0u32.into(), b"gone");
     let end = within(serving).await.unwrap();
     assert!(matches!(end, ConnectionEnd::Closed(_)), "{end:?}");
+    assert!(closed_at.elapsed() < Duration::from_secs(1));
+    assert_eq!(control.gate.cancelled.load(Ordering::SeqCst), 1);
+    drop(control.release);
+}
+
+// D-PXY-06 (SRD PXY-09, MDL-08), D-PXY-02 (SRD BKD-02): a connection lost during a drain ends the
+// drain at once and cancels the in-flight request, instead of waiting for the drain deadline.
+#[tokio::test]
+async fn connection_loss_during_a_drain_ends_it_at_once() {
+    let stargate = TestStargate::start();
+    let mut control = gate();
+    let mut config = stargate.config();
+    config.drain_timeout = Duration::from_secs(30);
+    let client = TunnelClient::new(config, control.gate.clone()).unwrap();
+    let (connection, peer, _) = connect(&stargate, &client, v2_ack()).await;
+    let (shutdown, serving) = serve(connection);
+
+    let (_send, _recv) = open_request(&peer.connection, "/stuck", &[]).await;
+    within(control.started.recv()).await.unwrap();
+    shutdown.cancel();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let closed_at = Instant::now();
+    peer.connection.close(0u32.into(), b"gone");
+    let end = within(serving).await.unwrap();
+    assert!(
+        matches!(
+            end,
+            ConnectionEnd::Shutdown(DrainReport {
+                aborted_streams: 1,
+                refused_streams: 0,
+                connection_lost: true,
+            })
+        ),
+        "{end:?}"
+    );
     assert!(closed_at.elapsed() < Duration::from_secs(1));
     assert_eq!(control.gate.cancelled.load(Ordering::SeqCst), 1);
     drop(control.release);
@@ -773,10 +913,18 @@ async fn control_hook_runs_on_v2_sessions_and_can_drain() {
 
     send.write_all(b"goaway").await.unwrap();
     send.finish().unwrap();
-    assert!(matches!(
-        within(serving).await.unwrap(),
-        ConnectionEnd::Drained { aborted_streams: 0 }
-    ));
+    let end = within(serving).await.unwrap();
+    assert!(
+        matches!(
+            end,
+            ConnectionEnd::Drained(DrainReport {
+                aborted_streams: 0,
+                connection_lost: false,
+                ..
+            })
+        ),
+        "{end:?}"
+    );
 }
 
 // D-API-04 (SRD SVC-04), D-DSC-06 (SRD DSC-13, SVC-04): a released v1 Stargate accepts this
@@ -881,6 +1029,7 @@ async fn dial_moves_past_a_silent_candidate() {
     let stargate = TestStargate::start();
     let client = TunnelClient::new(stargate.config(), Echo).unwrap();
     let candidates = [silent.local_addr().unwrap(), stargate.addr()];
+    let quic = build_quic_client_config(&client.config.tls, &client.config.transport).unwrap();
     let accept = async {
         let peer = stargate.accept().await;
         peer.connection.closed().await;
@@ -888,7 +1037,7 @@ async fn dial_moves_past_a_silent_candidate() {
     let started = Instant::now();
     let dialed = within(async {
         tokio::select! {
-            dialed = super::connect::dial(&candidates, SERVER_NAME, &client.quic, Duration::from_millis(600)) => dialed,
+            dialed = super::connect::dial(&candidates, SERVER_NAME, &quic, Duration::from_millis(600)) => dialed,
             () = accept => unreachable!("the server side ends only when the client closes"),
         }
     })
@@ -905,7 +1054,7 @@ async fn dial_moves_past_a_silent_candidate() {
     let failures = within(super::connect::dial(
         &both_silent,
         SERVER_NAME,
-        &client.quic,
+        &quic,
         Duration::from_millis(200),
     ))
     .await
@@ -937,4 +1086,224 @@ async fn connect_times_out_when_nothing_answers() {
         client.connect(&invalid).await,
         Err(TunnelError::Config(_))
     ));
+}
+
+/// Writes a raw segment table that declares one segment of `words` words, as the start of a
+/// request head, and nothing else.
+async fn send_segment_table(send: &mut quinn::SendStream, words: u32) {
+    let mut table = [0u8; 8];
+    table[4..].copy_from_slice(&words.to_le_bytes());
+    send.write_all(&table).await.unwrap();
+}
+
+// D-API-04 (SRD PXY-01, SVC-04), D-SG-17 (SRD SEC-L2-08): a head declaring 1 GiB is refused from
+// its segment table, before anything is allocated: the stream is stopped and reset at once (the
+// reason is logged), and the connection keeps serving. Without the cap the reader would allocate
+// the declared size and then wait for bytes that never come.
+#[tokio::test]
+async fn oversized_request_head_is_refused_before_allocation() {
+    let stargate = TestStargate::start();
+    let client = TunnelClient::new(stargate.config(), Echo).unwrap();
+    let (connection, peer, _) = connect(&stargate, &client, v2_ack()).await;
+    let (shutdown, serving) = serve(connection);
+
+    let (mut send, mut recv) = within(peer.connection.open_bi()).await.unwrap();
+    send_segment_table(&mut send, 128 * 1024 * 1024).await;
+    let started = Instant::now();
+    assert_eq!(
+        within(send.stopped()).await.unwrap(),
+        Some(0u32.into()),
+        "the client stops reading the stream"
+    );
+    assert!(started.elapsed() < Duration::from_secs(1));
+    assert!(
+        within(recv.read_to_end(1024)).await.is_err(),
+        "and resets it"
+    );
+
+    let response = request(&peer.connection, "/after", &["still serving"]).await;
+    assert_eq!(response.body, b"still serving");
+    shutdown.cancel();
+    within(serving).await.unwrap();
+}
+
+// D-SG-17 (SRD SEC-L2-08): a head that stalls is given up after the head timeout; the stream's
+// task does not wait for the connection to end.
+#[tokio::test]
+async fn stalled_request_head_times_out() {
+    let stargate = TestStargate::start();
+    let mut config = stargate.config();
+    config.request_head_timeout = Duration::from_millis(150);
+    let client = TunnelClient::new(config, Echo).unwrap();
+    let (connection, peer, _) = connect(&stargate, &client, v2_ack()).await;
+    let (shutdown, serving) = serve(connection);
+
+    let (mut send, _recv) = within(peer.connection.open_bi()).await.unwrap();
+    send_segment_table(&mut send, 4).await;
+    let started = Instant::now();
+    within(send.stopped()).await.unwrap();
+    assert!(started.elapsed() >= Duration::from_millis(150));
+
+    assert_eq!(
+        request(&peer.connection, "/after", &["ok"]).await.status,
+        201
+    );
+    shutdown.cancel();
+    within(serving).await.unwrap();
+}
+
+/// Refuses every request with `upstream_admission_rejected` and drops the body unread first.
+struct Refuser;
+
+impl TunnelHandler for Refuser {
+    async fn handle(
+        &self,
+        request: TunnelRequest,
+        response: &mut TunnelResponse,
+    ) -> Result<(), HandlerError> {
+        let refusal = crate::refusal::Refusal::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            crate::refusal::RetryReason::UpstreamAdmissionRejected,
+        )
+        .response(request.head.request_id(), None);
+        drop(request);
+        response.send_head(refusal.status, refusal.headers).await?;
+        response.send_body(refusal.body.into()).await?;
+        Ok(())
+    }
+}
+
+// D-PXY-03 (SRD PXY-04, OVL-03), D-SG-17 (SRD SEC-L2-08): a refusal sent before the body was read
+// reaches today's Stargate. Its raw QUIC path polls the body upload before the response head
+// (nvcf `tunnel/body/upload.rs`, `ResponseHeadRaceBias::SendFirst`) and drops the head if the
+// upload failed first, so the client keeps the request stream open until the refusal is
+// delivered. The 4 MiB upload cannot complete: the unread body is held to the stream window.
+#[tokio::test]
+async fn refusal_before_the_body_is_read_reaches_stargate() {
+    let stargate = TestStargate::start();
+    let client = TunnelClient::new(stargate.config(), Refuser).unwrap();
+    let (connection, peer, _) = connect(&stargate, &client, v2_ack()).await;
+    let (shutdown, serving) = serve(connection);
+
+    let (send, mut recv) =
+        open_request(&peer.connection, "/big", &[("x-request-id", "req-9")]).await;
+    let mut upload = tokio::spawn(async move {
+        let mut send = send;
+        for _ in 0..64 {
+            send.send_body(Bytes::from(vec![b'x'; 64 * 1024])).await?;
+        }
+        send.finish()
+    });
+    let head = recv.recv_header();
+    tokio::pin!(head);
+    let first = within(async {
+        tokio::select! {
+            biased;
+            uploaded = &mut upload => Err(uploaded),
+            head = &mut head => Ok(head),
+        }
+    })
+    .await;
+    let mut head = first
+        .expect("Stargate reads the refusal head before its upload ends")
+        .unwrap();
+    let status: u16 = head
+        .remove("x-status")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_eq!(
+        stargate_retries_on_another_pool(status, &head).as_deref(),
+        Some("upstream_admission_rejected")
+    );
+    assert!(
+        within(upload).await.unwrap().is_err(),
+        "the unread 4 MiB body never completes; the stream is stopped after delivery"
+    );
+
+    shutdown.cancel();
+    within(serving).await.unwrap();
+}
+
+/// Waits until the replica reports `Retrying` and returns its delay.
+async fn next_retry(status: &mut watch::Receiver<ReplicaStatus>) -> Duration {
+    let retrying =
+        within(status.wait_for(|status| matches!(status, ReplicaStatus::Retrying { .. })))
+            .await
+            .unwrap()
+            .clone();
+    let ReplicaStatus::Retrying { retry_in, .. } = retrying else {
+        unreachable!();
+    };
+    retry_in
+}
+
+// D-PXY-01 (SRD RES-07): a connection that drops at once keeps backing off; one that stayed up
+// `reset_after` starts the schedule over.
+#[tokio::test]
+async fn a_long_lived_connection_resets_the_backoff() {
+    let stargate = TestStargate::start();
+    let mut config = stargate.config();
+    config.backoff = BackoffConfig {
+        initial: Duration::from_millis(50),
+        max: Duration::from_secs(5),
+        reset_after: Duration::from_millis(300),
+    };
+    let client = TunnelClient::new(config, Echo).unwrap();
+    let (replica, mut status) = client.replica(stargate.target()).unwrap();
+    let shutdown = CancellationToken::new();
+    let run = tokio::spawn(replica.run(shutdown.clone()));
+    let connected = |status: &ReplicaStatus| matches!(status, ReplicaStatus::Connected(_));
+
+    let nack = HandshakeAck {
+        accepted: false,
+        reason: "not yet".to_owned(),
+        ..Default::default()
+    };
+    for _ in 0..2 {
+        stargate.accept().await.answer(nack.clone()).await;
+    }
+    let short = stargate.accept().await;
+    short.answer(v2_ack()).await;
+    within(status.wait_for(connected)).await.unwrap();
+    short.connection.close(0u32.into(), b"dropped");
+    let retry_in = next_retry(&mut status).await;
+    assert!(
+        (Duration::from_millis(200)..=Duration::from_millis(400)).contains(&retry_in),
+        "third failure: {retry_in:?}"
+    );
+
+    let long = stargate.accept().await;
+    long.answer(v2_ack()).await;
+    within(status.wait_for(connected)).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    long.connection.close(0u32.into(), b"dropped");
+    let retry_in = next_retry(&mut status).await;
+    assert!(
+        (Duration::from_millis(50)..=Duration::from_millis(100)).contains(&retry_in),
+        "after a long connection: {retry_in:?}"
+    );
+
+    shutdown.cancel();
+    within(run).await.unwrap();
+}
+
+// D-SEC-02 (SRD SEC-L2-02, PSA-01): sending the token to an unverified server is logged once per
+// client; with verified trust it is not. The insecure mode still completes the TLS handshake.
+#[tokio::test]
+async fn insecure_trust_with_a_token_is_warned_about() {
+    let stargate = TestStargate::start();
+    let mut config = stargate.config();
+    config.tls = TlsTrust::InsecureSkipVerify;
+    let insecure = TunnelClient::new(config, Echo).unwrap();
+    assert!(!insecure.warned_insecure_token());
+    let (_connection, _peer, request) = connect(&stargate, &insecure, v2_ack()).await;
+    assert_eq!(request.auth_token.as_deref(), Some(TOKEN));
+    assert!(insecure.warned_insecure_token());
+
+    let verified = TunnelClient::new(stargate.config(), Echo).unwrap();
+    let (_connection, _peer, _) = connect(&stargate, &verified, v2_ack()).await;
+    assert!(!verified.warned_insecure_token());
 }

@@ -27,7 +27,9 @@
 //!   for one compatibility window. [`ErrorCode::for_bare_status`] reproduces
 //!   `bare_status_error_code` exactly.
 //! - Retry reasons are the `RETRY_REASON_*` strings of nvcf `tunnel_contract.rs`, plus
-//!   `queue_deadline` (D-API-10).
+//!   `queue_deadline` (D-API-10) and `draining` (D-PXY-06). Both are new wire values; today's
+//!   Stargate records any reason string as given and retries on `x-stargate-retryable: true`
+//!   whatever the reason (nvcf `http_proxy/retry.rs` `decide_upstream_response_retry`).
 //! - Header names and retry reasons are re-exported from [`crate::wire::tunnel_contract`] (nvcf
 //!   `tunnel_contract.rs`). `x-stargate-retryable` is written `true`/`false`. [`RefusalSignal`]
 //!   reads each header exactly as Stargate does today: `x-stargate-retryable`,
@@ -105,6 +107,12 @@ pub const HEADER_STARGATE_REFUSAL_SCOPE: &str = "x-stargate-refusal-scope";
 /// Longest time an `evict` refusal keeps a model off a pool; a newer state update for that model
 /// ends it sooner (D-API-10, Proposed 30 s). Enforced by Stargate.
 pub const EVICTION_TTL: std::time::Duration = std::time::Duration::from_secs(30);
+
+// D-PXY-06 (SRD PXY-09, MDL-08): the reason a draining pool proxy replica refuses new requests.
+/// `draining`: the pool proxy replica is draining and refuses new requests on its tunnels before
+/// any response byte, so Stargate retries them on another pool (D-SG-04). New in L2
+/// ([`RetryReason::Draining`]).
+pub const RETRY_REASON_DRAINING: &str = "draining";
 
 /// The reason Stargate records for a retryable response without a reason
 /// (nvcf `retry.rs` `retry_reason_from_headers`).
@@ -334,11 +342,16 @@ pub enum RetryReason {
     UpstreamModelUnregistered,
     /// Dynamo's queue deadline passed before the request started (429). New in L2.
     QueueDeadline,
+    /// The pool proxy replica is draining (SIGTERM or a pool drain, D-PXY-06) and takes no new
+    /// requests; sent with 503, scope `transient` and a short retry-after, before any response
+    /// byte, so Stargate retries the request on another pool. The tunnel client answers every
+    /// stream Stargate opens during a drain this way. New in L2.
+    Draining,
 }
 
 impl RetryReason {
     /// Every reason.
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::LocalConnectFailure,
         Self::ModelGenerationUnavailable,
         Self::QueueEstimateMismatch,
@@ -348,9 +361,11 @@ impl RetryReason {
         Self::UpstreamUnavailable,
         Self::UpstreamModelUnregistered,
         Self::QueueDeadline,
+        Self::Draining,
     ];
 
-    /// The stable wire string: the tunnel contract's `RETRY_REASON_*`, plus `queue_deadline`.
+    /// The stable wire string: the tunnel contract's `RETRY_REASON_*`, plus `queue_deadline` and
+    /// [`RETRY_REASON_DRAINING`].
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::LocalConnectFailure => RETRY_REASON_LOCAL_CONNECT_FAILURE,
@@ -362,6 +377,7 @@ impl RetryReason {
             Self::UpstreamUnavailable => RETRY_REASON_UPSTREAM_UNAVAILABLE,
             Self::UpstreamModelUnregistered => RETRY_REASON_UPSTREAM_MODEL_UNREGISTERED,
             Self::QueueDeadline => "queue_deadline",
+            Self::Draining => RETRY_REASON_DRAINING,
         }
     }
 
@@ -980,7 +996,8 @@ mod tests {
         }
     }
 
-    // D-API-10 (SRD PXY-04): retry reasons keep the tunnel_contract.rs strings, add queue_deadline.
+    // D-API-10 (SRD PXY-04): retry reasons keep the tunnel_contract.rs strings, add queue_deadline;
+    // D-PXY-06 (SRD PXY-09, MDL-08): and draining.
     #[test]
     fn retry_reason_strings_match_tunnel_contract() {
         let expected = [
@@ -993,7 +1010,9 @@ mod tests {
             "upstream_unavailable",
             "upstream_model_unregistered",
             "queue_deadline",
+            "draining",
         ];
+        assert_eq!(RetryReason::ALL.len(), expected.len());
         for (reason, name) in RetryReason::ALL.into_iter().zip(expected) {
             assert_eq!(reason.as_str(), name);
             assert_eq!(name.parse::<RetryReason>(), Ok(reason));
@@ -1004,6 +1023,10 @@ mod tests {
         );
         assert_eq!(
             RetryReason::QueueDeadline.default_scope(),
+            RefusalScope::Transient
+        );
+        assert_eq!(
+            RetryReason::Draining.default_scope(),
             RefusalScope::Transient
         );
     }

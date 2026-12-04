@@ -63,6 +63,19 @@ pub const DEFAULT_RESPONSE_DELIVERY_TIMEOUT: Duration = Duration::from_secs(90);
 pub const DEFAULT_CLOSE_LINGER: Duration = Duration::from_secs(1);
 /// Server name used when the dial address is an IP literal or `localhost` (Pylon's `derive_sni`).
 pub const FALLBACK_SERVER_NAME: &str = "stargate";
+/// Bound on the wait for a request stream's head after Stargate opened the stream. Stargate
+/// writes the head right after opening, so this only frees a task held by a stalled or faulty
+/// peer.
+pub const DEFAULT_REQUEST_HEAD_TIMEOUT: Duration = Duration::from_secs(10);
+
+// D-SG-17 (SRD SEC-L2-08): flow-control windows bound what Stargate can make a pool proxy buffer.
+/// Connection receive window: request bytes (heads and bodies, all streams together) Stargate
+/// may have sent on one tunnel that handlers have not read yet (64 MiB). quinn's default is
+/// unbounded.
+pub const DEFAULT_RECEIVE_WINDOW: u64 = 64 * 1024 * 1024;
+/// Stream receive window: unread request bytes per stream (2 MiB, about quinn's default of
+/// 1.25 MB rounded up), enough for one round trip of upload at 160 Mbit/s and 100 ms.
+pub const DEFAULT_STREAM_RECEIVE_WINDOW: u64 = 2 * 1024 * 1024;
 
 // D-PXY-01 (SRD PXY-01): QUIC transport settings of a tunnel connection.
 /// QUIC transport settings of every tunnel connection.
@@ -76,6 +89,14 @@ pub struct QuicTransportSettings {
     pub max_idle_timeout: Duration,
     /// Bidirectional streams Stargate may open concurrently (one per request).
     pub max_concurrent_streams: u32,
+    /// Connection-level flow-control window, in bytes. It bounds the request data (heads and
+    /// bodies) buffered for this tunnel and not yet read by handlers, across all streams:
+    /// Stargate cannot send more until handlers read. Must be non-zero, at least
+    /// `stream_receive_window`, and below 2^62.
+    pub receive_window: u64,
+    /// Per-stream flow-control window, in bytes: unread request data buffered for one stream.
+    /// Must be non-zero.
+    pub stream_receive_window: u64,
 }
 
 impl Default for QuicTransportSettings {
@@ -84,6 +105,8 @@ impl Default for QuicTransportSettings {
             keep_alive_interval: DEFAULT_KEEP_ALIVE_INTERVAL,
             max_idle_timeout: DEFAULT_MAX_IDLE_TIMEOUT,
             max_concurrent_streams: MAX_CONCURRENT_TUNNEL_STREAMS,
+            receive_window: DEFAULT_RECEIVE_WINDOW,
+            stream_receive_window: DEFAULT_STREAM_RECEIVE_WINDOW,
         }
     }
 }
@@ -161,7 +184,9 @@ pub struct ReplicaTarget {
     /// every dial.
     pub dial_addr: String,
     /// The replica's name: sent as TLS SNI and checked against its certificate. Must be a DNS
-    /// name or IP address.
+    /// name or IP address. With an IP address rustls sends no SNI, so a regional router that
+    /// routes by SNI (stargate-k8s-router) cannot route the connection: use IP names only when
+    /// dialing a replica directly.
     pub server_name: String,
 }
 
@@ -250,8 +275,12 @@ pub struct TunnelClientConfig {
     pub connect_timeout: Duration,
     /// Reconnect backoff of [`crate::client::ReplicaTunnel::run`].
     pub backoff: BackoffConfig,
-    /// On shutdown, how long in-flight requests may take before they are cancelled.
+    /// On shutdown or drain, how long in-flight requests may take before they are cancelled.
+    /// Streams Stargate opens meanwhile are refused at once (see
+    /// [`crate::client::TunnelConnection::serve`]).
     pub drain_timeout: Duration,
+    /// Bound on the wait for a request head after Stargate opened the stream. Must not be zero.
+    pub request_head_timeout: Duration,
     /// After a finished response, how long its stream waits for Stargate's acknowledgement.
     pub response_delivery_timeout: Duration,
     /// After draining, how long to wait for Stargate to close the connection first.
@@ -272,6 +301,7 @@ impl TunnelClientConfig {
             connect_timeout: DEFAULT_CONNECT_TIMEOUT,
             backoff: BackoffConfig::default(),
             drain_timeout: DEFAULT_DRAIN_TIMEOUT,
+            request_head_timeout: DEFAULT_REQUEST_HEAD_TIMEOUT,
             response_delivery_timeout: DEFAULT_RESPONSE_DELIVERY_TIMEOUT,
             close_linger: DEFAULT_CLOSE_LINGER,
         }
@@ -279,8 +309,8 @@ impl TunnelClientConfig {
 
     /// Checks the rules documented on the fields, plus: the keep-alive interval is non-zero and
     /// shorter than the idle timeout (as Stargate requires of its own), the idle timeout fits
-    /// QUIC's transport parameter, the stream limit is non-zero, and the backoff has
-    /// `0 < initial <= max`.
+    /// QUIC's transport parameter, the stream limit and receive windows follow
+    /// [`QuicTransportSettings`], and the backoff has `0 < initial <= max`.
     pub fn validate(&self) -> Result<(), TunnelError> {
         let invalid = |message: &str| Err(TunnelError::Config(message.to_owned()));
         if self.replica_id.is_empty() {
@@ -300,6 +330,17 @@ impl TunnelClientConfig {
         }
         if transport.max_concurrent_streams == 0 {
             return invalid("max_concurrent_streams must not be 0");
+        }
+        if transport.stream_receive_window == 0
+            || transport.receive_window < transport.stream_receive_window
+            || quinn::VarInt::from_u64(transport.receive_window).is_err()
+        {
+            return invalid(
+                "receive windows must have 0 < stream_receive_window <= receive_window < 2^62",
+            );
+        }
+        if self.request_head_timeout.is_zero() {
+            return invalid("request_head_timeout must not be zero");
         }
         if self.connect_timeout.is_zero() {
             return invalid("connect_timeout must not be zero");
@@ -332,7 +373,9 @@ fn crypto_provider() -> Arc<CryptoProvider> {
 
 // D-PXY-01 (SRD PXY-01), D-SEC-02 (SRD SEC-L2-02, PSA-01): the QUIC client config of every tunnel.
 /// The QUIC client configuration of a tunnel: TLS 1.3 with `trust`, no ALPN (raw QUIC, as
-/// released Stargates expect), and `transport`'s keep-alive, idle timeout and stream limit.
+/// released Stargates expect), and `transport`'s keep-alive, idle timeout, stream limit and
+/// receive windows. The crypto provider is the process default rustls provider at the time of the
+/// call when one is installed, else ring.
 ///
 /// Pure: builds the configuration and opens nothing. Fails when `trust` has no usable anchor or
 /// `transport` breaks the rules of [`TunnelClientConfig::validate`].
@@ -377,6 +420,13 @@ pub fn build_quic_client_config(
         })?,
     ));
     quic_transport.max_concurrent_bidi_streams(transport.max_concurrent_streams.into());
+    // D-SG-17 (SRD SEC-L2-08): bounded flow control; quinn's connection window is unbounded.
+    let window = |bytes: u64| {
+        quinn::VarInt::from_u64(bytes)
+            .map_err(|_| TunnelError::Config("receive window does not fit a QUIC varint".into()))
+    };
+    quic_transport.receive_window(window(transport.receive_window)?);
+    quic_transport.stream_receive_window(window(transport.stream_receive_window)?);
     config.transport_config(Arc::new(quic_transport));
     Ok(config)
 }
@@ -450,6 +500,9 @@ mod tests {
         assert_eq!(config.transport.keep_alive_interval, Duration::from_secs(5));
         assert_eq!(config.transport.max_idle_timeout, Duration::from_secs(15));
         assert_eq!(config.transport.max_concurrent_streams, 16_384);
+        assert_eq!(config.transport.receive_window, 64 * 1024 * 1024);
+        assert_eq!(config.transport.stream_receive_window, 2 * 1024 * 1024);
+        assert_eq!(config.request_head_timeout, Duration::from_secs(10));
         assert_eq!(config.backoff.initial, Duration::from_secs(1));
         assert_eq!(config.backoff.max, Duration::from_secs(30));
         assert_eq!(config.incarnation, new_incarnation_for_process_start());
@@ -462,7 +515,7 @@ mod tests {
     #[test]
     fn validate_rejects_each_broken_rule() {
         type BreakRule = fn(&mut TunnelClientConfig);
-        let cases: [(&str, BreakRule); 8] = [
+        let cases: [(&str, BreakRule); 12] = [
             ("replica_id", |c| c.replica_id.clear()),
             ("incarnation", |c| c.incarnation = 0),
             ("keep_alive_interval", |c| {
@@ -478,6 +531,14 @@ mod tests {
                 c.transport.max_concurrent_streams = 0
             }),
             ("connect_timeout", |c| c.connect_timeout = Duration::ZERO),
+            ("request_head_timeout", |c| {
+                c.request_head_timeout = Duration::ZERO
+            }),
+            ("receive windows", |c| c.transport.stream_receive_window = 0),
+            ("receive windows", |c| {
+                c.transport.receive_window = c.transport.stream_receive_window - 1
+            }),
+            ("receive windows", |c| c.transport.receive_window = u64::MAX),
             ("backoff", |c| c.backoff.initial = c.backoff.max * 2),
         ];
         for (field, break_rule) in cases {

@@ -17,7 +17,7 @@
 //!
 //! For `client` and `auth` this file checks the "only when the caller asks" half: building a
 //! `TunnelClient`, a `ReplicaTunnel` or a `TokenProvider` works with no async runtime at all (so
-//! it cannot spawn a task or bind a socket), and their source starts tasks only at the two sites
+//! it cannot spawn a task or bind a socket), and their source starts tasks only at the three sites
 //! inside `TunnelConnection::serve` and holds no process-wide lazy state.
 //!
 //! This is a source lint, not a proof: it catches the usual forms (`tokio::spawn`, `std::fs`,
@@ -209,10 +209,15 @@ const TRANSPORT_FORBIDDEN: [&str; 9] = [
     "install_default",
 ];
 
-/// The only places the transport modules start tasks: one per accepted request stream and one
-/// for the control-stream hook, both inside `TunnelConnection::serve`.
-const TRANSPORT_ALLOWED: [(&str, &str); 2] = [
-    ("client/serve", "streams.spawn(dispatch_stream("),
+/// The only places the transport modules start tasks, all inside `TunnelConnection::serve`: one
+/// per accepted request stream, one per stream refused during a drain, and one for the
+/// control-stream hook.
+const TRANSPORT_ALLOWED: [(&str, &str); 3] = [
+    ("client/serve", "handlers.spawn(dispatch_stream("),
+    (
+        "client/serve",
+        "refusals.spawn(refuse_stream(send, recv, config.clone()));",
+    ),
     (
         "client/serve",
         "Some(tokio::spawn(hook.run(ControlContext {",

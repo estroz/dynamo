@@ -17,8 +17,8 @@
 //!   and this module never logs it. [`PoolToken::expose`] is the only way to read it.
 //!
 //! Not here: sending `tokenRefresh` on the control stream before expiry (D-SEC-03, second half)
-//! belongs to the control slice (`control`, D-PRL-01..03). [`PoolToken::expires_at`] is what it
-//! needs to schedule that.
+//! belongs to the control slice (`control`, D-PRL-01..03). [`PoolToken::expires_at`] and
+//! [`PoolToken::refresh_at`] are what it needs to schedule that.
 //!
 //! # Source
 //!
@@ -46,6 +46,15 @@
 //! verifier and a pool proxy whose clock runs ahead would otherwise refuse a token Stargate
 //! accepts. The tunnel client logs a warning, without the token, when it presents one that is
 //! already expired by its own clock.
+//!
+//! Design note (D-SEC-03, PSA-06): a connection presents its token once, in the handshake. Until
+//! the control stream sends `tokenRefresh` (the control slice), nothing renews it in band, so
+//! when that token expires Stargate stops routing to the connection and closes it once idle or
+//! after its expiry grace (up to 5 min); a stream that outlives the grace is cut, and the replica
+//! tunnel then reconnects with the current token. The SDD's interim "reconnect make-before-break
+//! when the token file rotates" is not implemented: today's Stargate allows one tunnel per
+//! replica and NACKs a second one as `duplicate connection`, so it needs a Stargate change that
+//! `tokenRefresh` makes unnecessary.
 
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -181,7 +190,34 @@ impl PoolToken {
     pub fn is_expired_at(&self, now: SystemTime) -> bool {
         self.expires_at.is_some_and(|expires_at| expires_at <= now)
     }
+
+    // D-SEC-03 (SRD PSA-06): when the control slice sends `tokenRefresh` for this token.
+    /// When to present this token's successor (`tokenRefresh`, D-SEC-03), judged at `now`: after
+    /// [`REFRESH_AT_FRACTION`] of the lifetime remaining at `now`, but at least
+    /// [`MIN_REFRESH_LEAD`] before expiry, and never before `now` (a token with less than the
+    /// lead left is due at once). `None` when the expiry is unknown; the caller then refreshes
+    /// when the token file changes.
+    ///
+    /// Read the successor from the provider at that time: the kubelet rewrites a projected token
+    /// at 80 percent of its lifetime, so it is normally already there.
+    pub fn refresh_at(&self, now: SystemTime) -> Option<SystemTime> {
+        let expires_at = self.expires_at?;
+        let remaining = expires_at.duration_since(now).unwrap_or(Duration::ZERO);
+        let by_fraction = now + remaining.mul_f64(REFRESH_AT_FRACTION);
+        let by_lead = expires_at
+            .checked_sub(MIN_REFRESH_LEAD)
+            .unwrap_or(UNIX_EPOCH);
+        Some(by_fraction.min(by_lead).max(now))
+    }
 }
+
+/// Share of a token's remaining lifetime after which [`PoolToken::refresh_at`] schedules the
+/// refresh: 0.8, the point at which the kubelet rotates projected tokens.
+pub const REFRESH_AT_FRACTION: f64 = 0.8;
+
+/// Least time before expiry at which [`PoolToken::refresh_at`] schedules the refresh (30 s), so a
+/// short-lived token still leaves Stargate time to re-verify its successor.
+pub const MIN_REFRESH_LEAD: Duration = Duration::from_secs(30);
 
 /// JWT segments are unpadded base64url; accept padding too, as some issuers add it.
 const JWT_BASE64: GeneralPurpose = GeneralPurpose::new(
@@ -358,6 +394,33 @@ mod tests {
             PoolToken::new(padded).expires_at(),
             Some(UNIX_EPOCH + Duration::from_secs(1))
         );
+    }
+
+    // D-SEC-03 (SRD PSA-06): refresh after 80 percent of the remaining lifetime, at least 30 s
+    // before expiry, never in the past.
+    #[test]
+    fn refresh_time_follows_the_remaining_lifetime() {
+        let token = PoolToken::new(jwt(r#"{"exp":1800000000}"#));
+        let expires_at = UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        let hour_before = expires_at - Duration::from_secs(3600);
+        assert_eq!(
+            token.refresh_at(hour_before),
+            Some(hour_before + Duration::from_secs(2880)),
+            "80 percent of one hour"
+        );
+        let minute_before = expires_at - Duration::from_secs(60);
+        assert_eq!(
+            token.refresh_at(minute_before),
+            Some(expires_at - MIN_REFRESH_LEAD),
+            "48 s would leave less than the 30 s lead"
+        );
+        for now in [
+            expires_at - Duration::from_secs(10),
+            expires_at + Duration::from_secs(5),
+        ] {
+            assert_eq!(token.refresh_at(now), Some(now), "due at once");
+        }
+        assert_eq!(PoolToken::new("opaque").refresh_at(hour_before), None);
     }
 
     #[test]

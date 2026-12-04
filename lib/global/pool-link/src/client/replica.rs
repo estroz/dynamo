@@ -118,18 +118,14 @@ impl<H: TunnelHandler> ReplicaTunnel<H> {
                         );
                         self.status.send_replace(ReplicaStatus::Connected(session));
                         let connected_at = Instant::now();
-                        match connection.serve(&shutdown).await {
-                            ConnectionEnd::Shutdown { .. } => break,
-                            ConnectionEnd::Drained { .. } => {
-                                backoff.reset();
-                                "connection drained".to_owned()
-                            }
-                            ConnectionEnd::Closed(error) => {
-                                if connected_at.elapsed() >= config.backoff.reset_after {
-                                    backoff.reset();
-                                }
-                                format!("connection closed: {error}")
-                            }
+                        let end = connection.serve(&shutdown).await;
+                        if resets_backoff(&end, connected_at.elapsed(), config.backoff.reset_after) {
+                            backoff.reset();
+                        }
+                        match end {
+                            ConnectionEnd::Shutdown(_) => break,
+                            ConnectionEnd::Drained(_) => "connection drained".to_owned(),
+                            ConnectionEnd::Closed(error) => format!("connection closed: {error}"),
                         }
                     }
                     Err(error) => error.to_string(),
@@ -155,6 +151,18 @@ impl<H: TunnelHandler> ReplicaTunnel<H> {
             }
         }
         self.status.send_replace(ReplicaStatus::Stopped);
+    }
+}
+
+// D-PXY-01 (SRD RES-07): which ends of a connection start the schedule over.
+/// Whether a connection that ended with `end` after `lived` resets the backoff: a drain (the
+/// replica asked for it, so reconnecting is not a failure) or a connection that stayed up at
+/// least `reset_after`. A shutdown ends the loop and resets nothing.
+pub(crate) fn resets_backoff(end: &ConnectionEnd, lived: Duration, reset_after: Duration) -> bool {
+    match end {
+        ConnectionEnd::Shutdown(_) => false,
+        ConnectionEnd::Drained(_) => true,
+        ConnectionEnd::Closed(_) => lived >= reset_after,
     }
 }
 
@@ -251,6 +259,35 @@ mod tests {
         backoff.reset();
         let first = backoff.next_delay();
         assert!(secs(1.0) <= first && first <= secs(2.0));
+    }
+
+    // D-PXY-01 (SRD RES-07): a drained connection, or one that lived `reset_after`, starts the
+    // schedule over; a short-lived one keeps backing off.
+    #[test]
+    fn backoff_resets_after_a_drain_or_a_long_connection() {
+        use crate::client::DrainReport;
+        let reset_after = Duration::from_secs(60);
+        let closed = || ConnectionEnd::Closed(quinn::ConnectionError::TimedOut);
+        assert!(!resets_backoff(
+            &closed(),
+            Duration::from_secs(59),
+            reset_after
+        ));
+        assert!(resets_backoff(
+            &closed(),
+            Duration::from_secs(60),
+            reset_after
+        ));
+        assert!(resets_backoff(
+            &ConnectionEnd::Drained(DrainReport::default()),
+            Duration::ZERO,
+            reset_after
+        ));
+        assert!(!resets_backoff(
+            &ConnectionEnd::Shutdown(DrainReport::default()),
+            Duration::from_secs(600),
+            reset_after
+        ));
     }
 
     #[test]
