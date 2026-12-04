@@ -139,8 +139,6 @@ struct AcceptorState {
     answered: usize,
     /// The most frames that were ever read and not answered yet.
     max_unanswered: usize,
-    /// When the last answer was written.
-    last_answered_at: Option<Instant>,
     /// Until then, frames are held unanswered, as by a Stargate too busy to process them.
     stalled_until: Option<Instant>,
     /// How the stream ended: `Some(true)` finished by the relay, `Some(false)` failed (for
@@ -366,7 +364,6 @@ impl Acceptor {
                         if write_control_frame(&mut send, &ack).await.is_err() {
                             return;
                         }
-                        shared.lock().unwrap().last_answered_at = Some(Instant::now());
                         let received = Received {
                             frame,
                             arrived,
@@ -1303,14 +1300,12 @@ async fn a_stargate_that_stops_answering_is_left() {
         matches!(end, ConnectionEnd::Drained(DrainReport { .. })),
         "{end:?}"
     );
-    // The relay counts from its last ack (or the first frame sent after it), so from no earlier
-    // than the acceptor's last answer; frames it held may have been sent before the stall.
+    // No lower bound on when it gave up is checked here: the relay counts from its own sends
+    // and ack reads, and on a loaded machine an answer the acceptor wrote just before the stall
+    // can reach the relay after the bound, which is then rightly crossed. That the relay does
+    // not give up on a Stargate that answers within the bound is shown by every other test,
+    // and by the 12 s stall under a 15 s bound.
     let state = acceptor.state();
-    let silent = state.last_answered_at.unwrap().elapsed();
-    assert!(
-        silent >= Duration::from_millis(500),
-        "not before the bound: {silent:?}"
-    );
     assert!(state.arrived - arrived_before <= MAX_UNANSWERED_FRAMES);
     assert!(state.max_unanswered <= MAX_UNANSWERED_FRAMES);
     drop(state);

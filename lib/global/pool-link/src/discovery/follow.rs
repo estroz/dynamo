@@ -559,7 +559,12 @@ impl Discovery {
                 DiscoveryStatus::Live { version: 0 }
             }
         };
-        self.inner.status.send_replace(status);
+        // Every list repeats `Live`: notify watchers of changes only.
+        self.inner.status.send_if_modified(|current| {
+            let changed = *current != status;
+            *current = status;
+            changed
+        });
     }
 }
 
@@ -807,4 +812,42 @@ fn error_chain(error: &dyn std::error::Error) -> String {
         source = cause.source();
     }
     chain
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // D-DSC-04 (SRD DSC-09, RES-03): the contract's error codes ("What a Reader Must Do", 5):
+    // which are a misconfiguration and which an outage.
+    #[test]
+    fn status_codes_are_refusals_or_outages() {
+        for (code, refused) in [
+            (Code::PermissionDenied, true),
+            (Code::InvalidArgument, true),
+            (Code::Unimplemented, true),
+            (Code::Unauthenticated, false),
+            (Code::ResourceExhausted, false),
+            (Code::Unavailable, false),
+            (Code::Internal, false),
+            (Code::DeadlineExceeded, false),
+        ] {
+            let failure = Failure::from_status(&tonic::Status::new(code, "message"));
+            assert_eq!(failure.refused, refused, "{code:?}");
+            assert!(failure.reason.contains(&format!("{code:?}: message")));
+        }
+        let long = "x".repeat(1_000);
+        let failure = Failure::from_status(&tonic::Status::unavailable(long));
+        assert!(failure.reason.len() < MAX_REASON_CHARS + 100);
+    }
+
+    #[test]
+    fn pem_of_a_der_certificate_round_trips() {
+        let der = vec![0x30, 0x82, 0x01, 0x0a, 0xff, 0x00];
+        let pem = pem_certificate(&der);
+        let parsed: Vec<_> = CertificateDer::pem_slice_iter(&pem)
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(parsed, [CertificateDer::from(der)]);
+    }
 }

@@ -577,10 +577,9 @@ async fn the_request_is_v2_environment_with_a_fresh_token() {
     assert_eq!(discovery.status(), DiscoveryStatus::Stopped);
 }
 
-// D-DSC-04 (SRD DSC-09, RES-03): the contract's error codes. PERMISSION_DENIED, INVALID_ARGUMENT
-// and UNIMPLEMENTED are refusals (a configuration error); UNAUTHENTICATED (with the token read
-// again), RESOURCE_EXHAUSTED and UNAVAILABLE are outages; all of them keep the list, and each
-// is a failure for the backoff.
+// D-DSC-04 (SRD DSC-09, RES-03): the contract's error codes end to end (each code's class is
+// unit-tested in `follow`): PERMISSION_DENIED is a refusal, UNAUTHENTICATED an outage after which
+// the token is presented again; both keep the list and the tunnel, and each counts as a failure.
 #[tokio::test]
 async fn error_codes_are_mapped_and_keep_the_list() {
     let seed = TestSeed::start().await;
@@ -589,74 +588,52 @@ async fn error_codes_are_mapped_and_keep_the_list() {
         vec![fake.info("east", StargateReplicaState::Ready)],
         &[],
     ));
-    let running = start(&seed, client(&fake));
-    let discovery = running.discovery.clone();
-    wait_until("the first list", move || {
-        discovery.status() == DiscoveryStatus::Live { version: 2 }
-    })
-    .await;
+    let mut config = discovery_config(&seed);
+    // Long enough for each status to be seen under load.
+    config.backoff.initial = Duration::from_millis(500);
+    config.backoff.max = Duration::from_secs(1);
+    let discovery = Discovery::new(config).unwrap();
+    let tunnels = TunnelSet::new(client(&fake), discovery.subscribe());
+    let running = Running::start(discovery, tunnels);
+    let check = &running;
+    wait_until("the tunnel", || check.connected("east/sg-0")).await;
 
-    let mut statuses = running.discovery.status_watch();
     seed.refuse([
         Status::permission_denied("identity holds no right"),
-        Status::invalid_argument("scope requires version 2"),
         Status::unauthenticated("token expired"),
-        Status::resource_exhausted("principal_limit"),
-        Status::unavailable("auth_unavailable"),
     ]);
     seed.end_streams();
-    let mut seen = Vec::new();
-    loop {
-        within(statuses.changed()).await.unwrap();
-        let status = statuses.borrow_and_update().clone();
-        match &status {
-            DiscoveryStatus::Live { .. } => break,
-            DiscoveryStatus::Refused { .. } | DiscoveryStatus::Unavailable { .. } => {
-                seen.push(status)
-            }
-            _ => {}
-        }
-        // Throughout: the list and the tunnel stay.
-        assert_eq!(running.ids(), ["east/sg-0"]);
-    }
-    let summary: Vec<(bool, u32, bool)> = seen
-        .iter()
-        .map(|status| match status {
-            DiscoveryStatus::Refused {
-                attempt, reason, ..
-            } => (
-                true,
-                *attempt,
-                reason.contains("PermissionDenied") || reason.contains("InvalidArgument"),
-            ),
-            DiscoveryStatus::Unavailable {
-                attempt, reason, ..
-            } => (false, *attempt, !reason.is_empty()),
-            _ => unreachable!(),
-        })
-        .collect();
-    // The stream end, then the five refusals: attempts 1 to 6, as no list came in between.
-    assert_eq!(
-        summary,
-        [
-            (false, 1, true),
-            (true, 2, true),
-            (true, 3, true),
-            (false, 4, true),
-            (false, 5, true),
-            (false, 6, true)
-        ],
-        "{seen:?}"
-    );
-    assert!(running.connected("east/sg-0"));
-    assert_eq!(fake.connections(), 1, "the tunnel was never redialed");
-    // After UNAUTHENTICATED the next request carried the token again.
+    let refused = |status: &DiscoveryStatus| {
+        matches!(status, DiscoveryStatus::Refused { attempt: 2, reason, .. }
+            if reason.contains("PermissionDenied: identity holds no right"))
+    };
+    wait_until("PERMISSION_DENIED as a refusal", || {
+        refused(&check.discovery.status())
+    })
+    .await;
+    let unauthenticated = |status: &DiscoveryStatus| {
+        matches!(status, DiscoveryStatus::Unavailable { attempt: 3, reason, .. }
+            if reason.contains("Unauthenticated: token expired"))
+    };
+    wait_until("UNAUTHENTICATED as an outage", || {
+        unauthenticated(&check.discovery.status())
+    })
+    .await;
+    assert_eq!(running.ids(), ["east/sg-0"], "the list stays");
+    assert!(running.connected("east/sg-0"), "the tunnel stays");
+    wait_until("the seed back", || {
+        check.discovery.status() == DiscoveryStatus::Live { version: 2 }
+    })
+    .await;
     let requests = seed.requests();
+    assert_eq!(requests.len(), 4, "{requests:?}");
     assert!(
         requests
             .iter()
-            .all(|request| request.authorization.as_deref() == Some("Bearer discovery-token"))
+            .all(|request| request.authorization.as_deref() == Some("Bearer discovery-token")),
+        "every request, the one after UNAUTHENTICATED too, carries the token"
     );
+    assert_eq!(fake.connections(), 1, "the tunnel was never redialed");
     running.stop().await;
 }
 
@@ -783,8 +760,11 @@ async fn a_v1_seed_is_followed_as_v1() {
         DiscoveryStatus::Live { version: 0 }
     );
     assert_eq!(remote.requests()[0].version, 0, "a v1 request to a v1 URL");
-    wait_until("both dialed", || fake.connections() == 2).await;
-    assert!(running.connected("sg-0") && running.connected("sg-remote-0"));
+    wait_until("both dialed", || {
+        running.connected("sg-0") && running.connected("sg-remote-0")
+    })
+    .await;
+    assert_eq!(fake.connections(), 2, "both at the configured ingress");
 
     // An outage of the remote URL keeps its set.
     remote.refuse((0..20).map(|_| Status::unavailable("down")));
