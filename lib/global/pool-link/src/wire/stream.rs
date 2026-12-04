@@ -4,14 +4,18 @@
 //! Typed request-stream halves that enforce frame order: headers, body, optional trailers
 //! (SDD 3.8, D-API-04; SRD PXY-01).
 //!
-//! Moved unchanged from nvcf `stargate-protocol/src/stream.rs`. Dropping a stream before it is
-//! finished resets (send) or stops (receive) it with code 0.
+//! Moved unchanged from nvcf `stargate-protocol/src/stream.rs`, plus two additions for the tunnel
+//! client: [`RecvStream::recv_header_with_limit`], a head read with a caller-chosen size cap
+//! (D-SG-17), and [`RecvStream::discard_to_end`], which reads and drops the rest of a stream
+//! without decoding frames, so a refusal can be followed by letting the peer end its upload
+//! (D-SG-04). Dropping a stream before it is finished resets (send) or stops (receive) it with
+//! code 0.
 
 use crate::wire::ProtocolError;
 use crate::wire::protocol::{
     QuicBodyOrTrailer, QuicMessage, expect_stream_end, read_body_or_trailer_from_stream,
-    read_from_stream, read_header_map_from_stream, write_body_to_stream,
-    write_header_map_to_stream, write_trailer_map_to_stream,
+    read_from_stream, read_header_map_from_stream, read_header_map_from_stream_with_limit,
+    write_body_to_stream, write_header_map_to_stream, write_trailer_map_to_stream,
 };
 use quinn::{StoppedError, VarInt};
 use tracing::warn;
@@ -97,6 +101,17 @@ pub struct RecvStream {
     eos: bool,
 }
 
+/// How [`RecvStream::discard_to_end`] ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiscardEnd {
+    /// The peer finished the stream; every byte was read.
+    Finished,
+    /// The peer reset the stream, or the connection ended.
+    Closed,
+    /// The byte limit was reached before the stream ended.
+    LimitReached,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RecvBodyFrame {
     /// A body chunk read from the stream.
@@ -134,10 +149,33 @@ impl RecvStream {
     }
 
     pub async fn recv_header(&mut self) -> Result<http::HeaderMap, ProtocolError> {
+        self.recv_header_bounded(None).await
+    }
+
+    // D-SG-17 (SRD SEC-L2-08): a head larger than the caller's bound is refused unallocated.
+    /// Like [`Self::recv_header`], but refuses a headers frame larger than `max_bytes` before
+    /// allocating it ([`crate::wire::protocol::read_header_map_from_stream_with_limit`]). The tunnel
+    /// client reads request heads with [`crate::wire::protocol::MAX_REQUEST_HEAD_BYTES`].
+    pub async fn recv_header_with_limit(
+        &mut self,
+        max_bytes: usize,
+    ) -> Result<http::HeaderMap, ProtocolError> {
+        self.recv_header_bounded(Some(max_bytes)).await
+    }
+
+    async fn recv_header_bounded(
+        &mut self,
+        max_bytes: Option<usize>,
+    ) -> Result<http::HeaderMap, ProtocolError> {
         if self.received_header {
             return Err(protocol_violation("recv_header called more than once"));
         }
-        let Some(header_map) = read_header_map_from_stream(self.recv_mut()?).await? else {
+        let recv = self.recv_mut()?;
+        let header_map = match max_bytes {
+            Some(max_bytes) => read_header_map_from_stream_with_limit(recv, max_bytes).await?,
+            None => read_header_map_from_stream(recv).await?,
+        };
+        let Some(header_map) = header_map else {
             return Err(protocol_violation("expected header message, got none"));
         };
         self.received_header = true;
@@ -198,6 +236,42 @@ impl RecvStream {
             return Ok(None);
         };
         QuicMessage::from_reader(reader).map(Some)
+    }
+
+    // D-SG-04 (SRD ING-08, SEL-08): let the peer end its upload instead of stopping it.
+    /// Reads and drops whatever is left on the stream, without decoding frames, until the peer
+    /// finishes it ([`DiscardEnd::Finished`]), resets it or the connection ends
+    /// ([`DiscardEnd::Closed`]), or `max_bytes` were dropped ([`DiscardEnd::LimitReached`]).
+    /// Nothing is buffered: each chunk is dropped as it is read, and its flow-control credit
+    /// returns to the peer. After `Finished` or `Closed` dropping this stream sends nothing; after
+    /// `LimitReached` it stops the stream as any early drop does.
+    pub async fn discard_to_end(&mut self, max_bytes: u64) -> DiscardEnd {
+        const CHUNK: usize = 64 * 1024;
+        let Some(recv) = self.recv.as_mut() else {
+            return DiscardEnd::Closed;
+        };
+        let mut discarded = 0_u64;
+        loop {
+            // Unordered reads: the bytes are dropped, so the stream need not reassemble them.
+            match recv.read_chunk(CHUNK, false).await {
+                Ok(Some(chunk)) => {
+                    discarded = discarded.saturating_add(chunk.bytes.len() as u64);
+                    if discarded >= max_bytes {
+                        return DiscardEnd::LimitReached;
+                    }
+                }
+                Ok(None) => {
+                    self.eos = true;
+                    return DiscardEnd::Finished;
+                }
+                Err(_) => {
+                    // Reset by the peer or connection gone: there is nothing left to stop.
+                    self.eos = true;
+                    self.recv = None;
+                    return DiscardEnd::Closed;
+                }
+            }
+        }
     }
 
     pub async fn stop(mut self, code: u32) -> Option<VarInt> {
@@ -291,6 +365,59 @@ mod tests {
             send.send_trailer(headers()).await,
             "stream already finished",
         );
+    }
+
+    // D-SG-17 (SRD SEC-L2-08): a bounded head read accepts heads within the bound and refuses a
+    // larger declared size from the segment table alone.
+    #[tokio::test]
+    async fn recv_header_with_limit_bounds_the_declared_size() {
+        let (mut recv, _quic) = recv_header_only_stream().await;
+        assert_eq!(
+            recv.recv_header_with_limit(crate::wire::protocol::MAX_REQUEST_HEAD_BYTES)
+                .await
+                .unwrap(),
+            headers()
+        );
+
+        let quic = quic_pair().await;
+        let (mut client_send, _) = quic.0.open_bi().await.unwrap();
+        // Segment table only: one segment of 2^20 words (8 MiB), no segment data.
+        let mut table = [0u8; 8];
+        table[4..].copy_from_slice(&(1u32 << 20).to_le_bytes());
+        client_send.write_all(&table).await.unwrap();
+        let (_, server_recv) = quic.1.accept_bi().await.unwrap();
+        let mut recv = RecvStream::new(server_recv);
+        let Err(ProtocolError::Capnp(error)) = recv.recv_header_with_limit(1024 * 1024).await
+        else {
+            panic!("expected the declared size to be refused");
+        };
+        assert!(error.to_string().contains("too large"), "{error}");
+    }
+
+    // D-SG-04 (SRD ING-08, SEL-08): discarding reads to the peer's end, reports a reset, and stops
+    // at its byte limit.
+    #[tokio::test]
+    async fn discard_to_end_reads_until_the_peer_ends_the_stream() {
+        let (mut recv, _quic) = recv_stream_from_writer(|mut send| async move {
+            send.send_header(headers()).await.unwrap();
+            send.send_body(Bytes::from(vec![7; 100_000])).await.unwrap();
+            send.finish().unwrap();
+        })
+        .await;
+        recv.recv_header().await.unwrap();
+        assert_eq!(recv.discard_to_end(u64::MAX).await, DiscardEnd::Finished);
+
+        let quic = quic_pair().await;
+        let (client_send, _) = quic.0.open_bi().await.unwrap();
+        let mut send = SendStream::new(client_send);
+        send.send_header(headers()).await.unwrap();
+        send.send_body(Bytes::from(vec![7; 10_000])).await.unwrap();
+        let (_, server_recv) = quic.1.accept_bi().await.unwrap();
+        let mut recv = RecvStream::new(server_recv);
+        recv.recv_header().await.unwrap();
+        assert_eq!(recv.discard_to_end(5_000).await, DiscardEnd::LimitReached);
+        drop(send);
+        assert_eq!(recv.discard_to_end(u64::MAX).await, DiscardEnd::Closed);
     }
 
     #[tokio::test]

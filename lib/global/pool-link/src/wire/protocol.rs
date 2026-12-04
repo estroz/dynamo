@@ -28,6 +28,21 @@ use std::time::{SystemTime, UNIX_EPOCH};
 /// handshakes are under 100 bytes plus the auth token; 64 KiB leaves room for large tokens.
 pub const MAX_HANDSHAKE_BYTES: usize = 64 * 1024;
 
+// D-API-04 (SRD PXY-01, SVC-04), D-SG-17 (SRD SEC-L2-08): a request head is bounded before it is
+// decoded; body frames keep the released 1 GB limit.
+/// Largest request head (the headers frame that opens a request stream) the tunnel client
+/// accepts: 1 MiB of Cap'n Proto segments.
+///
+/// D-API-04 keeps the request-stream framing unchanged, and the released reader bounds every
+/// frame only by its 1 GB traversal limit, which body frames need (a replayed body can arrive as
+/// one frame of up to Stargate's 64 MiB replay buffer). A head holds headers only: the caller's
+/// headers, which Stargate's HTTP front end (hyper) already bounded far below 1 MiB, plus the few
+/// Stargate adds. So no head a released Stargate sends comes near this cap, while a faulty peer
+/// can no longer make a pool proxy allocate up to 1 GB per stream. The cap is checked from the
+/// frame's segment table, before the reader allocates the frame
+/// ([`read_header_map_from_stream_with_limit`]).
+pub const MAX_REQUEST_HEAD_BYTES: usize = 1024 * 1024;
+
 const MAX_QUIC_HEADER_COUNT: usize = 4096;
 const CAPNP_BYTES_PER_WORD: usize = 8;
 const CAPNP_BODY_MESSAGE_FIXED_WORDS: usize = 4;
@@ -221,7 +236,33 @@ pub async fn write_body_to_stream(
 pub async fn read_header_map_from_stream(
     rx: &mut quinn::RecvStream,
 ) -> Result<Option<HeaderMap>, ProtocolError> {
-    let Some(reader) = read_from_stream::<quic_capnp::message::Owned>(rx).await? else {
+    read_header_map_with_options(rx, READER_OPTIONS).await
+}
+
+// D-SG-17 (SRD SEC-L2-08): the size check happens on the segment table, before allocation.
+/// Reads a headers frame like [`read_header_map_from_stream`], but refuses one larger than
+/// `max_bytes` of Cap'n Proto segments before allocating it: the frame's segment table declares
+/// its size, and capnp-futures rejects a declared size above the traversal limit (a
+/// [`ProtocolError::Capnp`] error, "Message has N words, which is too large"). `max_bytes` is
+/// rounded down to whole 8-byte words.
+pub async fn read_header_map_from_stream_with_limit(
+    rx: &mut quinn::RecvStream,
+    max_bytes: usize,
+) -> Result<Option<HeaderMap>, ProtocolError> {
+    let options = capnp::message::ReaderOptions {
+        traversal_limit_in_words: Some(max_bytes / CAPNP_BYTES_PER_WORD),
+        nesting_limit: READER_OPTIONS.nesting_limit,
+    };
+    read_header_map_with_options(rx, options).await
+}
+
+async fn read_header_map_with_options(
+    rx: &mut quinn::RecvStream,
+    options: capnp::message::ReaderOptions,
+) -> Result<Option<HeaderMap>, ProtocolError> {
+    let Some(reader) =
+        read_from_stream_with_options::<quic_capnp::message::Owned>(rx, options).await?
+    else {
         return Ok(None);
     };
     match reader.get()?.which().map_err(unknown_discriminant)? {

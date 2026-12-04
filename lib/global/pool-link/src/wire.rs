@@ -106,8 +106,9 @@ pub mod tunnel_contract;
 pub mod webtransport;
 pub mod webtransport_http;
 
+// Crate-visible so the tunnel client's compatibility test reads with the released v0.19.2 code.
 #[cfg(test)]
-mod released_contract_fixtures;
+pub(crate) mod released_contract_fixtures;
 #[cfg(test)]
 mod test_support;
 

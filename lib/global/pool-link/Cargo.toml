@@ -23,6 +23,8 @@ default = []
 dynamo = ["dep:dynamo-metrics"]
 
 [dependencies]
+# `auth`: decodes the `exp` claim of a JWT pool token (D-SEC-03).
+base64 = "0.22"
 bytes = "1"
 capnp = "0.23"
 capnp-futures = "0.23"
@@ -32,9 +34,17 @@ http = "1"
 httpdate = "1"
 # `futures-io`: the tunnel framing reads and writes quinn streams through capnp-futures (wire).
 quinn = { version = "0.11", default-features = false, features = ["futures-io", "runtime-tokio", "rustls-ring"] }
+# `client`: the tunnel's TLS client configuration (D-PXY-01, D-SEC-02). ring is the fallback crypto
+# provider when the process installed none; nvcf's aws-lc-rs default is used when installed.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
+# `client` and `auth`: dial, serve, reconnect timers and token file reads. Lower bound 1.52 is
+# nvcf's pin (=1.52.3); Dynamo resolves its own pin.
+tokio = { version = "1.52", features = ["fs", "io-util", "macros", "net", "rt", "sync", "time"] }
+# `client`: CancellationToken for shutdown. Lower bound 0.7.18 is nvcf's pin.
+tokio-util = "0.7.18"
 tracing = "0.1"
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
 
@@ -44,5 +54,5 @@ capnpc = "0.23"
 [dev-dependencies]
 proptest = "1"
 rcgen = "0.13"
-rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
-tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+tempfile = "3"
+tokio = { version = "1.52", features = ["macros", "rt-multi-thread"] }

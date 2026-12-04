@@ -3571,6 +3571,7 @@ dependencies = [
 name = "dynamo-pool-link"
 version = "1.8.0"
 dependencies = [
+ "base64 0.22.1",
  "bytes",
  "capnp",
  "capnp-futures",
@@ -3584,8 +3585,10 @@ dependencies = [
  "rustls",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror 2.0.18",
  "tokio",
+ "tokio-util",
  "tracing",
  "xxhash-rust",
 ]

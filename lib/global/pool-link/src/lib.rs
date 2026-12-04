@@ -14,19 +14,23 @@
 //! | Module | SDD item | Purpose |
 //! |---|---|---|
 //! | [`wire`] | D-API-04, D-API-05 | Cap'n Proto frames: request streams, handshake v2, control stream |
+//! | [`client`] | D-PXY-01, D-PXY-02 | Tunnel client: dial, SNI, QUIC config, handshake v2, stream dispatch to a handler, reconnects |
+//! | [`auth`] | D-SEC-03 | Pool token provider: projected token file, static token for tests |
 //! | [`names`] | D-PRL-07, D-SG-24 | Backend kinds and optimization feature names, with owning layers |
 //! | [`headers`] | D-PXY-12 | Header policy: internal headers, required headers, priority mapping |
 //! | [`refusal`] | D-API-10 | Error codes, refusal headers and the OpenAI error body |
 //! | [`state`] | D-PRL-08 | `PoolShare`, the one pool state type, and its conversions |
 //! | [`conversation_key`] | D-SG-11, D-SG-31 | Conversation key spec `ck1`, reference implementation, golden vectors |
 //!
-//! The tunnel client (`client`, D-PXY-01), token provider (`auth`, D-SEC-03) and relay role
-//! (`control`, D-PRL-01..03) land in later POC slices.
+//! The relay role (`control`, D-PRL-01..03) lands in a later POC slice; `client` leaves the seam
+//! for it ([`client::ControlStreamHook`]).
 //!
 //! Placement rule (SDD C-01, D-DEP-01): code is here only when a component in this repository must
 //! run the same logic as Stargate or Pylon and both copies must stay identical. Nothing in this
 //! crate starts a task or opens a connection unless a caller asks it to (D-PXY-13).
 
+pub mod auth;
+pub mod client;
 pub mod conversation_key;
 pub mod headers;
 pub mod names;
