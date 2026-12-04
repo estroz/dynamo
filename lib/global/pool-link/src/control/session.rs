@@ -10,6 +10,12 @@
 //! frame is applied only if its revision is newer than the stream's (an empty `stateUpdate` may
 //! repeat it); a `stateUpdate` from a replica that is not a member is rejected with
 //! `not a member: send poolHello first`.
+//!
+//! Events (a load change, a declaration change, a timer) only record what the stream wants to
+//! send; [`Session::pump`] sends it while fewer than [`MAX_UNANSWERED_FRAMES`] frames wait for
+//! their ack. Stargate handles a stream's frames one at a time, so pacing on its acks bounds what
+//! a slow Stargate has to work through, and state that changes meanwhile is sent once, as the
+//! latest value per model, when a slot frees.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::future::Future;
@@ -21,26 +27,59 @@ use tokio::time::Instant;
 use tracing::{debug, info, warn};
 
 use crate::auth::refresh_time;
-use crate::client::ControlContext;
-use crate::control::role::{Counters, RolePhase, Shared};
+use crate::client::{BackoffConfig, ControlContext, jittered_delay, random_unit};
+use crate::control::role::{Counters, MemberState, RolePhase, Shared};
 use crate::state::PoolShare;
 use crate::wire::ProtocolError;
 use crate::wire::control::{
-    ControlFrame, MAX_MODELS_PER_FRAME, ModelState, ModelStatus, PoolHello, StateUpdate,
-    TokenRefresh, Withdraw, read_control_frame, write_control_frame,
+    ControlFrame, ModelState, ModelStatus, PoolHello, StateUpdate, TokenRefresh, Withdraw,
+    read_control_frame, write_control_frame,
 };
 
 /// Prefix of Stargate's rejection of a `stateUpdate` from a replica that is not a member
 /// (nvcf `tunnel/reverse/control.rs`: `not a member: send poolHello first`).
 pub(crate) const NOT_A_MEMBER: &str = "not a member";
 
+// D-PRL-03 (SRD PRL-03, PRL-06): updates are paced on Stargate's acks.
+/// Suffix of Stargate's rejection of a `tokenRefresh` that revoked the stream's credential; it
+/// then ends the tunnel (nvcf `tunnel/reverse/control.rs` `on_token_refresh`).
+const CREDENTIAL_REVOKED: &str = "credential revoked";
+
+/// Frames one control stream may have waiting for Stargate's ack (4). Stargate handles a
+/// stream's frames one at a time; while this many wait, changes are merged into one pending
+/// update per model (the latest value) and no extra heartbeat is sent.
+pub const MAX_UNANSWERED_FRAMES: usize = 4;
+
+/// Heartbeat intervals without an ack, while frames wait, after which Stargate counts as
+/// unresponsive (with [`crate::control::RelayTiming::unresponsive_after`] as the floor).
+const UNRESPONSIVE_HEARTBEATS: u32 = 3;
+
+// D-PRL-01 (SRD PRL-01, DSC-04), D-SEC-05 (SRD PSA-08, PSA-09, PSA-10, DSC-10), D-SEC-07 (SRD
+// PSA-11): refusals a retry cannot fix.
+/// Prefixes of `poolHello` refusals that announcing again cannot fix: the identity, the routing
+/// key, the declaration or the incarnation is wrong (nvcf `tunnel/reverse/control.rs`
+/// `on_hello`, `routing_state/pool_view.rs` `AdmitRefusal`). Any other refusal is retried with
+/// backoff: `membership ended while joining; send poolHello again`; `pool already registers
+/// over the registration stream` (a migration in progress); and `pool is a member under another
+/// routing key`, which ends when the replicas announcing the other key leave (a rollout that
+/// changes the key).
+const PERMANENT_HELLO_REFUSALS: [&str; 5] = [
+    "poolHello replica_id and incarnation must match the handshake",
+    "identity lacks the publish right",
+    "routing key is not the one declared for this pool",
+    "unknown backend kind",
+    "stale incarnation",
+];
+
+fn is_permanent_refusal(reason: &str) -> bool {
+    PERMANENT_HELLO_REFUSALS
+        .iter()
+        .any(|prefix| reason.starts_with(prefix))
+}
+
 /// Rejections logged at `warn` per stream before the log thins out to one in this many.
 const REJECTION_LOG_FIRST: u64 = 5;
 const REJECTION_LOG_EVERY: u64 = 100;
-
-/// Frames that may wait for their ack. Stargate answers each frame at once; this many
-/// unanswered frames means it stopped reading, and the stream ends.
-const MAX_UNANSWERED: usize = 1024;
 
 type FrameRead = Pin<
     Box<
@@ -87,142 +126,255 @@ fn same_state(a: &PoolShare, b: &PoolShare) -> bool {
 }
 
 /// A frame sent and not answered yet. Stargate answers frames in order.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 enum Sent {
-    Hello,
+    Hello {
+        models: BTreeSet<String>,
+    },
     State {
         revision: u64,
         draining_report: bool,
     },
     Withdraw,
-    TokenRefresh,
+    TokenRefresh {
+        expires_at: SystemTime,
+    },
 }
 
 impl Sent {
-    fn kind(self) -> &'static str {
+    fn kind(&self) -> &'static str {
         match self {
-            Self::Hello => "pool_hello",
+            Self::Hello { .. } => "pool_hello",
             Self::State { .. } => "state_update",
             Self::Withdraw => "withdraw",
-            Self::TokenRefresh => "token_refresh",
+            Self::TokenRefresh { .. } => "token_refresh",
         }
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// What a `stateUpdate` carries, in increasing order of strength: wanting a stronger one
+/// includes the weaker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Publish {
-    /// Every declared model.
-    Full,
-    /// Models whose state differs from what this stream last sent; nothing if none.
-    Changes,
     /// Changed models, or an empty update if none (it renews freshness).
     Heartbeat,
+    /// Models whose state differs from what this stream last sent; nothing if none.
+    Changes,
+    /// Every declared model.
+    Full,
+}
+
+fn want(slot: &mut Option<Publish>, publish: Publish) {
+    *slot = Some(slot.map_or(publish, |current| current.max(publish)));
+}
+
+/// What the stream wants to send next, in the order [`Session::pump`] sends it.
+#[derive(Debug, Default)]
+struct Wants {
+    withdraw: Option<String>,
+    hello: Option<Publish>,
+    token: bool,
+    state: Option<Publish>,
 }
 
 /// Why a session ended.
 enum End {
-    /// The connection's serving ended; the control stream was finished.
+    /// The connection's serving ended and the control stream was finished, or Stargate ended
+    /// it after `goAway`.
     Closing,
     /// Stargate ended the control stream.
     StreamEnded,
     /// Reading or writing failed.
     Failed(String),
+    /// No ack for the liveness bound while frames waited.
+    Unresponsive(Duration),
 }
 
 // D-API-05 (SRD PRL-01, PRL-03, DSC-04, DSC-07): one control stream per v2 connection.
 /// Runs the control stream of one connection until the connection's serving ends. When the
-/// stream ends any other way (Stargate ended it, or it failed), drains the tunnel so the replica
-/// reconnects with a new stream.
+/// stream ends any other way (Stargate ended it, stopped answering, or it failed), drains the
+/// tunnel so the replica redials with backoff and a new stream.
 pub(crate) async fn run_session(shared: Arc<Shared>, ctx: ControlContext) {
     let id = shared.register_session();
+    let stargate = ctx
+        .session
+        .stargate_id
+        .clone()
+        .unwrap_or_else(|| ctx.session.target.server_name.clone());
+    shared.set_status(id, &stargate, MemberState::Joining);
+    let mut registration = Registration {
+        shared: shared.clone(),
+        id,
+        stargate: stargate.clone(),
+        kept: None,
+    };
     let opened = tokio::select! {
         biased;
         () = ctx.closing.cancelled() => None,
         opened = ctx.connection.open_bi() => Some(opened),
     };
-    let end = match opened {
-        None => End::Closing,
-        Some(Err(error)) => End::Failed(format!("opening the control stream: {error}")),
+    let (end, refusal) = match opened {
+        None => (End::Closing, None),
+        Some(Err(error)) => (
+            End::Failed(format!("opening the control stream: {error}")),
+            None,
+        ),
         Some(Ok((send, recv))) => {
-            Session::new(shared.clone(), id, ctx.clone(), send)
-                .run(recv)
-                .await
+            let mut session = Session::new(shared.clone(), id, stargate.clone(), ctx.clone(), send);
+            let end = session.run(recv).await;
+            // A member whose declaration change was refused still had its earlier announcement.
+            let refusal = session.refusal.take().filter(|_| !session.member);
+            (end, refusal)
         }
     };
-    let stargate_id = ctx.session.stargate_id.as_deref().unwrap_or_default();
+    // A permanent refusal outlives the stream in the status: it is what the operator must fix,
+    // and Stargate closes such a tunnel after its hello timeout.
+    let not_member = |reason: String| MemberState::NotMember {
+        reason: refusal.clone().unwrap_or(reason),
+    };
     match end {
-        End::Closing => debug!(stargate_id, "control stream finished"),
+        End::Closing => {
+            debug!(stargate_id = %stargate, "control stream finished");
+            registration.kept = refusal
+                .clone()
+                .map(|reason| MemberState::NotMember { reason });
+        }
         End::StreamEnded => {
-            info!(
-                stargate_id,
-                "Stargate ended the control stream; draining the tunnel"
-            );
+            info!(stargate_id = %stargate, "Stargate ended the control stream; draining the tunnel");
             ctx.drain.cancel();
+            registration.kept = Some(not_member("Stargate ended the control stream".to_owned()));
         }
         End::Failed(reason) => {
+            warn!(stargate_id = %stargate, reason, "control stream failed; draining the tunnel");
+            ctx.drain.cancel();
+            registration.kept = Some(not_member(reason));
+        }
+        // D-PRL-03 (SRD PRL-06), D-PXY-06 (SRD PXY-09): a Stargate that stopped answering gets no
+        // new work from this replica; the tunnel drains (new streams refused, in-flight ones
+        // finish) and is redialed with backoff.
+        End::Unresponsive(bound) => {
+            Counters::bump(&shared.counters.unresponsive);
             warn!(
-                stargate_id,
-                reason, "control stream failed; draining the tunnel"
+                stargate_id = %stargate,
+                bound_ms = bound.as_millis() as u64,
+                "Stargate stopped answering the control stream; draining the tunnel"
             );
             ctx.drain.cancel();
+            registration.kept = Some(MemberState::Unresponsive);
         }
     }
-    shared.unregister_session(id);
+}
+
+/// A session's entries in the role's lifecycle reports and status, removed when the session
+/// ends, also when the client aborts it (after its close linger): a lifecycle call must not wait
+/// for a stream that is gone.
+struct Registration {
+    shared: Arc<Shared>,
+    id: u64,
+    stargate: String,
+    /// The status entry to leave behind; `None` removes it.
+    kept: Option<MemberState>,
+}
+
+impl Drop for Registration {
+    fn drop(&mut self) {
+        self.shared
+            .end_status(self.id, &self.stargate, self.kept.take());
+        self.shared.unregister_session(self.id);
+    }
 }
 
 struct Session {
     shared: Arc<Shared>,
     id: u64,
+    /// Key of this stream in [`crate::control::RelayRole::status`].
+    stargate: String,
     ctx: ControlContext,
     send: quinn::SendStream,
     heartbeat: Duration,
-    /// Frames sent and not answered yet, oldest first.
+    /// No ack for this long while frames wait: Stargate is unresponsive.
+    liveness: Duration,
+    /// Frames sent and not answered yet, oldest first; at most [`MAX_UNANSWERED_FRAMES`].
     awaiting: VecDeque<Sent>,
+    /// Since when frames have waited without an ack (reset by every ack).
+    waiting_since: Option<Instant>,
+    wants: Wants,
     /// What this stream last published per model; Stargate keeps it until a later entry or a
     /// `poolHello` without the model.
     published: BTreeMap<String, PoolShare>,
-    /// Models of the last `poolHello`.
+    /// Models of the last `poolHello` sent.
     announced: BTreeSet<String>,
+    /// Models of the last `poolHello` Stargate accepted.
+    accepted: BTreeSet<String>,
     /// The last `poolHello` sent, revision zeroed, to skip re-sending an identical one.
     last_hello: Option<PoolHello>,
     last_hello_revision: u64,
-    hello_rejected: bool,
+    /// Stargate counts this replica a member: a hello was accepted and no "not a member" came
+    /// since.
+    member: bool,
+    state: MemberState,
+    /// Stargate's reason for refusing the announcement for good: nothing is announced on this
+    /// stream until the declaration changes.
+    refusal: Option<String>,
+    hello_retry_at: Option<Instant>,
+    hello_failures: u32,
     last_update_at: Instant,
     coalesce_until: Option<Instant>,
     /// Expiry of the credential Stargate holds for this stream: the handshake's token, then each
-    /// refreshed one.
+    /// refreshed one it accepted.
     token_expires_at: Option<SystemTime>,
     next_token_check: Option<Instant>,
+    token_in_flight: bool,
     rejections: u64,
     /// After `goAway` or `withdraw`: send nothing more.
     quiet: bool,
+    /// Stargate sent `goAway`.
+    went_away: bool,
 }
 
 impl Session {
-    fn new(shared: Arc<Shared>, id: u64, ctx: ControlContext, send: quinn::SendStream) -> Self {
+    fn new(
+        shared: Arc<Shared>,
+        id: u64,
+        stargate: String,
+        ctx: ControlContext,
+        send: quinn::SendStream,
+    ) -> Self {
         let heartbeat = ctx
             .session
             .heartbeat
             .unwrap_or(shared.timing.default_heartbeat);
+        let liveness = (heartbeat * UNRESPONSIVE_HEARTBEATS).max(shared.timing.unresponsive_after);
         let token_expires_at = ctx.session.token_expires_at;
         Self {
             shared,
             id,
+            stargate,
             ctx,
             send,
             heartbeat,
+            liveness,
             awaiting: VecDeque::new(),
+            waiting_since: None,
+            wants: Wants::default(),
             published: BTreeMap::new(),
             announced: BTreeSet::new(),
+            accepted: BTreeSet::new(),
             last_hello: None,
             last_hello_revision: 0,
-            hello_rejected: false,
+            member: false,
+            state: MemberState::Joining,
+            refusal: None,
+            hello_retry_at: None,
+            hello_failures: 0,
             last_update_at: Instant::now(),
             coalesce_until: None,
             token_expires_at,
             next_token_check: None,
+            token_in_flight: false,
             rejections: 0,
             quiet: false,
+            went_away: false,
         }
     }
 
@@ -230,7 +382,25 @@ impl Session {
         self.shared.phase.borrow().clone()
     }
 
-    async fn run(mut self, recv: quinn::RecvStream) -> End {
+    fn set_state(&mut self, state: MemberState) {
+        if self.state != state {
+            self.state = state.clone();
+            self.shared.set_status(self.id, &self.stargate, state);
+        }
+    }
+
+    /// Whether a `poolHello` may go out now.
+    fn can_announce(&self) -> bool {
+        self.refusal.is_none() && self.hello_retry_at.is_none()
+    }
+
+    /// Whether state may go out: Stargate counts this replica a member, or a hello it has not
+    /// refused is on its way.
+    fn can_publish(&self) -> bool {
+        self.member || self.state == MemberState::Joining
+    }
+
+    async fn run(&mut self, recv: quinn::RecvStream) -> End {
         let mut declaration = self.shared.declaration.subscribe();
         let mut phase = self.shared.phase.subscribe();
         let mut load = self.shared.load_version.subscribe();
@@ -240,12 +410,15 @@ impl Session {
         load.mark_unchanged();
         connected.current();
         let mut read = read_frame(recv);
-        if let Err(end) = self.start().await {
-            return end;
-        }
+        self.start();
         loop {
-            let heartbeat_at = (!self.quiet).then(|| self.last_update_at + self.heartbeat);
-            let result = tokio::select! {
+            if let Err(end) = self.pump().await {
+                return end;
+            }
+            let heartbeat_at =
+                (!self.quiet && self.can_publish()).then(|| self.last_update_at + self.heartbeat);
+            let unresponsive_at = self.waiting_since.map(|since| since + self.liveness);
+            tokio::select! {
                 biased;
                 () = self.ctx.closing.cancelled() => {
                     // D-PRL-02 (SRD PRL-02, DSC-07): a graceful end is a finished stream, and it
@@ -261,23 +434,32 @@ impl Session {
                     }
                     return End::Closing;
                 }
+                () = sleep_until_or_pending(unresponsive_at) => {
+                    self.set_state(MemberState::Unresponsive);
+                    return End::Unresponsive(self.liveness);
+                }
                 (frame, recv) = &mut read => match frame {
                     Ok(Some(frame)) => {
                         read = read_frame(recv);
-                        self.on_frame(frame).await
+                        self.on_frame(frame);
                     }
+                    // After goAway Stargate finishes the stream and closes the tunnel once idle:
+                    // an expected end, while the drain it started goes on.
+                    Ok(None) | Err(_) if self.went_away => return End::Closing,
                     Ok(None) => return End::StreamEnded,
                     Err(error) => return End::Failed(format!("reading a control frame: {error}")),
                 },
                 Ok(()) = phase.changed() => {
                     phase.mark_unchanged();
-                    self.on_phase().await
+                    self.on_phase();
                 }
                 Ok(()) = declaration.changed() => {
                     declaration.mark_unchanged();
-                    self.announce(Publish::Changes).await
+                    // A new declaration may fix what Stargate refused.
+                    self.refusal = None;
+                    want(&mut self.wants.hello, Publish::Changes);
                 }
-                _ = connected.changed() => self.announce(Publish::Changes).await,
+                _ = connected.changed() => want(&mut self.wants.hello, Publish::Changes),
                 // D-PRL-03 (SRD PRL-03, PRL-06): changes are sent at most once per coalescing
                 // window, measured from the last update (Pylon's `stats_update_coalesce`): the
                 // first change after a quiet period goes out at once.
@@ -285,29 +467,41 @@ impl Session {
                     load.mark_unchanged();
                     let send_at = self.last_update_at + self.shared.timing.coalesce;
                     if Instant::now() >= send_at {
-                        self.publish(Publish::Changes).await
+                        want(&mut self.wants.state, Publish::Changes);
                     } else {
                         self.coalesce_until = Some(send_at);
-                        Ok(())
                     }
                 }
                 () = sleep_until_or_pending(self.coalesce_until) => {
                     self.coalesce_until = None;
                     // Everything changed until now is in this sample.
                     load.mark_unchanged();
-                    self.publish(Publish::Changes).await
+                    want(&mut self.wants.state, Publish::Changes);
                 }
-                () = sleep_until_or_pending(heartbeat_at) => self.publish(Publish::Heartbeat).await,
-                () = sleep_until_or_pending(self.next_token_check) => self.check_token().await,
-            };
-            if let Err(end) = result {
-                return end;
+                () = sleep_until_or_pending(heartbeat_at) => {
+                    if self.awaiting.len() >= MAX_UNANSWERED_FRAMES {
+                        // No extra heartbeat while the window is full: the update that goes
+                        // out when an ack frees a slot renews freshness.
+                        self.last_update_at = Instant::now();
+                    } else {
+                        want(&mut self.wants.state, Publish::Heartbeat);
+                    }
+                }
+                () = sleep_until_or_pending(self.next_token_check) => {
+                    self.next_token_check = None;
+                    self.wants.token = true;
+                }
+                () = sleep_until_or_pending(self.hello_retry_at) => {
+                    self.hello_retry_at = None;
+                    Counters::bump(&self.shared.counters.hello_retries);
+                    want(&mut self.wants.hello, Publish::Full);
+                }
             }
         }
     }
 
     // D-PRL-01 (SRD PRL-01, DSC-04), D-PRL-03 (SRD PRL-03): hello, then every model's state.
-    async fn start(&mut self) -> Result<(), End> {
+    fn start(&mut self) {
         if matches!(self.phase(), RolePhase::Withdrawn { .. }) {
             // The pool's declaration is gone: nothing to announce, nothing to withdraw.
             self.quiet = true;
@@ -315,18 +509,53 @@ impl Session {
                 report.withdraw_reported = true;
                 report.draining_reported = true;
             });
-            return Ok(());
+            self.set_state(MemberState::NotMember {
+                reason: "pool withdrawn".to_owned(),
+            });
+            return;
         }
         self.schedule_token_check();
-        self.announce(Publish::Full).await
+        want(&mut self.wants.hello, Publish::Full);
+    }
+
+    // D-PRL-03 (SRD PRL-03, PRL-06): send what is wanted while the ack window has room.
+    /// Sends the wanted frames, most important first, while fewer than
+    /// [`MAX_UNANSWERED_FRAMES`] wait for their ack. What does not fit stays wanted and goes out
+    /// when an ack frees a slot; state then carries the latest value per model.
+    async fn pump(&mut self) -> Result<(), End> {
+        while self.awaiting.len() < MAX_UNANSWERED_FRAMES {
+            if let Some(reason) = self.wants.withdraw.take() {
+                self.write(ControlFrame::Withdraw(Withdraw { reason }), Sent::Withdraw)
+                    .await?;
+                Counters::bump(&self.shared.counters.withdraws);
+                self.quiet = true;
+                continue;
+            }
+            if self.quiet {
+                self.wants = Wants::default();
+                return Ok(());
+            }
+            if self.wants.hello.is_some() && self.can_announce() {
+                let publish = self.wants.hello.take().unwrap_or(Publish::Changes);
+                self.send_hello(publish).await?;
+                continue;
+            }
+            if std::mem::take(&mut self.wants.token) {
+                self.refresh_token().await?;
+                continue;
+            }
+            if let Some(publish) = self.wants.state.take() {
+                if self.can_publish() {
+                    self.publish(publish).await?;
+                }
+                continue;
+            }
+            return Ok(());
+        }
+        Ok(())
     }
 
     async fn write(&mut self, frame: ControlFrame, sent: Sent) -> Result<(), End> {
-        if self.awaiting.len() >= MAX_UNANSWERED {
-            return Err(End::Failed(format!(
-                "Stargate left {MAX_UNANSWERED} control frames unanswered"
-            )));
-        }
         let written = tokio::time::timeout(
             self.shared.timing.write_timeout,
             write_control_frame(&mut self.send, &frame),
@@ -334,6 +563,9 @@ impl Session {
         .await;
         match written {
             Ok(Ok(())) => {
+                if self.awaiting.is_empty() {
+                    self.waiting_since = Some(Instant::now());
+                }
                 self.awaiting.push_back(sent);
                 Ok(())
             }
@@ -344,12 +576,9 @@ impl Session {
 
     // D-PRL-01 (SRD PRL-01, DSC-04, MDL-09), D-DSC-05 (SRD DSC-05, OBS-11), D-SG-08 (SRD DSC-07):
     // the announcement, with the handshake's identity, a fresh revision and the coverage.
-    /// Sends `poolHello` (unless it would repeat the last one), then the state `publish` asks
-    /// for. Models no longer declared are forgotten: Stargate drops their state on the hello.
-    async fn announce(&mut self, publish: Publish) -> Result<(), End> {
-        if self.quiet || matches!(self.phase(), RolePhase::Withdrawn { .. }) {
-            return Ok(());
-        }
+    /// Sends `poolHello` (unless it would repeat the last one), then wants the state `publish`
+    /// asks for. Models no longer declared are forgotten: Stargate drops their state on the hello.
+    async fn send_hello(&mut self, publish: Publish) -> Result<(), End> {
         let declaration = self.shared.declaration.borrow().clone();
         let mut hello = declaration.hello(
             &self.ctx.session.replica_id,
@@ -363,23 +592,29 @@ impl Session {
         self.last_hello = Some(hello.clone());
         let revision = self.shared.next_revision();
         hello.revision = revision;
-        self.write(ControlFrame::PoolHello(hello), Sent::Hello)
-            .await?;
+        let models = declaration.model_names();
+        let sent = Sent::Hello {
+            models: models.clone(),
+        };
+        self.write(ControlFrame::PoolHello(hello), sent).await?;
         Counters::bump(&self.shared.counters.hellos);
         self.last_hello_revision = revision;
-        self.hello_rejected = false;
-        self.announced = declaration.model_names();
+        if !self.member {
+            self.set_state(MemberState::Joining);
+        }
+        self.announced = models;
         let announced = &self.announced;
         self.published.retain(|model, _| announced.contains(model));
-        self.publish(publish).await
+        if publish == Publish::Full {
+            self.published.clear();
+        }
+        want(&mut self.wants.state, publish.max(Publish::Changes));
+        Ok(())
     }
 
     // D-PRL-03 (SRD PRL-03, PRL-06, PRL-10), D-PRL-05 (SRD PRL-07, PRL-09), D-PRL-08 (SRD PRL-03,
     // SEL-04): state from the load source; unknown stays unknown.
     async fn publish(&mut self, publish: Publish) -> Result<(), End> {
-        if self.quiet {
-            return Ok(());
-        }
         let draining = match self.phase() {
             RolePhase::Withdrawn { .. } => return Ok(()),
             RolePhase::ReplicaDraining => true,
@@ -414,102 +649,96 @@ impl Session {
         if entries.is_empty() && publish != Publish::Heartbeat {
             return Ok(());
         }
-        let draining_report = draining && publish == Publish::Full;
-        let chunks: Vec<Vec<ModelState>> = if entries.is_empty() {
-            vec![Vec::new()]
-        } else {
-            entries
-                .chunks(MAX_MODELS_PER_FRAME)
-                .map(<[ModelState]>::to_vec)
-                .collect()
+        // The declaration holds at most MAX_MODELS_PER_FRAME models, so one frame carries them.
+        let revision = self.shared.next_revision();
+        let empty = entries.is_empty();
+        let update = StateUpdate {
+            revision,
+            models: entries,
+            observed_at_unix_ms: Some(now_ms),
         };
-        let last = chunks.len() - 1;
-        for (index, models) in chunks.into_iter().enumerate() {
-            let revision = self.shared.next_revision();
-            let empty = models.is_empty();
-            let update = StateUpdate {
-                revision,
-                models,
-                observed_at_unix_ms: Some(now_ms),
-            };
-            let sent = Sent::State {
-                revision,
-                draining_report: draining_report && index == last,
-            };
-            self.write(ControlFrame::StateUpdate(update), sent).await?;
-            Counters::bump(if empty {
-                &self.shared.counters.heartbeats
-            } else {
-                &self.shared.counters.state_updates
-            });
-        }
+        let sent = Sent::State {
+            revision,
+            draining_report: draining && publish == Publish::Full,
+        };
+        self.write(ControlFrame::StateUpdate(update), sent).await?;
+        Counters::bump(if empty {
+            &self.shared.counters.heartbeats
+        } else {
+            &self.shared.counters.state_updates
+        });
         self.last_update_at = Instant::now();
         Ok(())
     }
 
-    async fn on_phase(&mut self) -> Result<(), End> {
+    fn on_phase(&mut self) {
         match self.phase() {
-            RolePhase::Serving => Ok(()),
+            RolePhase::Serving => {}
             RolePhase::ReplicaDraining => {
-                if self.quiet {
+                if self.quiet || !self.can_publish() {
+                    // Stargate does not route to this replica on this stream: nothing to report.
                     self.shared
                         .update_session(self.id, |report| report.draining_reported = true);
-                    return Ok(());
+                } else {
+                    want(&mut self.wants.state, Publish::Full);
                 }
-                self.publish(Publish::Full).await
             }
             // D-PRL-02 (SRD PRL-02, DSC-07): the declaration was deleted.
             RolePhase::Withdrawn { reason } => {
                 if self.quiet {
                     self.shared
                         .update_session(self.id, |report| report.withdraw_reported = true);
-                    return Ok(());
+                } else {
+                    self.wants.withdraw = Some(reason);
                 }
-                self.write(ControlFrame::Withdraw(Withdraw { reason }), Sent::Withdraw)
-                    .await?;
-                Counters::bump(&self.shared.counters.withdraws);
-                self.quiet = true;
-                Ok(())
             }
         }
     }
 
-    async fn on_frame(&mut self, frame: ControlFrame) -> Result<(), End> {
+    fn on_frame(&mut self, frame: ControlFrame) {
         match frame {
-            ControlFrame::Ack(ack) => self.on_ack(ack.rejected_reason).await,
+            ControlFrame::Ack(ack) => self.on_ack(ack.rejected_reason),
             // D-SG-21 (SRD RES-08, DSC-03, SVC-03): Stargate drains; so does this tunnel.
             ControlFrame::GoAway(go_away) => {
                 Counters::bump(&self.shared.counters.go_aways);
                 info!(
-                    stargate_id = self.ctx.session.stargate_id.as_deref().unwrap_or_default(),
+                    stargate_id = %self.stargate,
                     reason = %go_away.reason,
                     drain_deadline_unix_ms = ?go_away.drain_deadline_unix_ms,
                     "Stargate is going away; draining its tunnel"
                 );
                 self.quiet = true;
+                self.went_away = true;
+                self.wants = Wants::default();
                 self.coalesce_until = None;
                 self.next_token_check = None;
+                self.hello_retry_at = None;
+                // Stargate stops answering after goAway: nothing waits for an ack any more.
+                self.waiting_since = None;
+                self.member = false;
+                self.set_state(MemberState::NotMember {
+                    reason: "Stargate is going away".to_owned(),
+                });
                 self.shared.update_session(self.id, |report| {
                     report.draining_reported = true;
                     report.withdraw_reported = true;
                 });
                 self.ctx.drain.cancel();
-                Ok(())
             }
             other => {
                 self.note_rejection(None, &format!("unexpected {other} frame from Stargate"));
-                Ok(())
             }
         }
     }
 
-    async fn on_ack(&mut self, rejected_reason: Option<String>) -> Result<(), End> {
+    fn on_ack(&mut self, rejected_reason: Option<String>) {
         let Some(sent) = self.awaiting.pop_front() else {
             self.note_rejection(None, "ack without a frame to answer");
-            return Ok(());
+            return;
         };
+        self.waiting_since = (!self.awaiting.is_empty()).then(Instant::now);
         // Answered, accepted or not: the lifecycle waiters only need Stargate to have seen it.
-        match sent {
+        match &sent {
             Sent::State {
                 draining_report: true,
                 ..
@@ -521,67 +750,149 @@ impl Session {
                 .update_session(self.id, |report| report.withdraw_reported = true),
             _ => {}
         }
-        let Some(reason) = rejected_reason else {
-            if let Sent::Hello = sent {
-                self.hello_rejected = false;
+        match (sent, rejected_reason) {
+            (Sent::Hello { models }, None) => {
+                self.member = true;
+                self.accepted = models;
+                // A later hello was accepted: an earlier refusal no longer applies.
+                self.refusal = None;
+                self.hello_retry_at = None;
+                self.hello_failures = 0;
+                self.set_state(MemberState::Member);
             }
-            return Ok(());
+            (Sent::Hello { .. }, Some(reason)) => self.on_hello_refused(reason),
+            (Sent::State { revision, .. }, Some(reason)) if reason.starts_with(NOT_A_MEMBER) => {
+                self.on_not_a_member(revision, reason);
+            }
+            // D-SEC-03 (SRD PSA-06): the new credential counts only once Stargate accepted it.
+            (Sent::TokenRefresh { expires_at }, None) => {
+                self.token_in_flight = false;
+                self.token_expires_at = Some(expires_at);
+                debug!(stargate_id = %self.stargate, "tokenRefresh accepted");
+                self.schedule_token_check();
+            }
+            // D-SEC-03 (SRD PSA-06): a refused refresh (for example a signing key Stargate has not
+            // loaded yet) leaves the presented credential in place: offer again, while it lasts.
+            (Sent::TokenRefresh { .. }, Some(reason)) => {
+                self.token_in_flight = false;
+                self.note_rejection(Some("token_refresh"), &reason);
+                if reason.ends_with(CREDENTIAL_REVOKED) {
+                    // Stargate ends the tunnel; the replica redials with a fresh token.
+                    warn!(
+                        stargate_id = %self.stargate,
+                        reason,
+                        "Stargate revoked this tunnel's credential"
+                    );
+                } else {
+                    self.next_token_check = Some(Instant::now() + self.shared.timing.token_retry);
+                }
+            }
+            (sent, Some(reason)) => self.note_rejection(Some(sent.kind()), &reason),
+            (_, None) => {}
+        }
+    }
+
+    // D-PRL-01 (SRD PRL-01, DSC-04): a refused announcement is retried only when retrying can
+    // help; otherwise it is a configuration error, reported in the status.
+    fn on_hello_refused(&mut self, reason: String) {
+        self.note_rejection(Some("pool_hello"), &reason);
+        if self.member {
+            // Stargate keeps the announcement it accepted last: keep publishing for its models.
+            self.announced = self.accepted.clone();
+            let announced = &self.announced;
+            self.published.retain(|model, _| announced.contains(model));
+            self.last_hello = None;
+        } else {
+            // Stargate holds no state of this stream: the next accepted hello is followed by all
+            // of it.
+            self.wants.state = None;
+            self.published.clear();
+            self.set_state(MemberState::NotMember {
+                reason: reason.clone(),
+            });
+            self.report_unrouted();
+        }
+        if is_permanent_refusal(&reason) {
+            self.refusal = Some(reason.clone());
+            warn!(
+                stargate_id = %self.stargate,
+                reason,
+                "Stargate refuses this pool's announcement; fix the pool declaration or identity"
+            );
+            return;
+        }
+        let backoff = BackoffConfig {
+            initial: self.shared.timing.hello_retry_initial,
+            max: self.shared.timing.hello_retry_max,
+            reset_after: Duration::ZERO,
         };
-        if reason.starts_with(NOT_A_MEMBER) {
-            return self.on_not_a_member(sent).await;
-        }
-        if let Sent::Hello = sent {
-            self.hello_rejected = true;
-        }
-        self.note_rejection(Some(sent), &reason);
-        Ok(())
+        let delay = jittered_delay(&backoff, self.hello_failures, random_unit());
+        self.hello_failures = self.hello_failures.saturating_add(1);
+        self.hello_retry_at = Some(Instant::now() + delay);
     }
 
     // D-PRL-02 (SRD PRL-02, DSC-07): Stargate cleared this replica (for example the pool was
     // withdrawn by another replica): announce again, with the full state.
-    async fn on_not_a_member(&mut self, sent: Sent) -> Result<(), End> {
-        let Sent::State { revision, .. } = sent else {
-            self.note_rejection(Some(sent), NOT_A_MEMBER);
-            return Ok(());
-        };
+    fn on_not_a_member(&mut self, revision: u64, reason: String) {
         // Sent before the latest hello, which answers it already.
-        if revision < self.last_hello_revision || self.quiet {
-            return Ok(());
+        if revision < self.last_hello_revision {
+            return;
         }
-        // The latest hello was refused itself: announcing again would be refused too. Wait for
-        // the next change, or for Stargate to close the stream for want of a hello.
-        if self.hello_rejected {
-            self.note_rejection(Some(sent), NOT_A_MEMBER);
-            return Ok(());
+        self.member = false;
+        if self.quiet {
+            return;
         }
-        Counters::bump(&self.shared.counters.reannouncements);
-        info!(
-            stargate_id = self.ctx.session.stargate_id.as_deref().unwrap_or_default(),
-            "Stargate no longer counts this replica as a member; announcing again"
-        );
         self.published.clear();
-        self.announce(Publish::Full).await
+        self.wants.state = None;
+        if !self.can_announce() {
+            // The latest hello was refused itself: it is retried on its own schedule, or (refused
+            // for good) not at all. The status keeps the hello's refusal, the reason to act on.
+            self.note_rejection(Some("state_update"), &reason);
+            if !matches!(self.state, MemberState::NotMember { .. }) {
+                let reason = self.refusal.clone().unwrap_or(reason);
+                self.set_state(MemberState::NotMember { reason });
+            }
+            self.report_unrouted();
+            return;
+        }
+        if !matches!(self.state, MemberState::NotMember { .. }) {
+            Counters::bump(&self.shared.counters.reannouncements);
+            info!(
+                stargate_id = %self.stargate,
+                "Stargate no longer counts this replica as a member; announcing again"
+            );
+            self.set_state(MemberState::NotMember { reason });
+        }
+        want(&mut self.wants.hello, Publish::Full);
+    }
+
+    /// While the replica drains, a stream whose Stargate does not count it a member, and that
+    /// announces nothing for now, has nothing to report: Stargate routes nothing to it.
+    fn report_unrouted(&self) {
+        if self.phase() == RolePhase::ReplicaDraining {
+            self.shared
+                .update_session(self.id, |report| report.draining_reported = true);
+        }
     }
 
     /// Counts a rejection and logs it, the first few per stream at `warn`, then one in
     /// [`REJECTION_LOG_EVERY`].
-    fn note_rejection(&mut self, sent: Option<Sent>, reason: &str) {
+    fn note_rejection(&mut self, frame: Option<&'static str>, reason: &str) {
         Counters::bump(&self.shared.counters.rejections);
         self.rejections += 1;
-        let frame = sent.map_or("none", Sent::kind);
-        let stargate_id = self.ctx.session.stargate_id.as_deref().unwrap_or_default();
+        let frame = frame.unwrap_or("none");
         if self.rejections <= REJECTION_LOG_FIRST
             || self.rejections.is_multiple_of(REJECTION_LOG_EVERY)
         {
             warn!(
-                stargate_id,
+                stargate_id = %self.stargate,
                 frame,
                 reason,
                 rejections = self.rejections,
                 "control frame rejected"
             );
         } else {
-            debug!(stargate_id, frame, reason, "control frame rejected");
+            debug!(stargate_id = %self.stargate, frame, reason, "control frame rejected");
         }
     }
 
@@ -597,14 +908,21 @@ impl Session {
         };
     }
 
-    // D-SEC-03 (SRD PSA-02, PSA-06): present the rotated token before the current one expires.
-    async fn check_token(&mut self) -> Result<(), End> {
-        self.next_token_check = None;
+    // D-SEC-03 (SRD PSA-02, PSA-06): present the rotated token before the current one expires;
+    // retried every `token_retry` until it is accepted or the presented token has expired.
+    async fn refresh_token(&mut self) -> Result<(), End> {
         let (Some(provider), Some(presented)) = (self.shared.token.clone(), self.token_expires_at)
         else {
             return Ok(());
         };
-        if self.quiet {
+        if self.token_in_flight {
+            return Ok(());
+        }
+        if self.shared.clock.now() >= presented {
+            warn!(
+                stargate_id = %self.stargate,
+                "the presented pool token has expired; Stargate closes the tunnel and it is redialed"
+            );
             return Ok(());
         }
         let retry = Instant::now() + self.shared.timing.token_retry;
@@ -621,15 +939,11 @@ impl Session {
                 let frame = ControlFrame::TokenRefresh(TokenRefresh {
                     token: token.expose().to_owned(),
                 });
-                self.write(frame, Sent::TokenRefresh).await?;
+                self.write(frame, Sent::TokenRefresh { expires_at }).await?;
+                self.token_in_flight = true;
                 Counters::bump(&self.shared.counters.token_refreshes);
                 // D-SEC-10 (SRD SEC-L2-06, OBS-06): the token itself is never logged.
-                debug!(
-                    stargate_id = self.ctx.session.stargate_id.as_deref().unwrap_or_default(),
-                    "sent tokenRefresh"
-                );
-                self.token_expires_at = Some(expires_at);
-                self.schedule_token_check();
+                debug!(stargate_id = %self.stargate, "sent tokenRefresh");
             }
             _ => {
                 debug!("pool token not rotated yet; checking again");
@@ -672,5 +986,29 @@ mod tests {
         let mut draining = share(3);
         draining.status = Some(ModelStatus::Draining);
         assert!(!same_state(&share(3), &draining));
+    }
+
+    // D-PRL-01 (SRD PRL-01, DSC-04): Stargate's hello refusals (nvcf `tunnel/reverse/control.rs`
+    // `on_hello` and `join`), sorted into those a retry cannot fix and those it can.
+    #[test]
+    fn hello_refusals_are_permanent_or_transient() {
+        for permanent in [
+            "poolHello replica_id and incarnation must match the handshake",
+            "identity lacks the publish right",
+            "routing key is not the one declared for this pool",
+            "unknown backend kind \"vllm-x\"",
+            "stale incarnation: this replica was seen with incarnation 7",
+        ] {
+            assert!(is_permanent_refusal(permanent), "{permanent}");
+        }
+        for transient in [
+            "membership ended while joining; send poolHello again",
+            "pool already registers over the registration stream",
+            "pool is a member under another routing key",
+            "inference_server_id 'pool-a' is already registered",
+            "not a member: send poolHello first",
+        ] {
+            assert!(!is_permanent_refusal(transient), "{transient}");
+        }
     }
 }

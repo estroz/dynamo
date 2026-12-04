@@ -66,12 +66,23 @@ pub struct RelayTiming {
     /// Heartbeat interval when the handshake ack names none (D-PRL-03: 1 s). The ack's
     /// `heartbeatMs` wins when present.
     pub default_heartbeat: Duration,
-    /// When the token is due for refresh but the provider still returns the presented token
-    /// (not rotated yet), how long to wait before reading it again.
+    /// How long to wait before offering a `tokenRefresh` again (default 5 s): when the token
+    /// is due for refresh but the provider still returns the presented one (not rotated yet),
+    /// or when Stargate refused the refresh. Retries stop when the presented token expires.
     pub token_retry: Duration,
     /// Bound on writing one control frame; a write that takes longer ends the control stream
     /// and drains its tunnel.
     pub write_timeout: Duration,
+    /// Least time without any ack, while frames wait for one, after which Stargate counts as
+    /// unresponsive: the control stream ends and its tunnel drains. The bound used is the larger
+    /// of this and three heartbeat intervals (default 15 s).
+    pub unresponsive_after: Duration,
+    /// First delay before announcing again after Stargate refused a `poolHello` for a reason
+    /// that invites a retry (default 1 s); it doubles, with jitter, up to
+    /// [`Self::hello_retry_max`].
+    pub hello_retry_initial: Duration,
+    /// Largest delay between such retries (default 30 s).
+    pub hello_retry_max: Duration,
 }
 
 impl Default for RelayTiming {
@@ -81,6 +92,9 @@ impl Default for RelayTiming {
             default_heartbeat: Duration::from_secs(1),
             token_retry: Duration::from_secs(5),
             write_timeout: Duration::from_secs(10),
+            unresponsive_after: Duration::from_secs(15),
+            hello_retry_initial: Duration::from_secs(1),
+            hello_retry_max: Duration::from_secs(30),
         }
     }
 }
@@ -91,9 +105,16 @@ impl RelayTiming {
             || self.default_heartbeat.is_zero()
             || self.token_retry.is_zero()
             || self.write_timeout.is_zero()
+            || self.unresponsive_after.is_zero()
+            || self.hello_retry_initial.is_zero()
         {
             return Err(RelayError::InvalidTiming(
                 "every relay timing must be non-zero".to_owned(),
+            ));
+        }
+        if self.hello_retry_initial > self.hello_retry_max {
+            return Err(RelayError::InvalidTiming(
+                "hello_retry_initial must not exceed hello_retry_max".to_owned(),
             ));
         }
         Ok(())
@@ -116,6 +137,29 @@ pub enum RolePhase {
         /// The reason sent in `withdraw`.
         reason: String,
     },
+}
+
+// D-PXY-05 (SRD PXY-08, MDL-02), D-PRL-01 (SRD PRL-01): whether a Stargate replica routes to this
+// replica, for readiness and metrics.
+/// What a Stargate replica makes of this pool proxy replica, as its control stream last showed
+/// ([`RelayRole::status`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MemberState {
+    /// `poolHello` sent, not answered yet.
+    Joining,
+    /// Stargate accepted the announcement: it routes to this replica.
+    Member,
+    /// Stargate does not count this replica as a member. `reason` is its refusal, or why the
+    /// control stream ended. A refusal that invites a retry is retried with backoff on the same
+    /// stream; a permanent one (identity, routing key not the declared one, declaration, stale
+    /// incarnation) is a configuration error and is not retried until the declaration changes.
+    NotMember {
+        /// Stargate's refusal, or why the stream ended.
+        reason: String,
+    },
+    /// Stargate stopped answering control frames for longer than the liveness bound; the
+    /// tunnel was drained and is redialed with backoff.
+    Unresponsive,
 }
 
 /// What one control stream has confirmed, for the lifecycle calls that wait on every stream.
@@ -147,6 +191,10 @@ pub struct RelayStats {
     pub rejections: u64,
     /// Times a stream re-announced after a "not a member" rejection.
     pub reannouncements: u64,
+    /// Times a stream announced again after a refused `poolHello` that invited a retry.
+    pub hello_retries: u64,
+    /// Control streams ended because Stargate stopped answering.
+    pub unresponsive: u64,
     /// `goAway` frames received.
     pub go_aways: u64,
 }
@@ -161,6 +209,8 @@ pub(crate) struct Counters {
     pub(crate) withdraws: AtomicU64,
     pub(crate) rejections: AtomicU64,
     pub(crate) reannouncements: AtomicU64,
+    pub(crate) hello_retries: AtomicU64,
+    pub(crate) unresponsive: AtomicU64,
     pub(crate) go_aways: AtomicU64,
 }
 
@@ -180,6 +230,8 @@ impl Counters {
             withdraws: read(&self.withdraws),
             rejections: read(&self.rejections),
             reannouncements: read(&self.reannouncements),
+            hello_retries: read(&self.hello_retries),
+            unresponsive: read(&self.unresponsive),
             go_aways: read(&self.go_aways),
         }
     }
@@ -200,6 +252,8 @@ pub(crate) struct Shared {
     revision: AtomicU64,
     pub(crate) phase: watch::Sender<RolePhase>,
     pub(crate) sessions: watch::Sender<BTreeMap<u64, SessionReport>>,
+    /// Member state per Stargate ID, with the session that set it last.
+    pub(crate) status: watch::Sender<BTreeMap<String, (u64, MemberState)>>,
     next_session: AtomicU64,
     pub(crate) counters: Counters,
 }
@@ -230,6 +284,40 @@ impl Shared {
     pub(crate) fn unregister_session(&self, id: u64) {
         self.sessions.send_modify(|sessions| {
             sessions.remove(&id);
+        });
+    }
+
+    /// Records `state` for `stargate_id` on behalf of session `id`, which owns the entry from now.
+    pub(crate) fn set_status(&self, id: u64, stargate_id: &str, state: MemberState) {
+        self.status.send_if_modified(|status| {
+            let entry = (id, state);
+            if status.get(stargate_id) == Some(&entry) {
+                return false;
+            }
+            status.insert(stargate_id.to_owned(), entry);
+            true
+        });
+    }
+
+    /// Updates `stargate_id`'s state only if session `id` still owns the entry (a newer session to
+    /// the same Stargate replica may have taken it over); `None` removes it.
+    pub(crate) fn end_status(&self, id: u64, stargate_id: &str, state: Option<MemberState>) {
+        self.status.send_if_modified(|status| {
+            if status
+                .get(stargate_id)
+                .is_none_or(|(owner, _)| *owner != id)
+            {
+                return false;
+            }
+            match state {
+                Some(state) => {
+                    status.insert(stargate_id.to_owned(), (id, state));
+                }
+                None => {
+                    status.remove(stargate_id);
+                }
+            }
+            true
         });
     }
 }
@@ -315,6 +403,7 @@ impl RelayRoleBuilder {
                 revision: AtomicU64::new(0),
                 phase: watch::Sender::new(RolePhase::Serving),
                 sessions: watch::Sender::new(BTreeMap::new()),
+                status: watch::Sender::new(BTreeMap::new()),
                 next_session: AtomicU64::new(0),
                 counters: Counters::default(),
             }),
@@ -387,6 +476,26 @@ impl RelayRole {
         self.shared.counters.snapshot()
     }
 
+    // D-PXY-05 (SRD PXY-08, MDL-02): per-Stargate membership, for readiness and metrics.
+    /// What each Stargate replica this replica has a control stream with makes of it, keyed by
+    /// Stargate ID (the handshake ack's `stargateId`, else the replica's server name). An entry
+    /// appears when a stream opens, follows its acks, and goes when the stream ends gracefully.
+    /// It stays, until a new stream to that replica opens, after an abnormal end (`NotMember`
+    /// with the reason, or `Unresponsive`) and after a permanent refusal (`NotMember` with
+    /// Stargate's reason, even when Stargate then closed the tunnel for want of an accepted
+    /// hello). A replica that is a `Member` of no Stargate replica receives no requests: keep it
+    /// unready.
+    pub fn status(&self) -> BTreeMap<String, MemberState> {
+        status_view(&self.shared.status.borrow())
+    }
+
+    /// Notifications of changes to [`Self::status`].
+    pub fn status_watch(&self) -> RelayStatusWatch {
+        RelayStatusWatch {
+            receiver: self.shared.status.subscribe(),
+        }
+    }
+
     // D-PRL-02 (SRD PRL-02, DSC-07), D-PXY-06 (SRD PXY-09, MDL-08): a replica's own shutdown.
     /// Starts this replica's shutdown: every control stream sends a `stateUpdate` reporting
     /// every declared model as `draining`, and keeps reporting them so. Stargate then sends this
@@ -444,6 +553,30 @@ impl RelayRole {
         )
         .await
         .is_ok_and(|result| result.is_ok())
+    }
+}
+
+fn status_view(status: &BTreeMap<String, (u64, MemberState)>) -> BTreeMap<String, MemberState> {
+    status
+        .iter()
+        .map(|(stargate_id, (_, state))| (stargate_id.clone(), state.clone()))
+        .collect()
+}
+
+/// Notifications of changes to [`RelayRole::status`].
+#[derive(Debug)]
+pub struct RelayStatusWatch {
+    receiver: watch::Receiver<BTreeMap<String, (u64, MemberState)>>,
+}
+
+impl RelayStatusWatch {
+    /// Waits until the status changed since the last call (or since subscribing), then returns
+    /// it.
+    pub async fn changed(&mut self) -> BTreeMap<String, MemberState> {
+        if self.receiver.changed().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+        status_view(&self.receiver.borrow_and_update())
     }
 }
 

@@ -179,6 +179,7 @@ pub use handler::{
 };
 pub use registry::{ConnectedGuard, ConnectedStargates, ConnectedStargatesWatch};
 pub use replica::{ReplicaStatus, ReplicaTunnel};
+pub(crate) use replica::{jittered_delay, random_unit};
 pub use serve::{
     ConnectionEnd, ControlContext, ControlStreamHook, DRAINING_RETRY_AFTER_MS, DrainReport,
     MAX_DISCARD_BYTES, MAX_DISCARD_DURATION, TunnelConnection, draining_refusal,

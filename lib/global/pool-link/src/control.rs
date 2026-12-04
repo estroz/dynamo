@@ -22,8 +22,13 @@
 //! - SDD 3.6, D-PRL-03 (SRD PRL-03, PRL-06, PRL-10): a full `stateUpdate` after each
 //!   `poolHello`, then change-driven updates at most once per coalescing window (10 ms) with only
 //!   the models that changed, and an update at least every `heartbeatMs` (an empty one renews
-//!   freshness). Each stream has its own state and timers, so a slow Stargate replica never
-//!   delays the others (PRL-06).
+//!   freshness). Updates are paced on Stargate's acks: at most [`MAX_UNANSWERED_FRAMES`] (4)
+//!   frames wait for an ack per stream; while they do, later changes merge into one pending
+//!   update carrying the latest value per model, and no extra heartbeat is sent. Each stream
+//!   has its own state, timers and window, so a slow Stargate replica never delays the others
+//!   (PRL-06). A Stargate that answers nothing for `max(3 x heartbeatMs,`
+//!   [`RelayTiming::unresponsive_after`]`)` (15 s) while frames wait counts as unresponsive: the
+//!   stream ends and its tunnel drains, and the replica redials with its jittered backoff.
 //! - SDD 3.6, D-PRL-04 (SRD PRL-04): each replica reports only its own share.
 //! - SDD 3.6, D-PRL-05 (SRD PRL-07, PRL-09): the load comes from the proxy's [`LoadSource`].
 //! - SDD 3.6, D-PRL-06 (SRD DSC-11): the desired state comes from the declaration
@@ -33,13 +38,26 @@
 //!   mapped field for field onto the wire; unknown stays unknown.
 //! - SDD 4.7, D-SEC-03 (SRD PSA-02, PSA-06): `tokenRefresh` with the rotated token, scheduled from
 //!   the presented token's expiry by [`crate::auth::refresh_time`] (80 percent of the remaining
-//!   lifetime, at least 30 s before expiry), on each stream.
+//!   lifetime, at least 30 s before expiry), on each stream. The new expiry counts only once
+//!   Stargate accepted the refresh. A refused one is offered again every
+//!   [`RelayTiming::token_retry`] (5 s) until the presented token expires, unless Stargate
+//!   revoked the credential (it then ends the tunnel); one left unanswered ends the stream at
+//!   the liveness bound. The reason is logged, never the token.
 //! - SDD 3.7, D-DSC-05 (SRD DSC-05, OBS-11): `connectedStargates` from the tunnel client's
 //!   [`crate::client::ConnectedStargates`]; a change is announced on every stream.
 //! - SDD 3.8, D-API-05 (SRD PRL-01, PRL-03, DSC-04, DSC-07, DSC-11, DSC-12): the frames, every
 //!   `ack` read and matched to its frame (Stargate answers in order). After a
-//!   `not a member` rejection the stream announces again with the full state; other rejections
-//!   are counted ([`RelayStats`]) and logged, the first few per stream at `warn`.
+//!   `not a member` rejection the stream announces again with the full state. A refused
+//!   `poolHello` is retried on the stream with a jittered backoff from
+//!   [`RelayTiming::hello_retry_initial`] (1 s) to [`RelayTiming::hello_retry_max`] (30 s) when
+//!   the reason is transient (`send poolHello again`, a registration-stream migration, another
+//!   routing key still held by other replicas); a permanent one (identity, routing key not the
+//!   declared one, declaration, stale incarnation) is a configuration error: the stream stops
+//!   announcing until the declaration changes and keeps the tunnel up so in-flight requests
+//!   finish. [`RelayRole::status`] gives each Stargate replica's [`MemberState`] (`Joining`,
+//!   `Member`, `NotMember { reason }`, `Unresponsive`), so the embedder can keep the replica
+//!   unready while no Stargate counts it a member. Other rejections are counted
+//!   ([`RelayStats`]) and logged, the first few per stream at `warn`.
 //! - SDD 3.3, D-SG-21 (SRD RES-08, DSC-03, SVC-03): on `goAway` the tunnel drains (the client's
 //!   drain: new streams refused, in-flight ones finish) and the stream sends nothing more.
 //! - SDD 3.5, D-PXY-13 (SRD PXY-12, PRC-03): building a role starts nothing; each stream runs in
@@ -91,8 +109,22 @@
 //! - Design note (D-SEC-03): `tokenRefresh` is sent only when the provider returns a token that
 //!   expires later than the one the stream presented; a token without a known expiry is never
 //!   refreshed in band (projected service-account tokens always carry `exp`).
-//! - Design note (D-API-05): a stream that Stargate ends, or that fails, drains its tunnel so the
-//!   replica reconnects with a new control stream; a tunnel without one receives no requests.
+//! - Design note (D-API-05): a stream that Stargate ends, that fails, or whose Stargate stops
+//!   answering drains its tunnel so the replica reconnects with a new control stream; a tunnel
+//!   without one receives no requests. A refused hello does not: reconnecting cannot fix a
+//!   permanent refusal and would only repeat the handshake, so the stream stays, retrying
+//!   transient refusals itself. Stargate may still close it after its hello timeout; the
+//!   replica then redials with its backoff, which a connection that lived less than
+//!   `reset_after` does not reset.
+//! - Design note (D-PRL-03): the window (4) leaves room for the hello, the full state after it
+//!   and a `tokenRefresh` without waiting, and bounds what a slow Stargate works through to
+//!   frames that each carry current state. Hello, `withdraw` and `tokenRefresh` take window
+//!   slots like updates, ahead of them when several are due.
+//! - Design note (D-PRL-01): when a member's re-announcement (a declaration change) is refused,
+//!   Stargate keeps the announcement it accepted: the stream keeps publishing for those models
+//!   and the status stays `Member`; the refusal is logged at `warn` and counted.
+//! - Design note (D-DSC-03): a tunnel drained by `goAway` does not reset the reconnect backoff,
+//!   so the replica does not redial the departing Stargate replica at once.
 
 mod declaration;
 mod role;
@@ -103,9 +135,10 @@ mod tests;
 
 pub use declaration::{DEFAULT_POOL_DRAIN, PoolDeclaration};
 pub use role::{
-    LoadSource, RelayRole, RelayRoleBuilder, RelayStats, RelayTiming, RolePhase, SystemClock,
-    WallClock,
+    LoadSource, MemberState, RelayRole, RelayRoleBuilder, RelayStats, RelayStatusWatch,
+    RelayTiming, RolePhase, SystemClock, WallClock,
 };
+pub use session::MAX_UNANSWERED_FRAMES;
 
 /// Why the relay role refused its inputs.
 #[derive(Debug, thiserror::Error)]
