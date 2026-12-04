@@ -32,6 +32,14 @@ def test_native_binding_accepts_l2_args() -> None:
         ),
         L2Args,
     )
+    assert isinstance(
+        L2Args(
+            discovery_seed="https://stargate.l2.example",
+            pool_config="/pool.json",
+            tls_ca_path="/ca.pem",
+        ),
+        L2Args,
+    )
 
 
 @pytest.mark.parametrize(
@@ -41,6 +49,13 @@ def test_native_binding_accepts_l2_args() -> None:
         [
             "--l2-seed",
             "stargate:4433",
+            "--l2-pool-config",
+            "/pool.json",
+            "--l2-tls-insecure",
+        ],
+        [
+            "--l2-discovery-seed",
+            "http://127.0.0.1:50051",
             "--l2-pool-config",
             "/pool.json",
             "--l2-tls-insecure",

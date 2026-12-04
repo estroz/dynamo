@@ -4,8 +4,10 @@
 //! An in-process Stargate replica for the L2 tests (SDD 3.5, D-PXY-01, D-PXY-02; D-TST-02): a
 //! quinn server with a test certificate that answers handshake v2 and opens raw QUIC request
 //! streams with the released framing, as pool-link's own client tests do (nvcf
-//! `stargate/src/tunnel/reverse/handshake.rs`, `raw_quic.rs`). Shared by `l2_tunnel.rs` and
-//! `l2_entrypoint.rs`.
+//! `stargate/src/tunnel/reverse/handshake.rs`, `raw_quic.rs`). Shared by `l2_tunnel.rs`,
+//! `l2_entrypoint.rs` and `l2_discovery.rs`; the last also uses [`TestCa`], a private CA that
+//! signs every Stargate replica's certificate and the discovery seed's, as the L2 private CA does
+//! (D-SEC-02).
 
 use std::future::IntoFuture;
 use std::net::SocketAddr;
@@ -47,12 +49,27 @@ pub struct TestStargate {
 }
 
 impl TestStargate {
+    /// A replica with a self-signed certificate for [`SERVER_NAME`].
     pub fn start() -> Self {
         let certified = rcgen::generate_simple_self_signed(vec![SERVER_NAME.to_owned()]).unwrap();
         let cert = certified.cert.der().clone();
         let cert_pem = certified.cert.pem();
         let key =
             PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(certified.key_pair.serialize_der()));
+        Self::start_with(cert, key, cert_pem)
+    }
+
+    /// A replica with a certificate for [`SERVER_NAME`] issued by `ca`.
+    pub fn start_signed(ca: &TestCa) -> Self {
+        let issued = ca.issue(&[SERVER_NAME]);
+        Self::start_with(issued.cert, issued.key, issued.pem)
+    }
+
+    fn start_with(
+        cert: CertificateDer<'static>,
+        key: PrivateKeyDer<'static>,
+        cert_pem: String,
+    ) -> Self {
         let tls = rustls::ServerConfig::builder_with_provider(Arc::new(
             rustls::crypto::ring::default_provider(),
         ))
@@ -98,20 +115,105 @@ impl TestStargate {
     pub async fn accept(&self) -> quinn::Connection {
         let incoming = within(self.endpoint.accept()).await.unwrap();
         let connection = within(incoming.into_future()).await.unwrap();
-        let (mut send, mut recv) = within(connection.accept_bi()).await.unwrap();
-        let request = wire::read_handshake(&mut recv).await.unwrap();
-        assert_eq!(request.replica_id.as_deref(), Some(REPLICA_ID));
-        let ack = HandshakeAck {
-            accepted: true,
-            reason: String::new(),
-            protocol_version: PROTOCOL_VERSION,
-            stargate_id: Some("us-east/stargate-0".to_owned()),
-            lease_ms: 30_000,
-            heartbeat_ms: 1_000,
-        };
-        wire::write_handshake_ack(&mut send, &ack).await.unwrap();
-        send.finish().unwrap();
+        answer_handshake(&connection, "us-east/stargate-0").await;
         connection
+    }
+}
+
+/// Answers the tunnel's handshake on `connection` with a v2 ack naming `stargate_id`, after
+/// checking the replica ID the frontend presents.
+pub async fn answer_handshake(connection: &quinn::Connection, stargate_id: &str) {
+    let (mut send, mut recv) = within(connection.accept_bi()).await.unwrap();
+    let request = wire::read_handshake(&mut recv).await.unwrap();
+    assert_eq!(request.replica_id.as_deref(), Some(REPLICA_ID));
+    let ack = HandshakeAck {
+        accepted: true,
+        reason: String::new(),
+        protocol_version: PROTOCOL_VERSION,
+        stargate_id: Some(stargate_id.to_owned()),
+        lease_ms: 30_000,
+        heartbeat_ms: 1_000,
+    };
+    wire::write_handshake_ack(&mut send, &ack).await.unwrap();
+    send.finish().unwrap();
+}
+
+// ---------------------------------------------------------------------------------------------
+// The L2 private CA
+
+/// A certificate issued by [`TestCa`], with its key.
+pub struct Issued {
+    pub cert: CertificateDer<'static>,
+    pub key: PrivateKeyDer<'static>,
+    pub pem: String,
+}
+
+/// A private CA standing in for the L2 one (D-SEC-02): it signs the Stargate replicas' and the
+/// discovery seed's certificates, and its PEM is the frontend's `--l2-tls-ca-path` bundle.
+pub struct TestCa {
+    /// The CA certificate as PEM.
+    pub pem: String,
+    cert: rcgen::Certificate,
+    key: rcgen::KeyPair,
+}
+
+impl Default for TestCa {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TestCa {
+    pub fn new() -> Self {
+        let key = rcgen::KeyPair::generate().unwrap();
+        let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, "L2 test CA");
+        let cert = params.self_signed(&key).unwrap();
+        Self {
+            pem: cert.pem(),
+            cert,
+            key,
+        }
+    }
+
+    /// A leaf certificate for `names` (DNS names, or IP addresses).
+    pub fn issue(&self, names: &[&str]) -> Issued {
+        let key = rcgen::KeyPair::generate().unwrap();
+        let params = rcgen::CertificateParams::new(
+            names
+                .iter()
+                .map(|name| (*name).to_owned())
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        let cert = params.signed_by(&key, &self.cert, &self.key).unwrap();
+        Issued {
+            cert: cert.der().clone(),
+            key: PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der())),
+            pem: cert.pem(),
+        }
+    }
+
+    /// The tunnel client's trust in this CA.
+    pub fn trust(&self) -> TlsTrust {
+        TlsTrust::from_pem(self.pem.as_bytes()).unwrap()
+    }
+
+    /// [`TestStargate::client_config`]'s fast timings, trusting this CA.
+    pub fn client_config(&self) -> TunnelClientConfig {
+        let mut config = TunnelClientConfig::new(REPLICA_ID, self.trust());
+        config.backoff = BackoffConfig {
+            initial: Duration::from_millis(20),
+            max: Duration::from_millis(80),
+            reset_after: Duration::from_secs(60),
+        };
+        config.drain_timeout = Duration::from_secs(5);
+        config.close_linger = Duration::from_millis(50);
+        config.connect_timeout = Duration::from_secs(8);
+        config
     }
 }
 

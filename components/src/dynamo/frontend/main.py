@@ -567,10 +567,12 @@ async def async_main():
             await run_input(runtime, "grpc", engine)
         else:
             # L2 pool proxy (SDD 3.5, D-PXY-13): the parsed flags, passed
-            # explicitly; with no --l2-seed / --l2-pool-config nothing L2 starts.
+            # explicitly; with no --l2-pool-config / --l2-discovery-seed /
+            # --l2-seed nothing L2 starts.
             if config.l2_requested():
                 logger.info(
-                    "L2 pool proxy enabled: seed %s, pool config %s",
+                    "L2 pool proxy enabled: discovery seed %s, seed %s, pool config %s",
+                    config.l2_discovery_seed,
                     config.l2_seed,
                     config.l2_pool_config,
                 )

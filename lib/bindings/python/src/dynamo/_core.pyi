@@ -2495,10 +2495,12 @@ class FrontendResponse:
 class L2Args:
     """L2 pool proxy settings for ``run_input`` (HTTP input only).
 
-    The fields mirror the frontend's ``--l2-*`` flags. With neither ``seed`` nor
-    ``pool_config`` L2 stays off. Settings passed here win over the ``DYN_L2_*``
-    variables. Requesting L2 from a wheel built without the ``l2`` Cargo feature
-    raises ``ValueError`` in ``run_input``.
+    The fields mirror the frontend's ``--l2-*`` flags. With no ``discovery_seed``,
+    ``seed`` or ``pool_config`` L2 stays off. ``discovery_seed`` (the environment's
+    replica list) and ``seed`` (one Stargate replica) are mutually exclusive.
+    Settings passed here win over the ``DYN_L2_*`` variables. Requesting L2 from a
+    wheel built without the ``l2`` Cargo feature raises ``ValueError`` in
+    ``run_input``.
     """
 
     def __init__(
@@ -2510,6 +2512,7 @@ class L2Args:
         tls_ca_path: Optional[str] = None,
         tls_server_name: Optional[str] = None,
         tls_insecure: bool = False,
+        discovery_seed: Optional[str] = None,
     ) -> None: ...
 
 def run_input(

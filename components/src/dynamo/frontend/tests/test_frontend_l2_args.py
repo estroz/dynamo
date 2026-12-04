@@ -43,7 +43,16 @@ L2_ARGS = [
 ]
 
 
+DISCOVERY_ARGS = [
+    "--l2-discovery-seed",
+    "https://stargate.l2.example:443",
+    "--l2-pool-config",
+    "/etc/dynamo/l2/pool.json",
+]
+
+
 NO_L2 = {
+    "discovery_seed": None,
     "seed": None,
     "pool_config": None,
     "token_file": None,
@@ -77,6 +86,7 @@ def test_l2_cli_flags_become_binding_args() -> None:
     )
     assert config.l2_requested()
     assert config.l2_args() == {
+        "discovery_seed": None,
         "seed": "stargate.us-east.l2.example:4433",
         "pool_config": "/etc/dynamo/l2/pool.json",
         "token_file": "/var/run/secrets/stargate/token",
@@ -85,6 +95,47 @@ def test_l2_cli_flags_become_binding_args() -> None:
         "tls_server_name": "stargate-0.us-east.l2.example",
         "tls_insecure": False,
     }
+
+
+# D-DSC-02 (SRD DSC-02): the environment's replica list, one seed per environment.
+def test_l2_discovery_seed_becomes_a_binding_arg() -> None:
+    config = parse_frontend_config(
+        [*DISCOVERY_ARGS, "--l2-tls-ca-path", "/etc/dynamo/l2/ca.pem"]
+    )
+    assert config.l2_requested()
+    assert config.l2_args() == {
+        **NO_L2,
+        "discovery_seed": "https://stargate.l2.example:443",
+        "pool_config": "/etc/dynamo/l2/pool.json",
+        "tls_ca_path": "/etc/dynamo/l2/ca.pem",
+    }
+
+
+def test_l2_discovery_seed_environment_variable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("DYN_L2_DISCOVERY_SEED", "http://127.0.0.1:50051")
+    monkeypatch.setenv("DYN_L2_POOL_CONFIG", "/pool.json")
+    monkeypatch.setenv("DYN_L2_TLS_INSECURE", "1")
+    config = parse_frontend_config([])
+    assert config.l2_args()["discovery_seed"] == "http://127.0.0.1:50051"
+    assert config.l2_args()["seed"] is None
+
+
+def test_l2_discovery_seed_excludes_the_single_seed() -> None:
+    with pytest.raises(ValueError, match="mutually exclusive"):
+        parse_frontend_config(
+            [*DISCOVERY_ARGS, "--l2-seed", "stargate:4433", "--l2-tls-insecure"]
+        )
+    with pytest.raises(ValueError, match="applies to --l2-seed only"):
+        parse_frontend_config(
+            [
+                *DISCOVERY_ARGS,
+                "--l2-tls-insecure",
+                "--l2-tls-server-name",
+                "stargate-0.l2.example",
+            ]
+        )
 
 
 def test_l2_environment_variables_are_read(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -110,14 +161,21 @@ def test_cli_overrides_inherited_insecure_flag(
 
 
 @pytest.mark.parametrize(
-    "argv",
+    ("argv", "message"),
     [
-        ["--l2-seed", "stargate:4433", "--l2-tls-insecure"],
-        ["--l2-pool-config", "/pool.json", "--l2-tls-insecure"],
+        (["--l2-seed", "stargate:4433", "--l2-tls-insecure"], "needs --l2-pool-config"),
+        (
+            ["--l2-discovery-seed", "https://stargate", "--l2-tls-insecure"],
+            "needs --l2-pool-config",
+        ),
+        (
+            ["--l2-pool-config", "/pool.json", "--l2-tls-insecure"],
+            "needs --l2-discovery-seed or --l2-seed",
+        ),
     ],
 )
-def test_seed_and_pool_config_go_together(argv: list[str]) -> None:
-    with pytest.raises(ValueError, match="must be set together"):
+def test_a_seed_and_pool_config_go_together(argv: list[str], message: str) -> None:
+    with pytest.raises(ValueError, match=message):
         parse_frontend_config(argv)
 
 
@@ -131,9 +189,10 @@ def test_l2_trust_must_be_explicit() -> None:
 
 
 @pytest.mark.parametrize("mode", ["-i", "--kserve-grpc-server"])
-def test_l2_rejects_non_http_input(mode: str) -> None:
-    with pytest.raises(ValueError, match="--l2-seed.*HTTP frontend"):
-        parse_frontend_config([mode, *L2_ARGS, "--l2-tls-insecure"])
+@pytest.mark.parametrize("l2_args", [L2_ARGS, DISCOVERY_ARGS])
+def test_l2_rejects_non_http_input(mode: str, l2_args: list[str]) -> None:
+    with pytest.raises(ValueError, match="L2 pool proxy.*HTTP frontend"):
+        parse_frontend_config([mode, *l2_args, "--l2-tls-insecure"])
 
 
 # D-PXY-13: auxiliary flags alone do not turn L2 on (the Rust side ignores them with a
@@ -148,7 +207,8 @@ def test_auxiliary_flags_alone_keep_l2_off() -> None:
 # Blank values count as unset, as the Rust entrypoint reads them.
 def test_blank_l2_values_are_unset(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("DYN_L2_SEED", "   ")
+    monkeypatch.setenv("DYN_L2_DISCOVERY_SEED", "")
     config = parse_frontend_config([])
     assert not config.l2_requested()
-    with pytest.raises(ValueError, match="must be set together"):
+    with pytest.raises(ValueError, match="needs --l2-discovery-seed or --l2-seed"):
         parse_frontend_config(["--l2-pool-config", "/pool.json", "--l2-tls-insecure"])

@@ -33,9 +33,9 @@ jemalloc = ["dep:tikv-jemallocator"]
 custom-policy = ["dep:dynamo-worker-selection-policy-catalog"]
 media-ffmpeg = ["dynamo-llm/media-ffmpeg"]
 # L2 pool proxy in the frontend (SDD 3.5, D-PXY-13): on by default so one image serves both uses;
-# inert unless --l2-seed / --l2-pool-config are set. Links dynamo-pool-link (capnp, quinn); the
-# build needs the `capnp` schema compiler on PATH. `--no-default-features --features
-# custom-policy,jemalloc` builds without it.
+# inert unless --l2-pool-config with --l2-discovery-seed or --l2-seed is set. Links
+# dynamo-pool-link (capnp, quinn, and tonic 0.14 for the replica list); no schema compiler is
+# needed. `--no-default-features --features custom-policy,jemalloc` builds without it.
 l2 = ["dynamo-llm/l2"]
 kv-indexer = ["dep:clap", "dep:tracing-subscriber", "dynamo-kv-router/http", "dynamo-kv-router/ingest-zmq", "dynamo-kv-router/peer-recovery"]
 kv-indexer-metrics = ["kv-indexer", "dynamo-kv-router/metrics"]

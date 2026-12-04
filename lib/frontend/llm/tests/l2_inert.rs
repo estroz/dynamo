@@ -49,7 +49,8 @@ use serial_test::serial;
 use tokio_util::sync::CancellationToken;
 
 /// Every L2 variable (`dynamo_llm::l2::config::L2_ENV_VARS`, which exists only in `l2` builds).
-const L2_ENV_VARS: [&str; 7] = [
+const L2_ENV_VARS: [&str; 8] = [
+    "DYN_L2_DISCOVERY_SEED",
     "DYN_L2_SEED",
     "DYN_L2_POOL_CONFIG",
     "DYN_L2_TOKEN_FILE",
@@ -462,4 +463,46 @@ async fn configured_l2_is_visible_to_the_measurement() {
         tasks_before + 1
     );
     tunnel.stop().await;
+}
+
+// The same negative control with a discovery seed: one task, which follows the seed and runs the
+// tunnel set.
+#[cfg(feature = "l2")]
+#[tokio::test(flavor = "current_thread")]
+#[serial]
+async fn configured_discovery_is_visible_to_the_measurement() {
+    use dynamo_llm::l2::{L2StartOptions, start_discovery};
+    use dynamo_pool_link::client::{TlsTrust, TunnelClientConfig};
+    use dynamo_pool_link::control::PoolDeclaration;
+    use dynamo_pool_link::discovery::DiscoveryConfig;
+    use dynamo_pool_link::names::BackendKind;
+
+    let frontend = frontend();
+    let tasks_before = tokio::runtime::Handle::current()
+        .metrics()
+        .num_alive_tasks();
+    let tunnel = start_discovery(
+        &frontend.service,
+        // Nothing listens there; the follower keeps retrying until stopped.
+        DiscoveryConfig::new("http://127.0.0.1:9"),
+        TunnelClientConfig::new("pod-1", TlsTrust::InsecureSkipVerify),
+        PoolDeclaration::new(BackendKind::Dynamo, ["echo-model"]),
+        None,
+        L2StartOptions::new(CancellationToken::new()),
+    )
+    .unwrap();
+    assert_eq!(
+        tokio::runtime::Handle::current()
+            .metrics()
+            .num_alive_tasks(),
+        tasks_before + 1
+    );
+    tunnel.stop().await;
+}
+
+// The variables this file unsets are every variable the `l2` build reads.
+#[cfg(feature = "l2")]
+#[test]
+fn every_l2_variable_is_unset_here() {
+    assert_eq!(L2_ENV_VARS, dynamo_llm::l2::config::L2_ENV_VARS);
 }

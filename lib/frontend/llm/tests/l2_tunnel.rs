@@ -38,7 +38,7 @@ use dynamo_pool_link::refusal::RefusalScope;
 use dynamo_pool_link::wire::{self, RecvBodyFrame};
 use l2_frontend::{
     DEADLINE_MODEL, ECHO_MODEL, Frontend, NOT_FOUND_MODEL, OVERLOADED_MODEL, SILENT_MODEL, Seen,
-    UNAVAILABLE_MODEL, frontend, within,
+    UNAVAILABLE_MODEL, frontend, get, within,
 };
 use l2_stargate::{
     ControlPeer, TestStargate, assert_draining_refusal, assert_no_internal_headers, chat,
@@ -72,7 +72,7 @@ fn options(shutdown: &CancellationToken) -> L2StartOptions {
 
 /// Waits until the tunnel reports itself connected.
 async fn wait_connected(tunnel: &L2Tunnel) {
-    let mut status = tunnel.status();
+    let mut status = tunnel.replica_status().unwrap();
     within(status.wait_for(|status| matches!(status, ReplicaStatus::Connected(_))))
         .await
         .unwrap();
@@ -413,7 +413,7 @@ async fn shutdown_drains_the_tunnel() {
 
     // SIGTERM: the runtime cancels the token the tunnel watches.
     shutdown.cancel();
-    let mut status = tunnel.status();
+    let mut status = tunnel.replica_status().unwrap();
     tokio::time::sleep(Duration::from_millis(50)).await;
     let refused = chat(&connection, "req-new", ECHO_MODEL, &[], true).await;
     assert_draining_refusal(&refused, "req-new");
@@ -572,7 +572,10 @@ async fn tunnel_waits_for_the_first_discovery_sync() {
     // Held: no connection, the tunnel still idle.
     let early = tokio::time::timeout(Duration::from_millis(300), stargate.endpoint.accept()).await;
     assert!(early.is_err(), "the tunnel dialed before the first sync");
-    assert_eq!(*tunnel.status().borrow(), ReplicaStatus::Idle);
+    assert_eq!(
+        *tunnel.replica_status().unwrap().borrow(),
+        ReplicaStatus::Idle
+    );
 
     synced.send_replace(true);
     let connection = stargate.accept().await;
@@ -748,27 +751,6 @@ async fn request_body_reset_mid_upload_never_reaches_the_engine() {
 // The relay role on the control stream
 
 /// A GET through the frontend's router (the HTTP listener's routes, in process).
-async fn get(frontend: &Frontend, path: &str) -> (u16, String) {
-    use tower::ServiceExt as _;
-    let request = axum::http::Request::builder()
-        .uri(path)
-        .body(axum::body::Body::empty())
-        .unwrap();
-    let response = frontend
-        .service
-        .router()
-        .with_state(())
-        .oneshot(request)
-        .await
-        .unwrap();
-    let status = response.status().as_u16();
-    let body = http_body_util::BodyExt::collect(response.into_body())
-        .await
-        .unwrap()
-        .to_bytes();
-    (status, String::from_utf8(body.to_vec()).unwrap())
-}
-
 // D-PRL-01 (SRD PRL-01, DSC-04), D-PXY-05 (SRD PXY-08, MDL-02): the replica joins with its
 // declaration and its load; `/health` is ready only once Stargate counts it a member, and the
 // membership and the role's counters are metrics.
@@ -851,10 +833,18 @@ async fn join_member_then_ready() {
         Some(dynamo_pool_link::state::ModelStatus::Inactive)
     );
 
-    // Metrics with bounded labels.
+    // Metrics with bounded labels; the discovery series only with a discovery seed.
     let (_, metrics) = get(&frontend, "/metrics").await;
     assert!(
         metrics.contains("dynamo_frontend_l2_stargate_replicas{state=\"member\"} 1"),
+        "{metrics}"
+    );
+    assert!(
+        metrics.contains("dynamo_frontend_l2_tunnels{state=\"connected\"} 1"),
+        "{metrics}"
+    );
+    assert!(
+        !metrics.contains("dynamo_frontend_l2_discovery"),
         "{metrics}"
     );
     assert!(
@@ -928,7 +918,7 @@ async fn shutdown_reports_draining_before_closing() {
         )),
         "a replica's shutdown must not withdraw the pool"
     );
-    let mut status = tunnel.status();
+    let mut status = tunnel.replica_status().unwrap();
     within(status.wait_for(|status| *status == ReplicaStatus::Stopped))
         .await
         .unwrap();
@@ -999,7 +989,7 @@ async fn declaration_file_changes_are_announced_and_deletion_withdraws() {
             })
         })
         .await;
-    let mut status = tunnel.status();
+    let mut status = tunnel.replica_status().unwrap();
     within(status.wait_for(|status| *status == ReplicaStatus::Stopped))
         .await
         .unwrap();

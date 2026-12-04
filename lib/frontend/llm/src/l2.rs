@@ -4,27 +4,30 @@
 //! The Dynamo frontend as an L2 pool proxy (built with the `l2` feature).
 //!
 //! In an L2 deployment Stargate, the L2 router, sends requests to pools over QUIC tunnels that the
-//! pools open (SRD PXY-01). In a Dynamo pool the frontend is the pool proxy: it dials Stargate with
-//! pool-link's tunnel client, serves each tunnel request through its own HTTP router, refuses
-//! with pool-link's refusal format, and runs pool-link's relay role on each tunnel's control
-//! stream: it announces the pool declaration and publishes its load from its own accounting.
+//! pools open (SRD PXY-01). In a Dynamo pool the frontend is the pool proxy: it follows the
+//! environment's Stargate replica list with pool-link's discovery follower and dials every listed
+//! replica with pool-link's tunnel client, serves each tunnel request through its own HTTP
+//! router, refuses with pool-link's refusal format, and runs pool-link's relay role on each
+//! tunnel's control stream: it announces the pool declaration and publishes its load from its
+//! own accounting.
 //!
 //! | Module | SDD items | Purpose |
 //! |---|---|---|
-//! | [`config`] | 3.5 D-PXY-13; 3.6 D-PRL-01, D-PRL-06; 4.7 D-SEC-02, D-SEC-03 | `--l2-*` settings (explicit, or `DYN_L2_*`) and the pool declaration file |
+//! | [`config`] | 3.5 D-PXY-13; 3.6 D-PRL-01, D-PRL-06; 3.7 D-DSC-02; 4.7 D-SEC-02, D-SEC-03 | `--l2-*` settings (explicit, or `DYN_L2_*`) and the pool declaration file |
 //! | [`crate::http::service::l2_tunnel`] | 3.5 D-PXY-02, D-PXY-03, D-PXY-06, D-PXY-07, D-PXY-08, D-PXY-12; 3.1 D-API-10 | The tunnel handler: the frontend's router as a tower service, header policy, refusals |
 //! | [`load`] | 3.6 D-PRL-01, D-PRL-05, D-PRL-08; 3.5 D-PXY-04, D-PXY-05 | The relay load source: one `PoolShare` per declared model from `frontend_load` |
-//! | [`start`] | 3.5 D-PXY-01, D-PXY-05, D-PXY-06, D-PXY-13; 3.6 D-PRL-01..03, D-PRL-06 | The tunnel and its relay role: start, membership readiness, load triggers, declaration watch, draining report and drain |
-//! | [`metrics`] | 4.6; 3.6 D-PRL-01..03 | The relay role's counters and membership as Prometheus metrics |
+//! | [`start`] | 3.5 D-PXY-01, D-PXY-05, D-PXY-06, D-PXY-13; 3.6 D-PRL-01..03, D-PRL-06; 3.7 D-DSC-03, D-DSC-05 | The replica-list follower, the tunnels and their relay role: start, membership readiness, load triggers, declaration watch, draining report and drain |
+//! | [`metrics`] | 4.6; 3.6 D-PRL-01..03; 3.7 D-DSC-03, D-DSC-04 | The relay role's counters and membership, the tunnels and the follower as Prometheus metrics |
 //!
 //! SRD requirements: PXY-01 to PXY-05, PXY-07 to PXY-09, PXY-12, PXY-14, PRL-01 to PRL-03,
-//! PRL-07, PRL-09, DSC-11, BKD-01 to BKD-03, BKD-08, PRC-03.
+//! PRL-05, PRL-07, PRL-09, DSC-02, DSC-05, DSC-09, DSC-11, BKD-01 to BKD-03, BKD-08, PRC-03.
 //!
 //! # Inert outside L2 (SDD 3.5, D-PXY-13; SRD PXY-12, PRC-03)
 //!
 //! - Without the `l2` feature none of this is compiled and `dynamo-pool-link` is not linked.
-//! - With it, nothing starts unless `--l2-seed` / `--l2-pool-config` (`DYN_L2_SEED`,
-//!   `DYN_L2_POOL_CONFIG`) are set: [`L2Settings::resolve_off_runtime`] returns `None` without
+//! - With it, nothing starts unless `--l2-pool-config` with `--l2-discovery-seed` or `--l2-seed`
+//!   (`DYN_L2_POOL_CONFIG`, `DYN_L2_DISCOVERY_SEED`, `DYN_L2_SEED`) is set:
+//!   [`L2Settings::resolve_off_runtime`] returns `None` without
 //!   reading a file or spawning a task, and the HTTP entrypoint then binds and serves exactly as
 //!   without the feature: no connection, task, socket or graceful-task guard. The tests
 //!   `tests/l2_inert.rs` (both builds, against a golden file) and `tests/l2_entrypoint.rs` check
@@ -42,10 +45,11 @@
 //!   names, and, in the HTTP entrypoint, a `()` placeholder where `l2` builds pass the L2
 //!   settings and an unused model-update notifier.
 //!
-//! # Deviations from the SDD in this slice
+//! # Single replica
 //!
-//! - D-PXY-01 has the proxy dial every Stargate replica in the discovered set. This slice dials
-//!   one seed replica; following the discovered set (D-DSC-03) is a later slice.
+//! D-PXY-01 has the proxy dial every Stargate replica in the discovered set, which
+//! `--l2-discovery-seed` does. `--l2-seed` dials one replica without the list; it stays for tests
+//! and single-replica setups, and the two are mutually exclusive.
 
 pub mod config;
 pub mod load;
@@ -53,8 +57,9 @@ pub mod metrics;
 pub mod start;
 
 pub use crate::http::service::l2_tunnel::{DeclaredModels, FrontendTunnelHandler};
-pub use config::{L2Config, L2ConfigError, L2Settings};
+pub use config::{L2Config, L2ConfigError, L2Settings, L2Target};
 pub use load::{FrontendLoadSource, LoadSource};
 pub use start::{
-    DEFAULT_INITIAL_SYNC_HOLD, L2StartOptions, L2Tunnel, MEMBERSHIP_CONDITION, start, start_tunnel,
+    DEFAULT_INITIAL_SYNC_HOLD, L2Links, L2StartOptions, L2Tunnel, MEMBERSHIP_CONDITION, start,
+    start_discovery, start_tunnel,
 };

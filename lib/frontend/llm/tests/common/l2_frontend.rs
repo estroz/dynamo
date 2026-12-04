@@ -51,6 +51,28 @@ pub async fn within<T>(future: impl Future<Output = T>) -> T {
         .expect("test step timed out")
 }
 
+/// A GET on the frontend's router, in process: its status and body.
+pub async fn get(frontend: &Frontend, path: &str) -> (u16, String) {
+    use tower::ServiceExt as _;
+    let request = axum::http::Request::builder()
+        .uri(path)
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let response = frontend
+        .service
+        .router()
+        .with_state(())
+        .oneshot(request)
+        .await
+        .unwrap();
+    let status = response.status().as_u16();
+    let body = http_body_util::BodyExt::collect(response.into_body())
+        .await
+        .unwrap()
+        .to_bytes();
+    (status, String::from_utf8(body.to_vec()).unwrap())
+}
+
 // ---------------------------------------------------------------------------------------------
 // Engines
 

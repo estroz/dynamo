@@ -270,12 +270,15 @@ Registered on every frontend and populated only when LoRA serving is enabled wit
 
 ### L2 Pool Proxy
 
-Registered only when the frontend runs as an L2 pool proxy (`--l2-seed` and `--l2-pool-config`), and read from its relay role at scrape time. Both series sets exist, at zero, from the start. Labels have a fixed set of values; no series carries a Stargate replica or a model.
+Registered only when the frontend runs as an L2 pool proxy (`--l2-pool-config` with `--l2-discovery-seed` or `--l2-seed`), and read from its relay role, its tunnels and its replica-list follower at scrape time. Every series exists, at zero, from the start; the `l2_discovery_*` series only with `--l2-discovery-seed`. Labels have a fixed set of values; no series carries a Stargate replica, a region or a model.
 
 | Metric | Type | Labels | Description | Status |
 |---|---|---|---|---|
 | `dynamo_frontend_l2_relay_events_total` | counter | `event` | Relay-role control-stream events since start. `event` is `session` (control streams opened), `hello`, `state_update`, `heartbeat`, `token_refresh` or `withdraw` (frames sent), `rejection` (frames Stargate refused), `reannouncement`, `hello_retry`, `unresponsive` (streams ended because Stargate stopped answering) or `go_away` (drain notices received). | Experimental |
 | `dynamo_frontend_l2_stargate_replicas` | gauge | `state` | Stargate replicas by what they make of this replica: `joining`, `member`, `not_member` or `unresponsive`. While `member` is 0, Stargate routes nothing here and `/health` reports not ready (`waiting_for: l2_membership`). | Experimental |
+| `dynamo_frontend_l2_tunnels` | gauge | `state` | Tunnels to Stargate replicas by state: `idle`, `connecting`, `connected`, `retrying` or `stopped` (a running tunnel), `stopping` (draining: the replica left the list, turned draining or moved), `gone_away` (Stargate sent `goAway`; the list decides when to dial again) or `not_dialed` (listed but draining, or without an address). With `--l2-seed`, the one tunnel. | Experimental |
+| `dynamo_frontend_l2_discovery_status` | gauge | `status` | 1 for where the replica-list follower stands, 0 for the rest: `idle`, `connecting`, `live`, `unavailable` (the seed cannot be read; the last list and every tunnel stay), `refused` (Stargate refused this pool: a configuration error) or `stopped`. | Experimental |
+| `dynamo_frontend_l2_discovery_listed_replicas` | gauge | — | Stargate replicas in the followed replica list. | Experimental |
 
 ### Async Runtime and Request Plane
 

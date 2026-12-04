@@ -2872,6 +2872,7 @@ dependencies = [
  "dynamo-metrics",
  "http 1.4.2",
  "httpdate",
+ "prost 0.14.4",
  "quinn",
  "rustls",
  "serde",
@@ -2879,6 +2880,8 @@ dependencies = [
  "thiserror 2.0.18",
  "tokio",
  "tokio-util",
+ "tonic 0.14.6",
+ "tonic-prost",
  "tracing",
  "xxhash-rust",
 ]

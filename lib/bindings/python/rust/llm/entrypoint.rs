@@ -738,7 +738,7 @@ pub(crate) struct EngineConfig {
 
 // D-PXY-13 (SRD PXY-12, PRC-03): the frontend's parsed L2 pool proxy settings, passed to the Rust
 // HTTP entrypoint explicitly (the frontend's configuration boundary: no round trip through
-// os.environ). With neither a seed nor a pool config, L2 stays off.
+// os.environ). With no seed (discovery or single replica) and no pool config, L2 stays off.
 /// L2 pool proxy settings for `run_input` (HTTP input only); the fields mirror the frontend's
 /// `--l2-*` flags. Settings passed here win over the `DYN_L2_*` variables, which only a Rust
 /// entrypoint started without them reads.
@@ -754,13 +754,14 @@ pub(crate) struct L2Args {
     tls_ca_path: Option<PathBuf>,
     tls_server_name: Option<String>,
     tls_insecure: bool,
+    discovery_seed: Option<String>,
 }
 
 #[pymethods]
 impl L2Args {
     #[allow(clippy::too_many_arguments)]
     #[new]
-    #[pyo3(signature = (seed=None, pool_config=None, token_file=None, replica_id=None, tls_ca_path=None, tls_server_name=None, tls_insecure=false))]
+    #[pyo3(signature = (seed=None, pool_config=None, token_file=None, replica_id=None, tls_ca_path=None, tls_server_name=None, tls_insecure=false, discovery_seed=None))]
     fn new(
         seed: Option<String>,
         pool_config: Option<PathBuf>,
@@ -769,6 +770,7 @@ impl L2Args {
         tls_ca_path: Option<PathBuf>,
         tls_server_name: Option<String>,
         tls_insecure: bool,
+        discovery_seed: Option<String>,
     ) -> Self {
         Self {
             seed,
@@ -778,20 +780,24 @@ impl L2Args {
             tls_ca_path,
             tls_server_name,
             tls_insecure,
+            discovery_seed,
         }
     }
 }
 
 impl L2Args {
-    /// Whether these settings turn L2 on: a non-blank seed or pool config.
+    /// Whether these settings turn L2 on: a non-blank seed (either kind) or pool config.
     fn is_requested(&self) -> bool {
         let set = |value: Option<&str>| value.is_some_and(|value| !value.trim().is_empty());
-        set(self.seed.as_deref()) || set(self.pool_config.as_deref().and_then(|path| path.to_str()))
+        set(self.discovery_seed.as_deref())
+            || set(self.seed.as_deref())
+            || set(self.pool_config.as_deref().and_then(|path| path.to_str()))
     }
 
     #[cfg(feature = "l2")]
     fn settings(&self) -> dynamo_llm::l2::L2Settings {
         dynamo_llm::l2::L2Settings {
+            discovery_seed: self.discovery_seed.clone(),
             seed: self.seed.clone(),
             pool_config: self.pool_config.clone(),
             token_file: self.token_file.clone(),
@@ -1093,7 +1099,8 @@ pub fn run_input<'p>(
     if l2.as_ref().is_some_and(L2Args::is_requested) {
         if !matches!(input_enum, Input::Http) {
             return Err(PyValueError::new_err(
-                "the L2 pool proxy (l2 seed and pool config) needs the HTTP input",
+                "the L2 pool proxy (l2 seed or discovery seed, and pool config) needs the HTTP \
+                 input",
             ));
         }
         if !cfg!(feature = "l2") {

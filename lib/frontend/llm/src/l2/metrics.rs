@@ -1,26 +1,36 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! The relay role's counters and membership as Prometheus metrics (SDD 4.6, observability of
-//! SDD 3.6, D-PRL-01..03, D-DSC-05; SDD 3.5, D-PXY-05).
+//! The relay role's counters and membership, the tunnels and the replica-list follower as
+//! Prometheus metrics (SDD 4.6, observability of SDD 3.6, D-PRL-01..03; SDD 3.7, D-DSC-03,
+//! D-DSC-04, D-DSC-05; SDD 3.5, D-PXY-05).
 //!
-//! Registered into the HTTP service's registry when the L2 tunnel starts, so a frontend without
-//! L2 exposes none of them (D-PXY-13). Labels are bounded: `event` takes the eleven
-//! `RelayStats` fields, `state` the four `MemberState` kinds; no series carries a Stargate ID or
-//! a model.
+//! Registered into the HTTP service's registry when the L2 tunnels start, so a frontend without
+//! L2 exposes none of them (D-PXY-13); the discovery series only with a discovery seed. Labels
+//! are bounded: `event` takes the eleven `RelayStats` fields, the `state` of
+//! `l2_stargate_replicas` the four `MemberState` kinds, the `state` of `l2_tunnels` the eight
+//! tunnel states, `status` the six `DiscoveryStatus` kinds; no series carries a Stargate ID, a
+//! region or a model.
 //!
 //! | Metric | Type | Labels | Meaning |
 //! |---|---|---|---|
 //! | `dynamo_frontend_l2_relay_events_total` | counter | `event` | Relay-role events since start (`RelayRole::stats`) |
 //! | `dynamo_frontend_l2_stargate_replicas` | gauge | `state` | Stargate replicas by what they make of this replica (`RelayRole::status`) |
+//! | `dynamo_frontend_l2_tunnels` | gauge | `state` | Tunnels by state (`TunnelSet::status`; with `--l2-seed`, the one tunnel's status) |
+//! | `dynamo_frontend_l2_discovery_status` | gauge | `status` | 1 for where the follower stands (`Discovery::status`), 0 for the rest |
+//! | `dynamo_frontend_l2_discovery_listed_replicas` | gauge | none | Replicas in the followed list (`Discovery::list`) |
 //!
-//! Both are read from the role at scrape time; nothing is updated on the request path.
+//! All are read at scrape time; nothing is updated on the request path.
 
 use dynamo_metrics::prometheus_names::{frontend_service, labels, name_prefix};
+use dynamo_pool_link::client::ReplicaStatus;
 use dynamo_pool_link::control::{MemberState, RelayRole, RelayStats};
+use dynamo_pool_link::discovery::{DiscoveryStatus, TunnelState};
 use prometheus::core::{Collector, Desc};
 use prometheus::proto::MetricFamily;
-use prometheus::{IntCounterVec, IntGaugeVec, Opts, Registry};
+use prometheus::{IntCounterVec, IntGauge, IntGaugeVec, Opts, Registry};
+
+use super::start::L2Links;
 
 /// The `event` label values, one per `RelayStats` field.
 pub const RELAY_EVENTS: [&str; 11] = [
@@ -39,6 +49,29 @@ pub const RELAY_EVENTS: [&str; 11] = [
 
 /// The `state` label values, one per `MemberState` kind.
 pub const MEMBER_STATES: [&str; 4] = ["joining", "member", "not_member", "unresponsive"];
+
+/// The `state` label values of the tunnels: the `ReplicaStatus` kinds of a running tunnel, then
+/// the other `TunnelState` kinds.
+pub const TUNNEL_STATES: [&str; 8] = [
+    "idle",
+    "connecting",
+    "connected",
+    "retrying",
+    "stopped",
+    "stopping",
+    "gone_away",
+    "not_dialed",
+];
+
+/// The `status` label values, one per `DiscoveryStatus` kind.
+pub const DISCOVERY_STATUSES: [&str; 6] = [
+    "idle",
+    "connecting",
+    "live",
+    "unavailable",
+    "refused",
+    "stopped",
+];
 
 fn event_counts(stats: &RelayStats) -> [u64; 11] {
     [
@@ -65,12 +98,54 @@ fn state_label(state: &MemberState) -> &'static str {
     }
 }
 
-// D-PRL-01 (SRD PRL-01), D-PXY-05 (SRD PXY-08): the role's state, observable.
-/// Prometheus collector reading a [`RelayRole`] at scrape time.
+fn tunnel_label(state: &TunnelState) -> &'static str {
+    match state {
+        TunnelState::Running(ReplicaStatus::Idle) => "idle",
+        TunnelState::Running(ReplicaStatus::Connecting { .. }) => "connecting",
+        TunnelState::Running(ReplicaStatus::Connected(_)) => "connected",
+        TunnelState::Running(ReplicaStatus::Retrying { .. }) => "retrying",
+        TunnelState::Running(ReplicaStatus::Stopped) => "stopped",
+        TunnelState::Stopping => "stopping",
+        TunnelState::GoneAway => "gone_away",
+        TunnelState::NotDialed { .. } => "not_dialed",
+    }
+}
+
+fn discovery_label(status: &DiscoveryStatus) -> &'static str {
+    match status {
+        DiscoveryStatus::Idle => "idle",
+        DiscoveryStatus::Connecting { .. } => "connecting",
+        DiscoveryStatus::Live { .. } => "live",
+        DiscoveryStatus::Unavailable { .. } => "unavailable",
+        DiscoveryStatus::Refused { .. } => "refused",
+        DiscoveryStatus::Stopped => "stopped",
+    }
+}
+
+fn metric_name(name: &str) -> String {
+    format!("{}_{}", name_prefix::FRONTEND, name)
+}
+
+fn gauge_count(count: usize) -> i64 {
+    i64::try_from(count).unwrap_or(i64::MAX)
+}
+
+/// The follower's series, present only with a discovery seed.
+struct DiscoveryMetrics {
+    status: IntGaugeVec,
+    listed: IntGauge,
+}
+
+// D-PRL-01 (SRD PRL-01), D-PXY-05 (SRD PXY-08), D-DSC-03 (SRD PRL-05), D-DSC-04 (SRD DSC-09):
+// the role's, the tunnels' and the follower's state, observable.
+/// Prometheus collector reading a [`RelayRole`] and the [`L2Links`] at scrape time.
 pub struct RelayMetrics {
     role: RelayRole,
+    links: L2Links,
     events: IntCounterVec,
     replicas: IntGaugeVec,
+    tunnels: IntGaugeVec,
+    discovery: Option<DiscoveryMetrics>,
 }
 
 impl std::fmt::Debug for RelayMetrics {
@@ -80,29 +155,29 @@ impl std::fmt::Debug for RelayMetrics {
 }
 
 impl RelayMetrics {
-    /// A collector for `role`; every series exists, at zero, from the start.
-    pub fn new(role: RelayRole) -> prometheus::Result<Self> {
+    /// A collector for `role` and `links`; every series exists, at zero, from the start (the
+    /// discovery series only when `links` follows a replica list).
+    pub fn new(role: RelayRole, links: L2Links) -> prometheus::Result<Self> {
         let events = IntCounterVec::new(
             Opts::new(
-                format!(
-                    "{}_{}",
-                    name_prefix::FRONTEND,
-                    frontend_service::L2_RELAY_EVENTS_TOTAL
-                ),
+                metric_name(frontend_service::L2_RELAY_EVENTS_TOTAL),
                 "L2 relay-role control-stream events since start",
             ),
             &[labels::L2_EVENT],
         )?;
         let replicas = IntGaugeVec::new(
             Opts::new(
-                format!(
-                    "{}_{}",
-                    name_prefix::FRONTEND,
-                    frontend_service::L2_STARGATE_REPLICAS
-                ),
+                metric_name(frontend_service::L2_STARGATE_REPLICAS),
                 "Stargate replicas by what they make of this L2 pool proxy replica",
             ),
             &[labels::L2_MEMBER_STATE],
+        )?;
+        let tunnels = IntGaugeVec::new(
+            Opts::new(
+                metric_name(frontend_service::L2_TUNNELS),
+                "L2 tunnels to Stargate replicas by state",
+            ),
+            &[labels::L2_TUNNEL_STATE],
         )?;
         for event in RELAY_EVENTS {
             events.with_label_values(&[event]);
@@ -110,16 +185,46 @@ impl RelayMetrics {
         for state in MEMBER_STATES {
             replicas.with_label_values(&[state]);
         }
+        for state in TUNNEL_STATES {
+            tunnels.with_label_values(&[state]);
+        }
+        let discovery = match links.discovery() {
+            None => None,
+            Some(_) => {
+                let status = IntGaugeVec::new(
+                    Opts::new(
+                        metric_name(frontend_service::L2_DISCOVERY_STATUS),
+                        "Where the L2 replica-list follower stands: 1 for the current status",
+                    ),
+                    &[labels::L2_DISCOVERY_STATUS],
+                )?;
+                for value in DISCOVERY_STATUSES {
+                    status.with_label_values(&[value]);
+                }
+                let listed = IntGauge::new(
+                    metric_name(frontend_service::L2_DISCOVERY_LISTED_REPLICAS),
+                    "Stargate replicas in the followed L2 replica list",
+                )?;
+                Some(DiscoveryMetrics { status, listed })
+            }
+        };
         Ok(Self {
             role,
+            links,
             events,
             replicas,
+            tunnels,
+            discovery,
         })
     }
 
-    /// Registers a collector for `role` into `registry`.
-    pub fn register(registry: &Registry, role: RelayRole) -> prometheus::Result<()> {
-        registry.register(Box::new(Self::new(role)?))
+    /// Registers a collector for `role` and `links` into `registry`.
+    pub fn register(
+        registry: &Registry,
+        role: RelayRole,
+        links: L2Links,
+    ) -> prometheus::Result<()> {
+        registry.register(Box::new(Self::new(role, links)?))
     }
 
     fn refresh(&self) {
@@ -139,7 +244,27 @@ impl RelayMetrics {
                 .count();
             self.replicas
                 .with_label_values(&[state])
-                .set(i64::try_from(count).unwrap_or(i64::MAX));
+                .set(gauge_count(count));
+        }
+        let tunnels = self.links.tunnels();
+        for state in TUNNEL_STATES {
+            let count = tunnels
+                .values()
+                .filter(|tunnel| tunnel_label(tunnel) == state)
+                .count();
+            self.tunnels
+                .with_label_values(&[state])
+                .set(gauge_count(count));
+        }
+        if let (Some(metrics), Some(discovery)) = (&self.discovery, self.links.discovery()) {
+            let current = discovery_label(&discovery.status());
+            for value in DISCOVERY_STATUSES {
+                metrics
+                    .status
+                    .with_label_values(&[value])
+                    .set(i64::from(value == current));
+            }
+            metrics.listed.set(gauge_count(discovery.list().len()));
         }
     }
 }
@@ -148,6 +273,11 @@ impl Collector for RelayMetrics {
     fn desc(&self) -> Vec<&Desc> {
         let mut descs = self.events.desc();
         descs.extend(self.replicas.desc());
+        descs.extend(self.tunnels.desc());
+        if let Some(discovery) = &self.discovery {
+            descs.extend(discovery.status.desc());
+            descs.extend(discovery.listed.desc());
+        }
         descs
     }
 
@@ -155,6 +285,11 @@ impl Collector for RelayMetrics {
         self.refresh();
         let mut families = self.events.collect();
         families.extend(self.replicas.collect());
+        families.extend(self.tunnels.collect());
+        if let Some(discovery) = &self.discovery {
+            families.extend(discovery.status.collect());
+            families.extend(discovery.listed.collect());
+        }
         families
     }
 }

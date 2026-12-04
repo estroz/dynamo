@@ -145,6 +145,15 @@ class frontend_service:
     # L2 pool proxy: Stargate replicas by what they make of this replica, by `state` (gauge;
     # registered only when the frontend is configured as an L2 pool proxy)
     L2_STARGATE_REPLICAS = "l2_stargate_replicas"
+    # L2 pool proxy: tunnels to Stargate replicas by `state` (gauge; registered only when the
+    # frontend is configured as an L2 pool proxy)
+    L2_TUNNELS = "l2_tunnels"
+    # L2 pool proxy: where the replica-list follower stands, one series per `status`, 1 for the
+    # current one (gauge; registered only with an L2 discovery seed)
+    L2_DISCOVERY_STATUS = "l2_discovery_status"
+    # L2 pool proxy: Stargate replicas in the followed replica list (gauge; registered only
+    # with an L2 discovery seed)
+    L2_DISCOVERY_LISTED_REPLICAS = "l2_discovery_listed_replicas"
     # Raw cached prefix tokens on the best eligible worker at selection (per routing attempt)
     KV_BEST_ELIGIBLE_CACHED_PREFIX_TOKENS_TOTAL = (
         "kv_best_eligible_cached_prefix_tokens_total"
@@ -407,6 +416,12 @@ class labels:
     # Label for what a Stargate replica makes of this L2 pool proxy replica: `joining`,
     # `member`, `not_member` or `unresponsive`.
     L2_MEMBER_STATE = "state"
+    # Label for what an L2 pool proxy does about one Stargate replica's tunnel: `idle`,
+    # `connecting`, `connected`, `retrying`, `stopped`, `stopping`, `gone_away` or `not_dialed`.
+    L2_TUNNEL_STATE = "state"
+    # Label for where an L2 pool proxy's replica-list follower stands: `idle`, `connecting`,
+    # `live`, `unavailable`, `refused` or `stopped`.
+    L2_DISCOVERY_STATUS = "status"
 
 
 class lifecycle:
