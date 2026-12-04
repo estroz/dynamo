@@ -102,9 +102,9 @@
 //!   ends it, never stopped early: today's Stargate reads a response head only if its body upload
 //!   has not failed first.
 //! - The draining refusal uses the released refusal headers (`x-stargate-retryable: true` and a
-//!   reason, 503). Today's Stargate retries it on another cluster, skipping the draining
-//!   replica's whole cluster; it will retry a same-cluster sibling instead once Stargate maps
-//!   `draining` that way (see `crate::refusal::RETRY_REASON_DRAINING`).
+//!   reason, 503). Stargate retries it on a sibling replica of the same pool first, and on
+//!   another pool only when the pool has no untried replica left (see
+//!   `crate::refusal::RETRY_REASON_DRAINING`).
 //! - Raw QUIC offers no ALPN, as released Stargates require.
 //! - Handshake v2 against a released (v1) Stargate: the v2 fields use new ordinals, so a v1
 //!   reader (the generated code of the released `quic.capnp`) reads `inferenceServerId` and
@@ -134,14 +134,13 @@
 //!   the migration window, not of the wire format.
 //! - Design note (D-PXY-06, D-SG-04): until the control stream reports draining, nothing tells
 //!   Stargate that a replica drains, so it keeps opening streams on the tunnel. Each gets the
-//!   `draining` refusal and is retried elsewhere at the cost of one round trip (today on another
-//!   cluster, which fails the request when only one cluster serves; this changes on the Stargate
-//!   side). A stream that
-//!   failed instead (a reset, or a connection closed under it) would not be retried by today's
-//!   Stargate once it sent the body: it treats the failure as an ambiguous delivery (nvcf
-//!   `http_proxy/retry.rs`), although a pool-side reset before the head means the engine never
-//!   saw the request. The SDD's D-SG-04 should say Stargate changes that classification; until
-//!   then pool proxies must refuse with a response, never with a reset.
+//!   `draining` refusal and is retried elsewhere at the cost of one round trip (on a sibling
+//!   replica of the same pool first, so one serving pool with another replica still serves it).
+//!   A stream that failed instead (a reset, or a connection closed under it) would not be
+//!   retried by today's Stargate once it sent the body: it treats the failure as an ambiguous
+//!   delivery (nvcf `http_proxy/retry.rs`), although a pool-side reset before the head means the
+//!   engine never saw the request. The SDD's D-SG-04 should say Stargate changes that
+//!   classification; until then pool proxies must refuse with a response, never with a reset.
 //! - Design note (D-SEC-03, PSA-06): a connection presents its pool token in the handshake and
 //!   renews it in band only through the relay role's `tokenRefresh`. Without the relay role (or
 //!   against a v1 Stargate), Stargate's close of a connection whose token expired (when idle, or

@@ -207,6 +207,16 @@ pub struct ReplicaList {
     sources: BTreeMap<String, SourceState>,
 }
 
+/// What [`ReplicaList::apply_v2`] left out of an answer.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct V2Applied {
+    /// Entries without an ID.
+    pub(crate) without_id: usize,
+    /// Regions listed with more entries than the bound: the rest of their entries were not
+    /// taken, and the region removed none of its previous entries.
+    pub(crate) truncated: BTreeSet<String>,
+}
+
 impl ReplicaList {
     /// Every listed replica, by region then ID.
     pub fn replicas(&self) -> impl Iterator<Item = &Replica> {
@@ -241,20 +251,22 @@ impl ReplicaList {
     }
 
     // D-DSC-04 (SRD DSC-09, RES-03): the reader rule.
-    /// Applies a v2 answer by the reader rule. At most `max_replicas` listed entries are taken
-    /// from it; returns how many were skipped (over the bound, or without an ID).
+    /// Applies a v2 answer by the reader rule. At most `max_replicas` listed entries are taken per
+    /// region, Stargate's bound per source; see [`V2Applied`] for what was left out.
     ///
     /// The answering replica's own region is covered by `local_source` (its region, else the
     /// answer's `region`); every other region by its `remote_sources` entries. A region with a
     /// live source is replaced by its listed entries; every other region, including one the
-    /// answer does not mention at all, keeps its previous entries and gains the listed ones.
-    /// Entries kept from a v1 fallback are dropped first: a v2 list is complete for its scope
-    /// and its IDs are region-qualified where v1 IDs are bare.
+    /// answer does not mention at all, keeps its previous entries and gains the listed ones. A
+    /// region listed with more than `max_replicas` entries counts as not live: its taken entries
+    /// are added and none of its previous entries is removed, since the ones left out may still
+    /// be listed. Entries kept from a v1 fallback are dropped first: a v2 list is complete for its
+    /// scope and its IDs are region-qualified where v1 IDs are bare.
     pub(crate) fn apply_v2(
         &mut self,
         response: WatchStargatesResponse,
         max_replicas: usize,
-    ) -> usize {
+    ) -> V2Applied {
         let mut sources: BTreeMap<String, SourceState> = BTreeMap::new();
         let mut note = |region: String, state: SourceState| {
             sources
@@ -275,9 +287,26 @@ impl ReplicaList {
                 SourceState::from_wire(remote.state),
             );
         }
-        let live: BTreeSet<&String> = sources
+        let mut applied = V2Applied::default();
+        let mut listed: BTreeMap<String, Vec<Replica>> = BTreeMap::new();
+        for info in response.stargates {
+            let Some(replica) = Replica::from_v2(info) else {
+                applied.without_id += 1;
+                continue;
+            };
+            let region = listed.entry(replica.key.region.clone()).or_default();
+            if region.len() < max_replicas {
+                region.push(replica);
+            } else {
+                applied.truncated.insert(replica.key.region.clone());
+            }
+        }
+        // D-DSC-04 (SRD DSC-09): only a live source that was read in full removes a replica.
+        let removes: BTreeSet<&String> = sources
             .iter()
-            .filter(|(_, state)| **state == SourceState::Live)
+            .filter(|(region, state)| {
+                **state == SourceState::Live && !applied.truncated.contains(*region)
+            })
             .map(|(region, _)| region)
             .collect();
         let previous = if self.version == Some(WATCH_STARGATES_VERSION) {
@@ -287,25 +316,15 @@ impl ReplicaList {
         };
         let mut next: BTreeMap<ReplicaKey, Replica> = previous
             .into_iter()
-            .filter(|(key, _)| !live.contains(&key.region))
+            .filter(|(key, _)| !removes.contains(&key.region))
             .collect();
-        let mut taken = 0;
-        let mut skipped = 0;
-        for info in response.stargates {
-            let replica = (taken < max_replicas)
-                .then(|| Replica::from_v2(info))
-                .flatten();
-            let Some(replica) = replica else {
-                skipped += 1;
-                continue;
-            };
-            taken += 1;
+        for replica in listed.into_values().flatten() {
             next.insert(replica.key.clone(), replica);
         }
         self.replicas = next;
         self.version = Some(WATCH_STARGATES_VERSION);
         self.sources = sources;
-        skipped
+        applied
     }
 
     // D-DSC-06 (SRD DSC-13, SVC-04), D-DSC-04 (SRD DSC-09): v1 behaviour, without expiry.
@@ -492,12 +511,53 @@ mod tests {
     }
 
     #[test]
-    fn entries_without_id_and_over_the_bound_are_skipped() {
+    fn entries_without_id_are_skipped() {
         let mut list = ReplicaList::default();
-        let mut response = answer(Live, &[], &[("east", "sg-0"), ("east", "sg-1")]);
+        let mut response = answer(Live, &[], &[("east", "sg-0")]);
         response.stargates.insert(0, StargateInfo::default());
-        assert_eq!(list.apply_v2(response, 1), 2);
+        let applied = list.apply_v2(response, 1024);
+        assert_eq!(applied.without_id, 1);
         assert_eq!(ids(&list), ["east/sg-0"]);
+    }
+
+    // D-DSC-04 (SRD DSC-09, RES-03), D-DSC-01 (SRD DSC-01): the bound is per region, as
+    // Stargate's is per source; a region over it can add entries but removes none, even when
+    // its source is live.
+    #[test]
+    fn the_bound_is_per_region_and_a_truncated_region_removes_nothing() {
+        let mut list = ReplicaList::default();
+        let both_live = [("west", Live)];
+        list.apply_v2(
+            answer(
+                Live,
+                &both_live,
+                &[("east", "a"), ("east", "b"), ("west", "a"), ("west", "b")],
+            ),
+            2,
+        );
+        assert_eq!(ids(&list), ["east/a", "east/b", "west/a", "west/b"]);
+
+        // West now lists three replicas (over the bound of two) and no longer lists `b`; east
+        // drops `b` within the bound.
+        let applied = list.apply_v2(
+            answer(
+                Live,
+                &both_live,
+                &[("east", "a"), ("west", "a"), ("west", "c"), ("west", "d")],
+            ),
+            2,
+        );
+        assert_eq!(applied.truncated, BTreeSet::from(["west".to_owned()]));
+        assert_eq!(
+            ids(&list),
+            ["east/a", "west/a", "west/b", "west/c"],
+            "west added `c`, removed nothing; `d` is over the bound"
+        );
+
+        // Back within the bound, west's live source removes again.
+        let applied = list.apply_v2(answer(Live, &both_live, &[("east", "a"), ("west", "d")]), 2);
+        assert!(applied.truncated.is_empty());
+        assert_eq!(ids(&list), ["east/a", "west/d"]);
     }
 
     // D-DSC-06 (SRD DSC-13, SVC-04): a v1 entry is serving, named by its advertised host, and

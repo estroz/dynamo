@@ -33,7 +33,7 @@ use tracing::{debug, info, warn};
 use crate::auth::TokenProvider;
 use crate::client::{Backoff, BackoffConfig};
 use crate::discovery::DiscoveryError;
-use crate::discovery::list::{Replica, ReplicaList, WATCH_STARGATES_VERSION};
+use crate::discovery::list::{Replica, ReplicaList, V2Applied, WATCH_STARGATES_VERSION};
 use crate::discovery::pb::stargate_control_plane_client::StargateControlPlaneClient;
 use crate::discovery::pb::{WatchStargatesRequest, WatchStargatesResponse, WatchStargatesScope};
 
@@ -45,7 +45,7 @@ pub const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
 pub const DEFAULT_OPEN_TIMEOUT: Duration = Duration::from_secs(5);
 /// Default bound on one encoded list, enforced before decoding.
 pub const DEFAULT_MAX_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
-/// Default bound on the replicas taken from one list (Stargate's per-source bound).
+/// Default bound on the replicas taken per region from one list (Stargate's per-source bound).
 pub const DEFAULT_MAX_REPLICAS: usize = 1024;
 /// Most URLs followed behind a v1 server, the seed included.
 pub const MAX_V1_SOURCES: usize = 32;
@@ -142,7 +142,10 @@ pub struct DiscoveryConfig {
     pub backoff: BackoffConfig,
     /// Largest encoded list accepted, checked before decoding. Default 4 MiB.
     pub max_message_bytes: usize,
-    /// Most replicas taken from one list. Default 1024.
+    /// Most replicas taken per region from one list, Stargate's bound per source (1024). A
+    /// region listed with more is truncated: the entries over the bound are ignored and the
+    /// region removes none of its previous entries, live source or not (D-DSC-04). For a v1
+    /// source, the bound applies to its whole answer.
     pub max_replicas: usize,
     /// The QUIC ingress (`host:port`, normally the regional stargate-k8s-router) to dial for
     /// replicas listed by a v1 server, which lists no ingress address; the replica's advertised
@@ -424,13 +427,13 @@ impl Discovery {
             shutdown.child_token(),
         );
         let mut v1 = V1Sources::default();
-        let mut warned_v1_after_v2 = false;
+        let mut notes = Notes::default();
         loop {
             tokio::select! {
                 biased;
                 () = shutdown.cancelled() => break,
                 Some((source, event)) = received.recv() => {
-                    let started = self.on_event(&source, event, &mut v1, &mut warned_v1_after_v2);
+                    let started = self.on_event(&source, event, &mut v1, &mut notes);
                     for (url, stop) in started {
                         start(&mut followers, url, WatchStargatesRequest::default(), stop);
                     }
@@ -449,16 +452,17 @@ impl Discovery {
         source: &str,
         event: SourceEvent,
         v1: &mut V1Sources,
-        warned_v1_after_v2: &mut bool,
+        notes: &mut Notes,
     ) -> Vec<(String, CancellationToken)> {
         let seed = &self.inner.seed;
         if source == seed {
-            self.on_seed_event(event, v1, warned_v1_after_v2);
+            self.on_seed_event(event, v1, notes);
         } else if let SourceEvent::List(response) = event
             && v1.followers.contains_key(source)
         {
             // A source a v1 server handed out (D-DSC-06): its list replaces its set.
-            v1.lists.insert(source.to_owned(), self.v1_set(&response));
+            let set = self.v1_set(&response, v1.lists.get(source));
+            v1.lists.insert(source.to_owned(), set);
             v1.urls.insert(
                 source.to_owned(),
                 normalized_urls(&response.watch_stargate_urls),
@@ -475,17 +479,55 @@ impl Discovery {
         started
     }
 
-    fn v1_set(&self, response: &WatchStargatesResponse) -> Vec<Replica> {
+    /// A v1 source's set from its answer: at most `max_replicas` entries. An answer over the
+    /// bound removes nothing from the source's `previous` set (D-DSC-04).
+    fn v1_set(
+        &self,
+        response: &WatchStargatesResponse,
+        previous: Option<&Vec<Replica>>,
+    ) -> Vec<Replica> {
         let ingress = self.inner.config.v1_ingress_address.as_deref();
-        response
+        let max = self.inner.config.max_replicas;
+        let mut set: Vec<Replica> = response
             .stargates
             .iter()
-            .take(self.inner.config.max_replicas)
             .filter_map(|info| Replica::from_v1(info.clone(), ingress))
-            .collect()
+            .collect();
+        if set.len() > max {
+            set.truncate(max);
+            for kept in previous.into_iter().flatten() {
+                if !set.iter().any(|replica| replica.key == kept.key) {
+                    set.push(kept.clone());
+                }
+            }
+        }
+        set
     }
 
-    fn on_seed_event(&self, event: SourceEvent, v1: &mut V1Sources, warned_v1_after_v2: &mut bool) {
+    /// Logs what an answer left out, once per change.
+    fn note_applied(&self, applied: &V2Applied, notes: &mut Notes) {
+        if applied.without_id > 0 && !std::mem::replace(&mut notes.without_id, true) {
+            warn!(
+                seed = %self.inner.seed,
+                entries = applied.without_id,
+                "replica list entries without an ID are ignored"
+            );
+        }
+        if applied.truncated != notes.truncated {
+            if !applied.truncated.is_empty() {
+                warn!(
+                    seed = %self.inner.seed,
+                    regions = ?applied.truncated,
+                    max_replicas = self.inner.config.max_replicas,
+                    "regions list more replicas than the bound; their entries over it are \
+                     ignored and none of their replicas is removed"
+                );
+            }
+            notes.truncated = applied.truncated.clone();
+        }
+    }
+
+    fn on_seed_event(&self, event: SourceEvent, v1: &mut V1Sources, notes: &mut Notes) {
         let status = match event {
             SourceEvent::Connecting { attempt } => DiscoveryStatus::Connecting { attempt },
             SourceEvent::Unavailable {
@@ -517,25 +559,22 @@ impl Discovery {
                     v1.leave();
                 }
                 let max = self.inner.config.max_replicas;
+                let mut applied = None;
                 self.inner.list.send_if_modified(|list| {
                     let before = list.clone();
-                    let skipped = list.apply_v2(response, max);
-                    if skipped > 0 {
-                        warn!(
-                            seed = %self.inner.seed,
-                            skipped,
-                            "replica list entries skipped: no ID, or over the bound"
-                        );
-                    }
+                    applied = Some(list.apply_v2(response, max));
                     *list != before
                 });
+                if let Some(applied) = applied {
+                    self.note_applied(&applied, notes);
+                }
                 DiscoveryStatus::Live {
                     version: WATCH_STARGATES_VERSION,
                 }
             }
             SourceEvent::List(response) => {
                 if self.inner.list.borrow().version() == Some(WATCH_STARGATES_VERSION) {
-                    if !std::mem::replace(warned_v1_after_v2, true) {
+                    if !std::mem::replace(&mut notes.v1_after_v2, true) {
                         warn!(
                             seed = %self.inner.seed,
                             "the seed answered WatchStargates v1 after v2; keeping the v2 list"
@@ -549,8 +588,8 @@ impl Discovery {
                         );
                     }
                     v1.active = true;
-                    v1.lists
-                        .insert(self.inner.seed.clone(), self.v1_set(&response));
+                    let set = self.v1_set(&response, v1.lists.get(&self.inner.seed));
+                    v1.lists.insert(self.inner.seed.clone(), set);
                     v1.urls.insert(
                         self.inner.seed.clone(),
                         normalized_urls(&response.watch_stargate_urls),
@@ -578,6 +617,17 @@ fn normalized_urls(urls: &[String]) -> BTreeSet<String> {
             }
         })
         .collect()
+}
+
+/// What [`Discovery::run`] has logged once already.
+#[derive(Default)]
+struct Notes {
+    /// The seed answered v1 after v2.
+    v1_after_v2: bool,
+    /// An answer listed entries without an ID.
+    without_id: bool,
+    /// The regions the last v2 answer listed over the bound.
+    truncated: BTreeSet<String>,
 }
 
 /// The sources followed behind a v1 seed (D-DSC-06): the seed and, recursively, the URLs the
@@ -669,7 +719,6 @@ async fn follow(
         if !send(SourceEvent::Connecting { attempt }).await {
             return;
         }
-        let opened_at = Instant::now();
         let failure = tokio::select! {
             () = stop.cancelled() => return,
             failure = async {
@@ -683,6 +732,8 @@ async fn follow(
                     Ok(Err(failure)) => return Some(failure),
                     Err(_) => return Some(Failure::outage("no answer within the open timeout")),
                 };
+                // Up from here: connecting, the token and the response headers do not count.
+                let opened_at = Instant::now();
                 loop {
                     match tokio::time::timeout(config.idle_timeout, stream.message()).await {
                         Ok(Ok(Some(list))) => {

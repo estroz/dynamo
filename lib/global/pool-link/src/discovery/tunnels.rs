@@ -228,8 +228,8 @@ impl<H: TunnelHandler> TunnelSet<H> {
             tokio::select! {
                 biased;
                 () = shutdown.cancelled() => break,
-                Some((key, ended_generation, end)) = tunnels.join_next(), if !tunnels.is_empty() => {
-                    self.on_end(&key, ended_generation, end, &current);
+                Some((key, ended, end)) = tunnels.join_next(), if !tunnels.is_empty() => {
+                    self.on_end(&key, ended, end, &current);
                 }
                 changed = list.changed(), if list_open => {
                     if changed.is_none() {
@@ -257,6 +257,16 @@ impl<H: TunnelHandler> TunnelSet<H> {
     ) -> Option<Instant> {
         let now = Instant::now();
         let mut slots = self.lock();
+        // D-DSC-01 (SRD DSC-01): one tunnel per replica ID; a replica already served keeps it.
+        let mut owners: BTreeMap<String, ReplicaKey> = BTreeMap::new();
+        for (key, slot) in slots.iter() {
+            if matches!(
+                slot.phase,
+                Phase::Running { .. } | Phase::Stopping { .. } | Phase::GoneAway { .. }
+            ) {
+                owners.entry(key.id.clone()).or_insert_with(|| key.clone());
+            }
+        }
         for replica in list.replicas() {
             let slot = slots.entry(replica.key.clone()).or_insert_with(|| Slot {
                 replica: replica.clone(),
@@ -313,12 +323,33 @@ impl<H: TunnelHandler> TunnelSet<H> {
                 }
                 Action::Decide => {}
             }
-            slot.phase = match (wanted, target) {
-                (false, _) => Phase::NotDialed("the replica is draining".to_owned()),
-                (true, None) => {
+            let owner = owners
+                .get(&replica.key.id)
+                .filter(|owner| **owner != replica.key);
+            slot.phase = match (wanted, target, owner) {
+                (false, _, _) => Phase::NotDialed("the replica is draining".to_owned()),
+                (true, None, _) => {
                     Phase::NotDialed("the list gives no ingress address for it".to_owned())
                 }
-                (true, Some(target)) => self.start(replica, target, tunnels, generation, shutdown),
+                (true, Some(_), Some(owner)) => {
+                    let reason = format!(
+                        "its ID is also listed for region {:?}, whose replica is dialed; replica \
+                         IDs must be unique across the environment",
+                        owner.region
+                    );
+                    if !matches!(&slot.phase, Phase::NotDialed(was) if *was == reason) {
+                        warn!(
+                            replica = %replica.key,
+                            %reason,
+                            "not dialing a listed Stargate replica"
+                        );
+                    }
+                    Phase::NotDialed(reason)
+                }
+                (true, Some(target), None) => {
+                    owners.insert(replica.key.id.clone(), replica.key.clone());
+                    self.start(replica, target, tunnels, generation, shutdown)
+                }
             };
         }
         slots.retain(|key, slot| {

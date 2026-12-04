@@ -119,7 +119,10 @@ fn the_frozen_v2_frame_decodes_and_encodes_unchanged() {
     // Through the reader rule: region-a is live, region-b stale (its draining replica is
     // listed and kept), region-c pending.
     let mut list = ReplicaList::default();
-    assert_eq!(list.apply_v2(decoded, DEFAULT_MAX_REPLICAS), 0);
+    assert_eq!(
+        list.apply_v2(decoded, DEFAULT_MAX_REPLICAS),
+        Default::default()
+    );
     let replicas: Vec<_> = list
         .replicas()
         .map(|replica| (replica.key.id.as_str(), replica.state))
@@ -179,6 +182,8 @@ struct SeedState {
     silent: bool,
     /// New streams end after their first list.
     one_list: bool,
+    /// How long a new stream waits before its response headers.
+    delay: Option<Duration>,
 }
 
 #[derive(Clone)]
@@ -203,7 +208,7 @@ impl StargateControlPlane for Seed {
             .and_then(|value| value.to_str().ok())
             .map(str::to_owned);
         let body = request.into_inner();
-        let (silent, one_list) = {
+        let (silent, one_list, delay) = {
             let mut state = self.state.lock().unwrap();
             state.requests.push(SeenRequest {
                 version: body.version,
@@ -213,8 +218,11 @@ impl StargateControlPlane for Seed {
             if let Some(status) = state.refusals.pop_front() {
                 return Err(status);
             }
-            (state.silent, state.one_list)
+            (state.silent, state.one_list, state.delay)
         };
+        if let Some(delay) = delay {
+            tokio::time::sleep(delay).await;
+        }
         let (sender, receiver) = mpsc::channel(16);
         let mut list = self.list.subscribe();
         let mut epoch = self.epoch.subscribe();
@@ -724,6 +732,33 @@ async fn the_backoff_resets_only_after_a_heartbeat() {
     within(task).await.unwrap();
 }
 
+// D-DSC-03 (SRD RES-07): the heartbeat that resets the backoff counts from when the stream
+// opened: a stream that took longer than a heartbeat to open and then ended at once does not reset
+// it.
+#[tokio::test]
+async fn the_backoff_reset_does_not_count_the_time_to_open() {
+    let seed = TestSeed::start().await;
+    seed.publish(environment(Vec::new(), &[]));
+    seed.set(|state| {
+        state.one_list = true;
+        state.delay = Some(Duration::from_millis(500));
+    });
+    let discovery = Discovery::new(discovery_config(&seed)).unwrap();
+    let shutdown = CancellationToken::new();
+    let task = tokio::spawn({
+        let discovery = discovery.clone();
+        let shutdown = shutdown.clone();
+        async move { discovery.run(shutdown).await }
+    });
+    let watching = discovery.clone();
+    wait_until("three slow, short streams in a row", move || {
+        matches!(watching.status(), DiscoveryStatus::Unavailable { attempt, .. } if attempt >= 3)
+    })
+    .await;
+    shutdown.cancel();
+    within(task).await.unwrap();
+}
+
 // D-DSC-06 (SRD DSC-13, SVC-04): a version-0 answer is a v1 server: its replicas serve, its
 // `watch_stargate_urls` are followed with v1 requests, and v1 replicas are dialed at the
 // configured ingress with their advertised host as SNI. A later v2 answer replaces it all.
@@ -948,6 +983,63 @@ async fn a_region_without_a_live_source_keeps_its_replicas() {
     ));
     wait_until("west dropped by its live source", || west.open() == 0).await;
     assert_eq!(running.ids(), ["east/sg-0"]);
+    running.stop().await;
+}
+
+// D-DSC-01 (SRD DSC-01): an ID listed for two regions (a misconfiguration) is dialed once, in
+// the first region; the other entry is listed but not dialed until the first one leaves.
+#[tokio::test]
+async fn an_id_listed_for_two_regions_is_dialed_once() {
+    let seed = TestSeed::start().await;
+    let east = FakeReplica::start("sg-0", false);
+    let west = FakeReplica::start("sg-0", false);
+    seed.publish(environment(
+        vec![
+            east.info("east", StargateReplicaState::Ready),
+            west.info("west", StargateReplicaState::Ready),
+        ],
+        &[("west", WatchStargatesSourceState::Live)],
+    ));
+    let running = start(&seed, client(&east));
+    let east_key = ReplicaKey {
+        region: "east".to_owned(),
+        id: "sg-0".to_owned(),
+    };
+    let west_key = ReplicaKey {
+        region: "west".to_owned(),
+        id: "sg-0".to_owned(),
+    };
+    let check = &running;
+    wait_until("east dialed", || {
+        matches!(
+            check.tunnels.status().get(&east_key),
+            Some(TunnelState::Running(ReplicaStatus::Connected(_)))
+        )
+    })
+    .await;
+    let west_state = running.tunnels.status().get(&west_key).cloned();
+    assert!(
+        matches!(&west_state, Some(TunnelState::NotDialed { reason }) if reason.contains("also listed")),
+        "{west_state:?}"
+    );
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(west.connections(), 0);
+    assert_eq!(running.discovery.list().len(), 2, "both stay listed");
+
+    // East leaves: west is dialed once east's tunnel is gone.
+    seed.publish(environment(
+        vec![west.info("west", StargateReplicaState::Ready)],
+        &[("west", WatchStargatesSourceState::Live)],
+    ));
+    wait_until("west dialed", || {
+        matches!(
+            check.tunnels.status().get(&west_key),
+            Some(TunnelState::Running(ReplicaStatus::Connected(_)))
+        )
+    })
+    .await;
+    assert_eq!(east.open(), 0);
+    assert_eq!(west.connections(), 1);
     running.stop().await;
 }
 
