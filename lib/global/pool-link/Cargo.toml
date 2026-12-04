@@ -48,10 +48,10 @@ tokio-util = "0.7.18"
 tracing = "0.1"
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
 
-[build-dependencies]
-capnpc = "0.23"
-
 [dev-dependencies]
+# Regenerates and checks the checked-in Cap'n Proto code (tests/capnp_generated.rs,
+# scripts/regen-capnp.sh). Pinned exactly so every machine generates the same bytes.
+capnpc = "=0.23.3"
 proptest = "1"
 rcgen = "0.13"
 tempfile = "3"
