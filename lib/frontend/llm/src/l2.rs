@@ -22,18 +22,22 @@
 //!
 //! - Without the `l2` feature none of this is compiled and `dynamo-pool-link` is not linked.
 //! - With it, nothing starts unless `--l2-seed` / `--l2-pool-config` (`DYN_L2_SEED`,
-//!   `DYN_L2_POOL_CONFIG`) are set: [`start::start_if_configured`] returns `None` and has opened no
-//!   connection, spawned no task, bound no socket and taken no graceful-task guard. The test
-//!   `tests/l2_inert.rs` checks it.
+//!   `DYN_L2_POOL_CONFIG`) are set: [`L2Settings::resolve_off_runtime`] returns `None` without
+//!   reading a file or spawning a task, and the HTTP entrypoint then binds and serves exactly as
+//!   without the feature: no connection, task, socket or graceful-task guard. The tests
+//!   `tests/l2_inert.rs` (both builds, against a golden file) and `tests/l2_entrypoint.rs` check
+//!   it.
 //! - The Python wheel turns the feature on by default (`lib/bindings/python`, feature `l2`), so
 //!   one image serves both uses; `--no-default-features --features custom-policy,jemalloc`
 //!   builds a wheel without it.
 //! - The refusal mapping and the header policy apply only to requests that arrive over the
 //!   tunnel; direct HTTP clients keep today's status codes and headers.
-//! - The relay load source reads the existing accounting; the `frontend_load` publisher and the
-//!   Pool Relay are untouched.
-//! - Outside this feature the code changes only by the additive `HttpService::router` accessor
-//!   and, in the HTTP entrypoint, a `()` placeholder where `l2` builds pass the L2 settings.
+//! - The relay load source reads the existing accounting without advancing the frame sequence;
+//!   the `frontend_load` publisher and the Pool Relay are untouched.
+//! - Outside this feature the code changes only by additive pieces: `HttpService::router` and
+//!   `HttpService::bind_listener`, `Metrics::frontend_load_snapshot`, the model watcher's
+//!   `initial_sync` signal, and, in the HTTP entrypoint, a `()` placeholder where `l2` builds pass
+//!   the L2 settings.
 //!
 //! # Deviations from the SDD in this slice
 //!
@@ -50,4 +54,4 @@ pub mod start;
 pub use crate::http::service::l2_tunnel::FrontendTunnelHandler;
 pub use config::{L2Config, L2ConfigError, L2Settings, PoolConfig};
 pub use load::{FrontendLoadSource, LoadSource};
-pub use start::{L2StartOptions, L2Tunnel, start_if_configured, start_tunnel};
+pub use start::{DEFAULT_INITIAL_SYNC_HOLD, L2StartOptions, L2Tunnel, start, start_tunnel};

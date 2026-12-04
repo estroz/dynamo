@@ -33,6 +33,11 @@ use tokio::sync::Notify;
 
 /// Bound on every test step.
 pub const WAIT: Duration = Duration::from_secs(10);
+
+/// Extension route answering with [`LARGE_BODY_BYTES`] of body, to stall a reader.
+pub const LARGE_ROUTE: &str = "/l2-test/large";
+/// Size of the [`LARGE_ROUTE`] response: far more than QUIC's receive windows hold.
+pub const LARGE_BODY_BYTES: usize = 16 * 1024 * 1024;
 pub const ECHO_MODEL: &str = "echo-model";
 pub const SILENT_MODEL: &str = "silent-model";
 pub const OVERLOADED_MODEL: &str = "overloaded-model";
@@ -204,6 +209,9 @@ pub fn frontend() -> Frontend {
                         )
                     },
                 )?
+                .route(Method::POST, LARGE_ROUTE, || async {
+                    vec![b'x'; LARGE_BODY_BYTES]
+                })?
                 .build())
         })
         .build()

@@ -15,6 +15,9 @@
 //!   [`HttpService::router`] as a tower service: every handler step runs (parsing, nvext policy,
 //!   metrics, SSE shaping, disconnect monitoring) and there is no loopback hop. The response
 //!   streams back frame by frame.
+//! - SDD 3.5, D-PXY-12 (SRD PXY-05, PXY-06, ING-11): pool-link's required-header check
+//!   ([`headers::validate_required_headers`]: `x-request-id`, `x-model`, `x-input-tokens`, and a
+//!   well-formed `x-priority`), answered with a non-retryable 400 `invalid_request` as Pylon does.
 //! - SDD 3.5, D-PXY-07 and D-PXY-12 (SRD PXY-05, PXY-06, ING-11): pool-link's header policy, before
 //!   the router: hop-by-hop, `x-stargate-*` and inbound engine priority headers are removed
 //!   ([`headers::engine_request_headers`]), and `x-priority` becomes `x-dynamo-request-priority`
@@ -27,20 +30,33 @@
 //! - SDD 3.1, D-API-10 and SDD 3.5, D-PXY-03 (SRD ING-06, ING-07, PXY-04, OVL-03, BKD-08): a
 //!   non-success response is mapped at the tunnel boundary with
 //!   [`refusal::refusal_from_dynamo_frontend`]. The overload status is the one the frontend
-//!   answers with ([`dynamo_error::http::overload_status_code`]), and a 404 evicts only when the
-//!   model manager says the request's `x-model` is not registered.
+//!   answers with ([`dynamo_error::http::overload_status_code`]). Every transient refusal carries
+//!   `x-stargate-retry-after-ms` ([`DEFAULT_REFUSAL_RETRY_AFTER_MS`] when the frontend sent no
+//!   `Retry-After`). A 404 for a model this replica has not registered is:
+//!   - a transient 503 `upstream_unavailable` refusal when the pool declares the model
+//!     ([`FrontendTunnelHandler::with_declared_models`]): the model is missing on this replica
+//!     only (it has not discovered it yet, or its workers failed), and the pool's other replicas
+//!     may serve it;
+//!   - the `upstream_model_unregistered` refusal with scope `evict` only when the pool does not
+//!     declare it either: then no replica of the pool serves it.
 //! - SDD 3.5, D-PXY-06 (SRD PXY-09, MDL-08): a draining frontend answers every new tunnel request
 //!   with pool-link's `draining` refusal before the router; the tunnel client does the same for
 //!   streams that arrive after its own shutdown started.
 //! - SRD BKD-02 (stop work on cancellation): when Stargate stops or resets the stream, the router
 //!   future or the response body is dropped, which cancels the request exactly as an HTTP client
-//!   disconnect does (`dynamo_http_server::disconnect`).
+//!   disconnect does (`dynamo_http_server::disconnect`). The same happens when one response write
+//!   waits longer than the write-idle timeout (`DYN_HTTP_WRITE_IDLE_TIMEOUT_SECS`, default 120 s,
+//!   the HTTP listener's bound on a stalled client): a Stargate that stops reading without
+//!   stopping the stream cannot hold the request, its engine context and its KV cache.
 //!
 //! # Compatibility kept
 //!
 //! - Refusal headers, their values and the response relay filter are pool-link's, so a Dynamo
 //!   pool refuses as Pylon does in front of the same graph (BKD-08), and today's Stargate parses
-//!   the result unchanged.
+//!   the headers unchanged. Today's Stargate retries only 429 and 503
+//!   (`ProxyRetryConfig.retryable_status_codes`, nvcf `http_proxy/retry.rs`), so a 529
+//!   `upstream_overloaded` refusal and a 404 `evict` refusal reach its client as they are; the L2
+//!   Stargate must act on the refusal signal whatever the status.
 //! - The request reaches the router as HTTP/1.1 with the caller's path and query, exactly as a
 //!   direct client's would; nothing else in the request is rewritten.
 //!
@@ -49,35 +65,47 @@
 //! - Design note (D-API-10, D-PXY-03): a mapped refusal keeps the frontend's own status and error
 //!   body and adds the refusal signal headers ([`Refusal::insert_signal_headers`]), the way Pylon
 //!   relays a retryable engine response. It carries no `x-stargate-error-code`: the frontend's
-//!   body is an engine answer, not an L2-generated error (D-API-03). The draining refusal and the
-//!   invalid-path answer are generated here and use pool-link's complete responses.
-//! - Design note (D-API-10): `x-stargate-refusal-scope: evict` acts on the whole pool, while the
-//!   model-manager signal is this replica's. A replica that has not discovered a model yet (just
-//!   started) evicts the model from its pool until the pool's next state update for it or
-//!   [`dynamo_pool_link::refusal::EVICTION_TTL`]. With the relay role publishing every heartbeat
-//!   that is at most about a second; Stargate should prefer another replica's tunnel instead.
-//! - Not here: the required-header check and Pylon's timeouts (D-PXY-10), and cancelling at
-//!   `x-stargate-deadline-ms` (D-SG-03). A malformed `x-priority` is read as absent (lowest
-//!   priority) instead of Pylon's 400.
+//!   body is an engine answer, not an L2-generated error (D-API-03). The refusals generated here
+//!   (`draining`, the declared-model 503 and the 400 `invalid_request`) use pool-link's complete
+//!   responses.
+//! - Design note (D-API-10): the SDD makes the model manager's "not registered" the positive
+//!   signal for scope `evict`, but that signal is one replica's while `evict` acts on the whole
+//!   pool. A replica that has not finished discovery would evict a model its siblings serve. With
+//!   a pool declaration the frontend therefore evicts only for a model that is neither declared
+//!   nor registered; the L2 start also holds the tunnel until the first discovery sync settles
+//!   (`crate::l2::start`).
+//! - Design note (D-PXY-03): the frontend sets no `Retry-After` on 529, 429 or 503, so the
+//!   retry-after of a mapped transient refusal is [`DEFAULT_REFUSAL_RETRY_AFTER_MS`], the value
+//!   pool-link's `draining` refusal uses.
+//! - Not here: Pylon's first-output and between-chunk timeouts (D-PXY-10) and cancelling at
+//!   `x-stargate-deadline-ms` (D-SG-03).
 
+use std::collections::HashSet;
 use std::sync::Arc;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use axum::body::Body;
-use axum::http::{HeaderMap, HeaderName, Request, StatusCode, Uri, Version};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, Request, StatusCode, Uri, Version};
 use bytes::Bytes;
 use dynamo_pool_link::client::{
-    HandlerError, RequestBody, RequestHead, TunnelHandler, TunnelRequest, TunnelResponse,
-    draining_refusal,
+    DRAINING_RETRY_AFTER_MS, HandlerError, RequestBody, RequestHead, StreamError, TunnelHandler,
+    TunnelRequest, TunnelResponse, draining_refusal,
 };
 use dynamo_pool_link::headers::{self, DEFAULT_PRIORITY_CEILING, ServedBy};
 use dynamo_pool_link::refusal::{
-    self, DynamoOverloadStatus, ErrorCode, ErrorResponse, Refusal, l2_error_response,
+    self, DynamoOverloadStatus, ErrorCode, ErrorResponse, HEADER_STARGATE_RETRYABLE, Refusal,
+    RefusalScope, RetryReason, l2_error_response,
 };
 use http_body_util::BodyExt as _;
 use tower::ServiceExt as _;
 
 use super::service_v2::{HttpService, State};
+
+// D-PXY-03 (SRD PXY-04, OVL-03): every transient refusal says when to come back.
+/// `x-stargate-retry-after-ms` of a mapped transient refusal when the frontend sent no
+/// `Retry-After` (1 s, pool-link's `DRAINING_RETRY_AFTER_MS`): short, because the refusal is
+/// about this replica, and the pool's other replicas keep serving.
+pub const DEFAULT_REFUSAL_RETRY_AFTER_MS: u64 = DRAINING_RETRY_AFTER_MS;
 
 // D-PXY-02 (SRD PXY-02, PXY-03, BKD-01, BKD-02, BKD-03): the Dynamo adapter of pool-link's
 // handler trait.
@@ -92,6 +120,10 @@ pub struct FrontendTunnelHandler {
     state: Arc<State>,
     overload_status: DynamoOverloadStatus,
     priority_ceiling: u32,
+    /// The pool's declared model names (see [`Self::with_declared_models`]).
+    declared: HashSet<String>,
+    /// Longest wait for one response write (see [`Self::with_write_idle_timeout`]).
+    write_idle_timeout: Duration,
 }
 
 impl std::fmt::Debug for FrontendTunnelHandler {
@@ -99,13 +131,24 @@ impl std::fmt::Debug for FrontendTunnelHandler {
         f.debug_struct("FrontendTunnelHandler")
             .field("overload_status", &self.overload_status)
             .field("priority_ceiling", &self.priority_ceiling)
+            .field("declared", &self.declared)
+            .field("write_idle_timeout", &self.write_idle_timeout)
             .finish_non_exhaustive()
     }
 }
 
+/// What the handler does with a frontend response that is a refusal.
+enum Mapped {
+    /// Relay the frontend's response with these refusal signal headers.
+    Signal(Refusal),
+    /// Answer with this generated refusal instead.
+    Replace(ErrorResponse),
+}
+
 impl FrontendTunnelHandler {
     /// A handler for `service`, mapping the overload status the frontend answers with
-    /// (`DYN_HTTP_OVERLOAD_STATUS_CODE`, default 529).
+    /// (`DYN_HTTP_OVERLOAD_STATUS_CODE`, default 529), with no declared models and the HTTP
+    /// listener's write-idle timeout.
     pub fn new(service: &HttpService) -> Self {
         Self::with_overload_status(service, dynamo_error::http::overload_status_code())
     }
@@ -129,7 +172,30 @@ impl FrontendTunnelHandler {
             state: service.state_clone(),
             overload_status,
             priority_ceiling: DEFAULT_PRIORITY_CEILING,
+            declared: HashSet::new(),
+            write_idle_timeout: dynamo_http_server::server::write_idle_timeout(),
         }
+    }
+
+    // D-API-10 (SRD PXY-04, BKD-08): only an undeclared, unregistered model evicts.
+    /// The pool's declared model names (its declaration's `models`). A 404 for a declared model
+    /// this replica has not registered is a transient refusal, never an eviction.
+    pub fn with_declared_models<I, S>(mut self, models: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.declared = models.into_iter().map(Into::into).collect();
+        self
+    }
+
+    // BKD-02: a stalled reader cannot hold a request.
+    /// The longest one response write (head or body chunk) may wait for Stargate to take it;
+    /// past it the stream is reset and the request cancelled. Default: the HTTP listener's
+    /// write-idle timeout (`DYN_HTTP_WRITE_IDLE_TIMEOUT_SECS`, 120 s).
+    pub fn with_write_idle_timeout(mut self, timeout: Duration) -> Self {
+        self.write_idle_timeout = timeout;
+        self
     }
 
     /// The overload status this handler maps to `upstream_overloaded`.
@@ -139,27 +205,117 @@ impl FrontendTunnelHandler {
 
     // D-API-10 (SRD PXY-04, BKD-08), D-PXY-03 (SRD PXY-04, OVL-03): the frontend's 529 / 429 /
     // 503 / unregistered-model 404 become refusals at the tunnel boundary only.
-    /// The refusal for a frontend response, if its status is one. `model_registered` is read from
-    /// the model manager, and only for a 404: an absent `x-model` gives no positive signal, so
-    /// such a 404 passes through.
+    /// The refusal for a frontend response, if its status is one (module docs). The model
+    /// manager is read only for a 404, and an absent `x-model` gives no signal, so such a 404
+    /// passes through.
     fn refusal_for(
         &self,
         status: StatusCode,
         response_headers: &HeaderMap,
+        request_id: Option<&str>,
         model: Option<&str>,
-    ) -> Option<Refusal> {
+    ) -> Option<Mapped> {
         if status.is_success() {
             return None;
         }
-        let model_registered = status != StatusCode::NOT_FOUND
-            || model.is_none_or(|model| self.state.manager().has_registered_model(model));
-        refusal::refusal_from_dynamo_frontend(
+        let now = SystemTime::now();
+        if status == StatusCode::NOT_FOUND {
+            let model = model?;
+            if self.state.manager().has_registered_model(model) {
+                return None;
+            }
+            if self.declared.contains(model) {
+                // D-API-10 (SRD PXY-04): declared by the pool, missing on this replica only.
+                let refusal = Refusal::new(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    RetryReason::UpstreamUnavailable,
+                )
+                .with_retry_after_ms(Some(DEFAULT_REFUSAL_RETRY_AFTER_MS));
+                return Some(Mapped::Replace(refusal.response(request_id, Some(model))));
+            }
+            return refusal::refusal_from_dynamo_frontend(
+                status,
+                response_headers,
+                self.overload_status,
+                false,
+                now,
+            )
+            .map(Mapped::Signal);
+        }
+        let mut refusal = refusal::refusal_from_dynamo_frontend(
             status,
             response_headers,
             self.overload_status,
-            model_registered,
-            SystemTime::now(),
-        )
+            true,
+            now,
+        )?;
+        // D-PXY-03 (SRD PXY-04): a transient refusal always carries a retry-after.
+        if refusal.scope == RefusalScope::Transient && refusal.retry_after_ms.is_none() {
+            refusal = refusal.with_retry_after_ms(Some(DEFAULT_REFUSAL_RETRY_AFTER_MS));
+        }
+        Some(Mapped::Signal(refusal))
+    }
+
+    /// Waits at most the write-idle timeout for one response write.
+    async fn bounded<T>(
+        &self,
+        write: impl Future<Output = Result<T, StreamError>>,
+    ) -> Result<T, HandlerError> {
+        match tokio::time::timeout(self.write_idle_timeout, write).await {
+            Ok(written) => Ok(written?),
+            Err(_) => Err(format!(
+                "Stargate took no response bytes for {:?}; resetting the stream",
+                self.write_idle_timeout
+            )
+            .into()),
+        }
+    }
+
+    /// Sends a complete response generated here (a refusal or an L2 error).
+    async fn send_complete(
+        &self,
+        response: &mut TunnelResponse,
+        answer: ErrorResponse,
+    ) -> Result<(), HandlerError> {
+        self.bounded(response.send_head(answer.status, answer.headers))
+            .await?;
+        self.bounded(response.send_body(Bytes::from(answer.body)))
+            .await?;
+        response.finish()?;
+        Ok(())
+    }
+
+    // D-PXY-02 (SRD PXY-03, BKD-02): stream the frontend's response; stop the work when Stargate
+    // stops reading.
+    /// Sends every data frame of `body` as one tunnel body frame, then finishes the response.
+    /// Returns an error, so the stream is reset, when Stargate stopped the stream or stalled a
+    /// write past the write-idle timeout (the body is then dropped, which cancels the request),
+    /// or when the body failed mid-stream.
+    async fn stream_response_body(
+        &self,
+        mut body: Body,
+        response: &mut TunnelResponse,
+    ) -> Result<(), HandlerError> {
+        let stopped = response.stopped();
+        tokio::pin!(stopped);
+        loop {
+            let frame = tokio::select! {
+                biased;
+                () = &mut stopped => return Err(cancelled()),
+                frame = body.frame() => frame,
+            };
+            let Some(frame) = frame else {
+                break;
+            };
+            // Trailers are not relayed: the tunnel framing carries none (pool-link `client`).
+            if let Ok(chunk) = frame?.into_data()
+                && !chunk.is_empty()
+            {
+                self.bounded(response.send_body(chunk)).await?;
+            }
+        }
+        response.finish()?;
+        Ok(())
     }
 }
 
@@ -178,23 +334,29 @@ impl TunnelHandler for FrontendTunnelHandler {
         if !self.state.is_ready() {
             drop(body);
             let refusal = draining_refusal().response(request_id.as_deref(), model.as_deref());
-            return send_complete(response, refusal).await;
+            return self.send_complete(response, refusal).await;
         }
 
-        let engine_request = match engine_request(&head, tunnel_body(body), self.priority_ceiling) {
-            Ok(engine_request) => engine_request,
+        // D-PXY-12 (SRD ING-11, PXY-06): the required and typed headers, as Pylon checks them.
+        let rank = match headers::validate_required_headers(&head.headers) {
+            Ok(required) => required.priority,
             Err(error) => {
-                let message = format!("invalid tunnel request: {error}");
-                let answer = l2_error_response(
-                    ErrorCode::InvalidRequest,
-                    request_id.as_deref(),
-                    model.as_deref(),
-                    Some(&message),
-                    None,
-                );
-                return send_complete(response, answer).await;
+                drop(body);
+                let answer =
+                    invalid_request(request_id.as_deref(), model.as_deref(), &error.to_string());
+                return self.send_complete(response, answer).await;
             }
         };
+
+        let engine_request =
+            match engine_request(&head, tunnel_body(body), rank, self.priority_ceiling) {
+                Ok(engine_request) => engine_request,
+                Err(error) => {
+                    let message = format!("invalid tunnel request: {error}");
+                    let answer = invalid_request(request_id.as_deref(), model.as_deref(), &message);
+                    return self.send_complete(response, answer).await;
+                }
+            };
 
         // BKD-02: Stargate cancelled before the head; dropping the router future cancels the
         // request as an HTTP disconnect does.
@@ -218,23 +380,59 @@ impl TunnelHandler for FrontendTunnelHandler {
                 ..ServedBy::default()
             },
         );
-        if let Some(refusal) = self.refusal_for(parts.status, &parts.headers, model.as_deref()) {
-            tracing::debug!(
-                request_id = request_id.as_deref().unwrap_or_default(),
-                status = parts.status.as_u16(),
-                reason = %refusal.reason,
-                scope = %refusal.scope,
-                "L2 tunnel: frontend response mapped to a refusal"
-            );
-            refusal.insert_signal_headers(&mut relayed);
+        match self.refusal_for(
+            parts.status,
+            &parts.headers,
+            request_id.as_deref(),
+            model.as_deref(),
+        ) {
+            Some(Mapped::Signal(refusal)) => {
+                tracing::debug!(
+                    request_id = request_id.as_deref().unwrap_or_default(),
+                    status = parts.status.as_u16(),
+                    reason = %refusal.reason,
+                    scope = %refusal.scope,
+                    "L2 tunnel: frontend response mapped to a refusal"
+                );
+                refusal.insert_signal_headers(&mut relayed);
+            }
+            Some(Mapped::Replace(answer)) => {
+                tracing::debug!(
+                    request_id = request_id.as_deref().unwrap_or_default(),
+                    model = model.as_deref().unwrap_or_default(),
+                    "L2 tunnel: declared model not registered on this replica; refusing"
+                );
+                drop(frontend_body);
+                return self.send_complete(response, answer).await;
+            }
+            None => {}
         }
-        response.send_head(parts.status, relayed).await?;
-        stream_response_body(frontend_body, response).await
+        self.bounded(response.send_head(parts.status, relayed))
+            .await?;
+        self.stream_response_body(frontend_body, response).await
     }
 }
 
 fn cancelled() -> HandlerError {
     "request cancelled by Stargate".into()
+}
+
+// D-PXY-12 (SRD ING-11, PXY-06), D-API-03 (SRD ING-06): a malformed tunnel request is the
+// caller's error, not the pool's, so it is not retried on another pool.
+/// The 400 `invalid_request` answer, marked not retryable (`x-stargate-retryable: false`).
+fn invalid_request(request_id: Option<&str>, model: Option<&str>, message: &str) -> ErrorResponse {
+    let mut answer = l2_error_response(
+        ErrorCode::InvalidRequest,
+        request_id,
+        model,
+        Some(message),
+        None,
+    );
+    answer.headers.insert(
+        HeaderName::from_static(HEADER_STARGATE_RETRYABLE),
+        HeaderValue::from_static("false"),
+    );
+    answer
 }
 
 /// The request's model as Stargate named it (`x-model`), trimmed; `None` when absent or empty.
@@ -246,33 +444,23 @@ fn request_model(inbound: &HeaderMap) -> Option<&str> {
         .filter(|model| !model.is_empty())
 }
 
-/// `x-priority` as a rank; absent or malformed is `None` (lowest priority).
-fn request_rank(inbound: &HeaderMap) -> Option<u32> {
-    inbound
-        .get(headers::HEADER_PRIORITY)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.trim().parse().ok())
-}
-
 // D-PXY-07 (SRD PXY-05), D-PXY-12 (SRD PXY-05, PXY-06, ING-11), D-PXY-08 (SRD PXY-14): the
 // request the router sees.
 /// The `http::Request` the frontend's router serves for a tunnel request: the request line from
 /// the head, pool-link's engine headers (internal, hop-by-hop and inbound priority headers
-/// removed; route rules applied), both Dynamo priority headers derived from `x-priority` with
-/// `priority_ceiling`, and `x-dynamo-session-id` from the conversation key when the caller sent
-/// no session key. Fails when the path is not a valid request target.
+/// removed; route rules applied), both Dynamo priority headers derived from `rank` (the
+/// validated `x-priority`) with `priority_ceiling`, and `x-dynamo-session-id` from the
+/// conversation key when the caller sent no session key. Fails when the path is not a valid
+/// request target.
 pub(crate) fn engine_request(
     head: &RequestHead,
     body: Body,
+    rank: Option<u32>,
     priority_ceiling: u32,
 ) -> Result<Request<Body>, HandlerError> {
     let uri: Uri = head.path_and_query.parse()?;
     let mut engine_headers = headers::engine_request_headers(&head.path_and_query, &head.headers);
-    headers::apply_dynamo_priority_headers(
-        request_rank(&head.headers),
-        priority_ceiling,
-        &mut engine_headers,
-    );
+    headers::apply_dynamo_priority_headers(rank, priority_ceiling, &mut engine_headers);
     if let Some(session) = headers::engine_session_id(&head.headers) {
         engine_headers.insert(
             HeaderName::from_static(headers::HEADER_DYNAMO_SESSION_ID),
@@ -303,48 +491,6 @@ fn tunnel_body(body: RequestBody) -> Body {
     }))
 }
 
-// D-PXY-02 (SRD PXY-03, BKD-02): stream the frontend's response; stop the work when Stargate
-// stops reading.
-/// Sends every data frame of `body` as one tunnel body frame, then finishes the response.
-/// Returns an error, so the stream is reset, when Stargate stopped the stream (the body is then
-/// dropped, which cancels the request) or the body failed mid-stream.
-async fn stream_response_body(
-    mut body: Body,
-    response: &mut TunnelResponse,
-) -> Result<(), HandlerError> {
-    let stopped = response.stopped();
-    tokio::pin!(stopped);
-    loop {
-        let frame = tokio::select! {
-            biased;
-            () = &mut stopped => return Err(cancelled()),
-            frame = body.frame() => frame,
-        };
-        let Some(frame) = frame else {
-            break;
-        };
-        // Trailers are not relayed: the tunnel framing carries none (pool-link `client`).
-        if let Ok(chunk) = frame?.into_data()
-            && !chunk.is_empty()
-        {
-            response.send_body(chunk).await?;
-        }
-    }
-    response.finish()?;
-    Ok(())
-}
-
-/// Sends a complete response generated here (a refusal or an L2 error).
-async fn send_complete(
-    response: &mut TunnelResponse,
-    answer: ErrorResponse,
-) -> Result<(), HandlerError> {
-    response.send_head(answer.status, answer.headers).await?;
-    response.send_body(Bytes::from(answer.body)).await?;
-    response.finish()?;
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use axum::http::{HeaderValue, Method};
@@ -366,8 +512,16 @@ mod tests {
         }
     }
 
+    /// `x-priority` as the handler passes it after validation (tests only).
+    fn rank(head: &RequestHead) -> Option<u32> {
+        head.headers
+            .get("x-priority")
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.trim().parse().ok())
+    }
+
     fn engine_headers(head: &RequestHead) -> HeaderMap {
-        engine_request(head, Body::empty(), DEFAULT_PRIORITY_CEILING)
+        engine_request(head, Body::empty(), rank(head), DEFAULT_PRIORITY_CEILING)
             .unwrap()
             .headers()
             .clone()
@@ -396,7 +550,8 @@ mod tests {
                 ("content-type", "application/json"),
             ],
         );
-        let request = engine_request(&head, Body::empty(), DEFAULT_PRIORITY_CEILING).unwrap();
+        let request =
+            engine_request(&head, Body::empty(), rank(&head), DEFAULT_PRIORITY_CEILING).unwrap();
         assert_eq!(request.method(), Method::POST);
         assert_eq!(request.uri(), "/v1/chat/completions?x=1");
         assert_eq!(request.version(), Version::HTTP_11);
@@ -451,20 +606,30 @@ mod tests {
     }
 
     // D-PXY-12 (SRD PXY-05): without x-priority both priority headers are still written, as
-    // Pylon does; a malformed rank reads as absent.
+    // Pylon does.
     #[test]
-    fn missing_or_malformed_priority_is_the_lowest() {
-        for entries in [&[][..], &[("x-priority", "soon")][..]] {
-            let headers = engine_headers(&head("/v1/completions", entries));
-            assert_eq!(headers["x-dynamo-request-priority"], "0");
-            assert_eq!(headers["x-dynamo-request-strict-priority"], "0");
-        }
+    fn missing_priority_is_the_lowest() {
+        let headers = engine_headers(&head("/v1/completions", &[]));
+        assert_eq!(headers["x-dynamo-request-priority"], "0");
+        assert_eq!(headers["x-dynamo-request-strict-priority"], "0");
+    }
+
+    // D-PXY-12 (SRD ING-11, PXY-06): a missing required header or a malformed x-priority is a
+    // non-retryable 400 invalid_request.
+    #[test]
+    fn invalid_request_is_not_retryable() {
+        let answer = invalid_request(Some("req-1"), None, "missing required x-model header");
+        assert_eq!(answer.status, StatusCode::BAD_REQUEST);
+        assert_eq!(answer.headers["x-stargate-retryable"], "false");
+        assert_eq!(answer.headers["x-stargate-error-code"], "invalid_request");
+        let signal = refusal::RefusalSignal::parse(answer.status, &answer.headers);
+        assert!(!signal.retryable);
     }
 
     #[test]
     fn invalid_path_is_an_error() {
         let head = head("not a path", &[]);
-        assert!(engine_request(&head, Body::empty(), DEFAULT_PRIORITY_CEILING).is_err());
+        assert!(engine_request(&head, Body::empty(), None, DEFAULT_PRIORITY_CEILING).is_err());
     }
 
     #[test]

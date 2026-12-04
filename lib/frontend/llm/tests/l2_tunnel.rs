@@ -3,14 +3,14 @@
 
 //! The Dynamo frontend as an L2 pool proxy, end to end over a real QUIC tunnel (SDD 3.5).
 //!
-//! An in-process Stargate replica (a quinn server with a test certificate that answers handshake
-//! v2 and opens raw QUIC request streams, as pool-link's own client tests do) accepts the tunnel
-//! that `dynamo_llm::l2::start_tunnel` dials, then sends requests over it. The frontend is
-//! Dynamo's own `HttpService` with in-process engines (`common/l2_frontend.rs`). No HTTP listener
-//! is started: every request reaches the frontend through the tunnel handler only.
+//! An in-process Stargate replica (`common/l2_stargate.rs`) accepts the tunnel that
+//! `dynamo_llm::l2::start_tunnel` dials, then sends requests over it. The frontend is Dynamo's
+//! own `HttpService` with in-process engines (`common/l2_frontend.rs`). No HTTP listener is
+//! started: every request reaches the frontend through the tunnel handler only. The entrypoint
+//! wiring (listener, drain, graceful guard) is `l2_entrypoint.rs`.
 //!
-//! Covers D-PXY-01, D-PXY-02, D-PXY-03, D-PXY-06, D-PXY-07, D-PXY-08, D-PXY-12 and D-API-10;
-//! build with `--features l2`:
+//! Covers D-PXY-01, D-PXY-02, D-PXY-03, D-PXY-05, D-PXY-06, D-PXY-07, D-PXY-08, D-PXY-12 and
+//! D-API-10; build with `--features l2`:
 //!
 //! ```text
 //! cargo test -p dynamo-llm --features l2 --test l2_tunnel
@@ -21,110 +21,55 @@
 #[allow(dead_code)]
 #[path = "common/l2_frontend.rs"]
 mod l2_frontend;
+#[allow(dead_code)]
+#[path = "common/l2_stargate.rs"]
+mod l2_stargate;
 
 use std::collections::BTreeMap;
-use std::future::IntoFuture;
-use std::net::SocketAddr;
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use axum::http::{HeaderMap, HeaderName, HeaderValue};
 use bytes::Bytes;
-use dynamo_llm::l2::{L2StartOptions, L2Tunnel, PoolConfig, start_tunnel};
-use dynamo_pool_link::client::{
-    BackoffConfig, ReplicaStatus, ReplicaTarget, TlsTrust, TunnelClientConfig,
-};
-use dynamo_pool_link::refusal::RefusalSignal;
-use dynamo_pool_link::wire::{self, HandshakeAck, PROTOCOL_VERSION, RecvBodyFrame};
+use dynamo_llm::l2::{FrontendTunnelHandler, L2StartOptions, L2Tunnel, PoolConfig, start_tunnel};
+use dynamo_pool_link::client::{ReplicaStatus, TunnelClient};
+use dynamo_pool_link::refusal::RefusalScope;
+use dynamo_pool_link::wire::{self, RecvBodyFrame};
 use l2_frontend::{
     DEADLINE_MODEL, ECHO_MODEL, Frontend, NOT_FOUND_MODEL, OVERLOADED_MODEL, SILENT_MODEL, Seen,
     UNAVAILABLE_MODEL, frontend, within,
 };
-use quinn::Endpoint;
-use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
-use serde_json::{Value, json};
+use l2_stargate::{
+    TestStargate, assert_draining_refusal, assert_no_internal_headers, chat, chat_body, read_head,
+    read_response, send_request, stargate_headers, streamed_content, tunnel_headers,
+};
+use serde_json::json;
+use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
-const SERVER_NAME: &str = "stargate-0.us-east.l2.test";
-const REPLICA_ID: &str = "frontend-pod-uid";
 const CONVERSATION_KEY: &str = "ck1:0123456789abcdef";
-
-// ---------------------------------------------------------------------------------------------
-// The Stargate replica
-
-/// A Stargate replica's QUIC listener with a certificate for [`SERVER_NAME`].
-struct TestStargate {
-    endpoint: Endpoint,
-    cert: CertificateDer<'static>,
-}
-
-impl TestStargate {
-    fn start() -> Self {
-        let certified = rcgen::generate_simple_self_signed(vec![SERVER_NAME.to_owned()]).unwrap();
-        let cert = certified.cert.der().clone();
-        let key =
-            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(certified.key_pair.serialize_der()));
-        let tls = rustls::ServerConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .unwrap()
-        .with_no_client_auth()
-        .with_single_cert(vec![cert.clone()], key)
-        .unwrap();
-        let server_config = quinn::ServerConfig::with_crypto(Arc::new(
-            quinn::crypto::rustls::QuicServerConfig::try_from(tls).unwrap(),
-        ));
-        let endpoint = Endpoint::server(server_config, "127.0.0.1:0".parse().unwrap()).unwrap();
-        Self { endpoint, cert }
-    }
-
-    fn addr(&self) -> SocketAddr {
-        self.endpoint.local_addr().unwrap()
-    }
-
-    fn target(&self) -> ReplicaTarget {
-        ReplicaTarget::new(self.addr().to_string(), SERVER_NAME)
-    }
-
-    fn client_config(&self) -> TunnelClientConfig {
-        let mut config =
-            TunnelClientConfig::new(REPLICA_ID, TlsTrust::Roots(vec![self.cert.clone()]));
-        config.backoff = BackoffConfig {
-            initial: Duration::from_millis(20),
-            max: Duration::from_millis(80),
-            reset_after: Duration::from_secs(60),
-        };
-        config.drain_timeout = Duration::from_secs(5);
-        config.close_linger = Duration::from_millis(50);
-        config.connect_timeout = Duration::from_secs(8);
-        config
-    }
-
-    /// Accepts the tunnel and answers its handshake with a v2 ack, as Stargate's acceptor does.
-    async fn accept(&self) -> quinn::Connection {
-        let incoming = within(self.endpoint.accept()).await.unwrap();
-        let connection = within(incoming.into_future()).await.unwrap();
-        let (mut send, mut recv) = within(connection.accept_bi()).await.unwrap();
-        let request = wire::read_handshake(&mut recv).await.unwrap();
-        assert_eq!(request.replica_id.as_deref(), Some(REPLICA_ID));
-        let ack = HandshakeAck {
-            accepted: true,
-            reason: String::new(),
-            protocol_version: PROTOCOL_VERSION,
-            stargate_id: Some("us-east/stargate-0".to_owned()),
-            lease_ms: 30_000,
-            heartbeat_ms: 1_000,
-        };
-        wire::write_handshake_ack(&mut send, &ack).await.unwrap();
-        send.finish().unwrap();
-        connection
-    }
-}
+/// Declared by the test pool, served by no engine of the test frontend.
+const DECLARED_MISSING_MODEL: &str = "declared-missing-model";
 
 fn pool() -> PoolConfig {
-    PoolConfig::parse(&json!({"models": [{"name": ECHO_MODEL}]}).to_string()).unwrap()
+    PoolConfig::parse(
+        &json!({"models": [{"name": ECHO_MODEL}, {"name": DECLARED_MISSING_MODEL}]}).to_string(),
+    )
+    .unwrap()
+}
+
+fn options(shutdown: &CancellationToken) -> L2StartOptions {
+    L2StartOptions {
+        drain_timeout: Duration::from_secs(5),
+        ..L2StartOptions::new(shutdown.clone())
+    }
+}
+
+/// Waits until the tunnel reports itself connected.
+async fn wait_connected(tunnel: &L2Tunnel) {
+    let mut status = tunnel.status();
+    within(status.wait_for(|status| matches!(status, ReplicaStatus::Connected(_))))
+        .await
+        .unwrap();
 }
 
 /// The frontend's tunnel to `stargate`, connected; it drains when `shutdown` is cancelled.
@@ -138,182 +83,12 @@ async fn connect(
         stargate.target(),
         stargate.client_config(),
         pool(),
-        L2StartOptions {
-            drain_timeout: Duration::from_secs(5),
-            ..L2StartOptions::new(shutdown.clone())
-        },
+        options(shutdown),
     )
     .unwrap();
     let connection = stargate.accept().await;
-    let mut status = tunnel.status();
-    within(status.wait_for(|status| matches!(status, ReplicaStatus::Connected(_))))
-        .await
-        .unwrap();
+    wait_connected(&tunnel).await;
     (tunnel, connection)
-}
-
-// ---------------------------------------------------------------------------------------------
-// Requests, as Stargate sends them
-
-fn tunnel_headers(entries: &[(&str, &str)]) -> HeaderMap {
-    entries
-        .iter()
-        .map(|(name, value)| {
-            (
-                HeaderName::from_bytes(name.as_bytes()).unwrap(),
-                HeaderValue::from_str(value).unwrap(),
-            )
-        })
-        .collect()
-}
-
-/// The headers Stargate adds to every request for `model`.
-fn stargate_headers(request_id: &str, model: &str) -> Vec<(String, String)> {
-    [
-        ("x-request-id", request_id),
-        ("x-model", model),
-        ("x-input-tokens", "8"),
-        ("content-type", "application/json"),
-    ]
-    .iter()
-    .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
-    .collect()
-}
-
-/// Opens a request stream, sends the head and the whole body, and ends the upload.
-async fn send_request(
-    connection: &quinn::Connection,
-    path: &str,
-    headers: &[(String, String)],
-    body: &Value,
-) -> wire::RecvStream {
-    let (send, recv) = within(connection.open_bi()).await.unwrap();
-    let mut send = wire::SendStream::new(send);
-    let mut head = tunnel_headers(&[("x-method", "POST"), ("x-path", path)]);
-    for (name, value) in headers {
-        head.append(
-            HeaderName::from_bytes(name.as_bytes()).unwrap(),
-            HeaderValue::from_str(value).unwrap(),
-        );
-    }
-    send.send_header(head).await.unwrap();
-    send.send_body(Bytes::from(serde_json::to_vec(body).unwrap()))
-        .await
-        .unwrap();
-    send.finish().unwrap();
-    wire::RecvStream::new(recv)
-}
-
-fn chat_body(model: &str, prompt: &str, stream: bool) -> Value {
-    json!({
-        "model": model,
-        "messages": [{"role": "user", "content": prompt}],
-        "stream": stream,
-        "max_tokens": 4096,
-    })
-}
-
-struct TestResponse {
-    status: u16,
-    headers: HeaderMap,
-    /// One entry per tunnel body frame.
-    frames: Vec<Bytes>,
-}
-
-impl TestResponse {
-    fn body(&self) -> Vec<u8> {
-        self.frames.concat()
-    }
-
-    fn text(&self) -> String {
-        String::from_utf8(self.body()).unwrap()
-    }
-
-    fn json(&self) -> Value {
-        serde_json::from_slice(&self.body()).unwrap()
-    }
-
-    fn signal(&self) -> RefusalSignal {
-        RefusalSignal::parse(
-            axum::http::StatusCode::from_u16(self.status).unwrap(),
-            &self.headers,
-        )
-    }
-}
-
-async fn read_head(recv: &mut wire::RecvStream) -> (u16, HeaderMap) {
-    let mut headers = within(recv.recv_header()).await.unwrap();
-    let status = headers
-        .remove("x-status")
-        .expect("x-status")
-        .to_str()
-        .unwrap()
-        .parse()
-        .unwrap();
-    (status, headers)
-}
-
-async fn read_response(mut recv: wire::RecvStream) -> TestResponse {
-    let (status, headers) = read_head(&mut recv).await;
-    let mut frames = Vec::new();
-    loop {
-        match within(recv.recv_body()).await.unwrap() {
-            RecvBodyFrame::Body(chunk) => frames.push(chunk),
-            RecvBodyFrame::End => break,
-            RecvBodyFrame::TrailersReady => panic!("tunnel responses carry no trailers"),
-        }
-    }
-    TestResponse {
-        status,
-        headers,
-        frames,
-    }
-}
-
-async fn chat(
-    connection: &quinn::Connection,
-    request_id: &str,
-    model: &str,
-    extra: &[(&str, &str)],
-    stream: bool,
-) -> TestResponse {
-    let mut headers = stargate_headers(request_id, model);
-    headers.extend(
-        extra
-            .iter()
-            .map(|(name, value)| ((*name).to_owned(), (*value).to_owned())),
-    );
-    let recv = send_request(
-        connection,
-        "/v1/chat/completions",
-        &headers,
-        &chat_body(model, "hello", stream),
-    )
-    .await;
-    read_response(recv).await
-}
-
-fn assert_no_internal_headers(headers: &HeaderMap) {
-    for name in headers.keys() {
-        assert!(
-            !name.as_str().starts_with("x-stargate-"),
-            "unexpected internal header {name}"
-        );
-    }
-}
-
-/// The streamed SSE text with the `data:` payloads concatenated.
-fn streamed_content(text: &str) -> String {
-    text.lines()
-        .filter_map(|line| line.strip_prefix("data: "))
-        .filter(|data| *data != "[DONE]")
-        .filter_map(|data| serde_json::from_str::<Value>(data).ok())
-        .filter_map(|chunk| {
-            chunk["choices"][0]["delta"]["content"]
-                .as_str()
-                .map(str::to_owned)
-        })
-        .collect()
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -371,6 +146,7 @@ async fn unregistered_model_404_is_an_evict_refusal() {
         "upstream_model_unregistered"
     );
     assert_eq!(headers["x-stargate-refusal-scope"], "evict");
+    assert!(!headers.contains_key("x-stargate-retry-after-ms"));
     assert_eq!(headers["x-request-id"], "req-404");
     let signal = response.signal();
     assert!(signal.retryable);
@@ -422,6 +198,8 @@ async fn overload_deadline_and_unavailable_become_refusals() {
             assert_eq!(headers["x-stargate-retryable"], "true", "{model}");
             assert_eq!(headers["x-stargate-retry-reason"], reason, "{model}");
             assert_eq!(headers["x-stargate-refusal-scope"], "transient", "{model}");
+            // D-PXY-03 (SRD PXY-04): a transient refusal always says when to come back.
+            assert_eq!(headers["x-stargate-retry-after-ms"], "1000", "{model}");
             assert_eq!(headers["x-request-id"], "req-refused");
             assert!(!headers.contains_key("x-stargate-error-code"), "{model}");
             assert_eq!(
@@ -592,19 +370,6 @@ async fn cancellation_before_the_head_kills_the_request() {
     tunnel.stop().await;
 }
 
-/// Asserts the draining refusal pool-link defines (503, `draining`, transient, 1 s).
-fn assert_draining_refusal(response: &TestResponse, request_id: &str) {
-    assert_eq!(response.status, 503);
-    let headers = &response.headers;
-    assert_eq!(headers["x-stargate-retryable"], "true");
-    assert_eq!(headers["x-stargate-retry-reason"], "draining");
-    assert_eq!(headers["x-stargate-refusal-scope"], "transient");
-    assert_eq!(headers["x-stargate-retry-after-ms"], "1000");
-    assert_eq!(headers["x-stargate-error-code"], "draining");
-    assert_eq!(headers["x-request-id"], request_id);
-    assert_eq!(response.json()["error"]["code"], "draining");
-}
-
 // D-PXY-06 (SRD PXY-09, MDL-08): on the frontend's shutdown the tunnel refuses new requests
 // with `draining` while an in-flight response finishes.
 #[tokio::test]
@@ -662,6 +427,293 @@ async fn draining_frontend_refuses_tunnel_requests() {
     frontend.service.state().start_draining();
     let refused = chat(&connection, "req-draining", ECHO_MODEL, &[], true).await;
     assert_draining_refusal(&refused, "req-draining");
+    assert!(frontend.echo.seen.lock().unwrap().is_empty());
+
+    tunnel.stop().await;
+}
+
+// D-API-10 (SRD PXY-04, BKD-08): a model the pool declares but this replica has not registered
+// (not discovered yet, or its workers failed) is a transient 503 for this replica only, never an
+// eviction of the model from the whole pool.
+#[tokio::test]
+async fn declared_model_missing_here_is_a_transient_refusal() {
+    let frontend = frontend();
+    let stargate = TestStargate::start();
+    let shutdown = CancellationToken::new();
+    let (tunnel, connection) = connect(&frontend, &stargate, &shutdown).await;
+
+    let response = chat(
+        &connection,
+        "req-declared",
+        DECLARED_MISSING_MODEL,
+        &[],
+        true,
+    )
+    .await;
+    assert_eq!(response.status, 503);
+    let headers = &response.headers;
+    assert_eq!(headers["x-stargate-retryable"], "true");
+    assert_eq!(headers["x-stargate-retry-reason"], "upstream_unavailable");
+    assert_eq!(headers["x-stargate-refusal-scope"], "transient");
+    assert_eq!(headers["x-stargate-retry-after-ms"], "1000");
+    assert_eq!(headers["x-request-id"], "req-declared");
+    assert_eq!(response.signal().effective_scope(), RefusalScope::Transient);
+    assert_eq!(response.json()["error"]["code"], "upstream_unavailable");
+
+    tunnel.stop().await;
+}
+
+// D-PXY-12 (SRD ING-11, PXY-06): the required and typed headers are checked as Pylon checks them;
+// a failure is a non-retryable 400 that never reaches the router.
+#[tokio::test]
+async fn required_headers_are_checked() {
+    let frontend = frontend();
+    let stargate = TestStargate::start();
+    let shutdown = CancellationToken::new();
+    let (tunnel, connection) = connect(&frontend, &stargate, &shutdown).await;
+
+    let complete = stargate_headers("req-headers", ECHO_MODEL);
+    for (missing, extra, expected) in [
+        ("x-request-id", None, "missing required x-request-id header"),
+        ("x-model", None, "missing required x-model header"),
+        (
+            "x-input-tokens",
+            None,
+            "missing required x-input-tokens header",
+        ),
+        (
+            "",
+            Some(("x-priority", "soon")),
+            "invalid x-priority header",
+        ),
+        (
+            "",
+            Some(("x-input-tokens", "many")),
+            "invalid x-input-tokens header",
+        ),
+    ] {
+        let mut headers: Vec<_> = complete
+            .iter()
+            .filter(|(name, _)| name != missing)
+            .filter(|(name, _)| extra.is_none_or(|(extra, _)| name != extra))
+            .cloned()
+            .collect();
+        if let Some((name, value)) = extra {
+            headers.push((name.to_owned(), value.to_owned()));
+        }
+        let recv = send_request(
+            &connection,
+            "/v1/chat/completions",
+            &headers,
+            &chat_body(ECHO_MODEL, "hello", true),
+        )
+        .await;
+        let response = read_response(recv).await;
+        assert_eq!(response.status, 400, "{expected}");
+        assert_eq!(response.headers["x-stargate-retryable"], "false");
+        assert_eq!(response.headers["x-stargate-error-code"], "invalid_request");
+        assert!(!response.signal().retryable);
+        let body = response.json();
+        assert_eq!(body["error"]["code"], "invalid_request");
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains(expected),
+            "{body}"
+        );
+    }
+    assert!(frontend.echo.seen.lock().unwrap().is_empty());
+
+    tunnel.stop().await;
+}
+
+// D-PXY-05 (SRD PXY-08, MDL-02): the tunnel is not dialed before the first discovery sync, so no
+// request reaches a replica that cannot yet tell a model it serves from one it does not.
+#[tokio::test]
+async fn tunnel_waits_for_the_first_discovery_sync() {
+    let frontend = frontend();
+    let stargate = TestStargate::start();
+    let shutdown = CancellationToken::new();
+    let (synced, initial_sync) = watch::channel(false);
+    let tunnel = start_tunnel(
+        &frontend.service,
+        stargate.target(),
+        stargate.client_config(),
+        pool(),
+        L2StartOptions {
+            initial_sync: Some(initial_sync),
+            ..options(&shutdown)
+        },
+    )
+    .unwrap();
+
+    // Held: no connection, the tunnel still idle.
+    let early = tokio::time::timeout(Duration::from_millis(300), stargate.endpoint.accept()).await;
+    assert!(early.is_err(), "the tunnel dialed before the first sync");
+    assert_eq!(*tunnel.status().borrow(), ReplicaStatus::Idle);
+
+    synced.send_replace(true);
+    let connection = stargate.accept().await;
+    wait_connected(&tunnel).await;
+    let response = chat(&connection, "req-synced", ECHO_MODEL, &[], true).await;
+    assert_eq!(response.status, 200);
+
+    tunnel.stop().await;
+}
+
+// D-PXY-05 (SRD PXY-08): the hold is bounded; past it the tunnel dials anyway.
+#[tokio::test]
+async fn initial_sync_hold_is_bounded() {
+    let frontend = frontend();
+    let stargate = TestStargate::start();
+    let shutdown = CancellationToken::new();
+    let (_never_synced, initial_sync) = watch::channel(false);
+    let tunnel = start_tunnel(
+        &frontend.service,
+        stargate.target(),
+        stargate.client_config(),
+        pool(),
+        L2StartOptions {
+            initial_sync: Some(initial_sync),
+            initial_sync_hold: Duration::from_millis(200),
+            ..options(&shutdown)
+        },
+    )
+    .unwrap();
+    let _connection = stargate.accept().await;
+    wait_connected(&tunnel).await;
+    tunnel.stop().await;
+}
+
+// D-PXY-06 (SRD PXY-09), D-PXY-13 (SRD PXY-12): a shutdown during the hold ends the tunnel
+// without dialing.
+#[tokio::test]
+async fn shutdown_during_the_hold_never_dials() {
+    let frontend = frontend();
+    let stargate = TestStargate::start();
+    let shutdown = CancellationToken::new();
+    let (_never_synced, initial_sync) = watch::channel(false);
+    let tunnel = start_tunnel(
+        &frontend.service,
+        stargate.target(),
+        stargate.client_config(),
+        pool(),
+        L2StartOptions {
+            initial_sync: Some(initial_sync),
+            ..options(&shutdown)
+        },
+    )
+    .unwrap();
+    shutdown.cancel();
+    within(tunnel.stop()).await;
+    let late = tokio::time::timeout(Duration::from_millis(300), stargate.endpoint.accept()).await;
+    assert!(late.is_err(), "the tunnel dialed after the shutdown");
+}
+
+// BKD-02: a Stargate that stops reading without stopping the stream cannot hold the request: the
+// write-idle timeout resets the stream and cancels the request.
+#[tokio::test]
+async fn stalled_reader_hits_the_write_idle_timeout() {
+    let frontend = frontend();
+    let stargate = TestStargate::start();
+    let handler = FrontendTunnelHandler::new(&frontend.service)
+        .with_write_idle_timeout(Duration::from_millis(300));
+    let client = TunnelClient::new(stargate.client_config(), handler).unwrap();
+    let (replica, _status) = client.replica(stargate.target()).unwrap();
+    let shutdown = CancellationToken::new();
+    let task = tokio::spawn(replica.run(shutdown.clone()));
+    let connection = stargate.accept().await;
+
+    let mut recv = send_request(
+        &connection,
+        l2_frontend::LARGE_ROUTE,
+        &stargate_headers("req-stall", ECHO_MODEL),
+        &json!({}),
+    )
+    .await;
+    let (status, _) = read_head(&mut recv).await;
+    assert_eq!(status, 200);
+    // Stop reading long past the write-idle timeout, then drain what was buffered.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let mut received = 0usize;
+    let reset = loop {
+        match within(recv.recv_body()).await {
+            Ok(RecvBodyFrame::Body(chunk)) => received += chunk.len(),
+            Ok(RecvBodyFrame::End) => break false,
+            Ok(RecvBodyFrame::TrailersReady) => panic!("no trailers"),
+            Err(_) => break true,
+        }
+    };
+    assert!(reset, "the stalled response was not reset");
+    assert!(received < l2_frontend::LARGE_BODY_BYTES);
+
+    shutdown.cancel();
+    within(task).await.unwrap();
+}
+
+// D-PXY-02 (SRD PXY-02, BKD-02): a request body Stargate uploads in several frames reaches the
+// router whole.
+#[tokio::test]
+async fn request_body_streams_in_frames() {
+    let frontend = frontend();
+    let stargate = TestStargate::start();
+    let shutdown = CancellationToken::new();
+    let (tunnel, connection) = connect(&frontend, &stargate, &shutdown).await;
+
+    let body = serde_json::to_vec(&chat_body(ECHO_MODEL, "hello", true)).unwrap();
+    let (send, recv) = within(connection.open_bi()).await.unwrap();
+    let mut send = wire::SendStream::new(send);
+    let mut head = tunnel_headers(&[("x-method", "POST"), ("x-path", "/v1/chat/completions")]);
+    for (name, value) in stargate_headers("req-frames", ECHO_MODEL) {
+        head.append(
+            axum::http::HeaderName::from_bytes(name.as_bytes()).unwrap(),
+            axum::http::HeaderValue::from_str(&value).unwrap(),
+        );
+    }
+    send.send_header(head).await.unwrap();
+    for chunk in body.chunks(7) {
+        send.send_body(Bytes::copy_from_slice(chunk)).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    send.finish().unwrap();
+    let response = read_response(wire::RecvStream::new(recv)).await;
+    assert_eq!(response.status, 200, "{}", response.text());
+    assert_eq!(streamed_content(&response.text()), "hello");
+
+    tunnel.stop().await;
+}
+
+// D-PXY-02 (SRD PXY-02, BKD-02): an upload that fails mid-body never reaches the engine.
+#[tokio::test]
+async fn request_body_reset_mid_upload_never_reaches_the_engine() {
+    let frontend = frontend();
+    let stargate = TestStargate::start();
+    let shutdown = CancellationToken::new();
+    let (tunnel, connection) = connect(&frontend, &stargate, &shutdown).await;
+
+    let body = serde_json::to_vec(&chat_body(ECHO_MODEL, "hello", true)).unwrap();
+    let (send, recv) = within(connection.open_bi()).await.unwrap();
+    let mut send = wire::SendStream::new(send);
+    let mut head = tunnel_headers(&[("x-method", "POST"), ("x-path", "/v1/chat/completions")]);
+    for (name, value) in stargate_headers("req-reset", ECHO_MODEL) {
+        head.append(
+            axum::http::HeaderName::from_bytes(name.as_bytes()).unwrap(),
+            axum::http::HeaderValue::from_str(&value).unwrap(),
+        );
+    }
+    send.send_header(head).await.unwrap();
+    send.send_body(Bytes::copy_from_slice(&body[..body.len() / 2]))
+        .await
+        .unwrap();
+    // Dropping an unfinished send stream resets the upload.
+    drop(send);
+
+    let mut recv = wire::RecvStream::new(recv);
+    if let Ok(headers) = within(recv.recv_header()).await {
+        let status: u16 = headers["x-status"].to_str().unwrap().parse().unwrap();
+        assert!(!(200..300).contains(&status), "a broken upload succeeded");
+    }
     assert!(frontend.echo.seen.lock().unwrap().is_empty());
 
     tunnel.stop().await;

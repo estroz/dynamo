@@ -476,17 +476,22 @@ class FrontendConfig(RouterConfigBase, KvRouterConfigBase, AisPerfConfigBase):
             self.log_rejection_thresholds()
         self.validate_l2()
 
+    @staticmethod
+    def _l2_set(value: Optional[str]) -> bool:
+        """Whether an L2 setting is set; blank counts as unset, as in Rust."""
+        return bool(value and str(value).strip())
+
     def l2_requested(self) -> bool:
         """Whether the L2 pool proxy is requested: --l2-seed or --l2-pool-config is set
         (SDD 3.5, D-PXY-13). Without either the frontend starts nothing L2."""
-        return bool(self.l2_seed or self.l2_pool_config)
+        return self._l2_set(self.l2_seed) or self._l2_set(self.l2_pool_config)
 
     def validate_l2(self) -> None:
-        """The checks the Rust entrypoint makes on the DYN_L2_* variables
+        """The checks the Rust entrypoint makes on the L2 settings
         (lib/frontend/llm/src/l2/config.rs), made here so they fail as flag errors."""
         if not self.l2_requested():
             return
-        if not (self.l2_seed and self.l2_pool_config):
+        if not (self._l2_set(self.l2_seed) and self._l2_set(self.l2_pool_config)):
             raise ValueError("--l2-seed and --l2-pool-config must be set together")
         if self.interactive or self.kserve_grpc_server:
             mode_flag = "--interactive" if self.interactive else "--kserve-grpc-server"
@@ -494,11 +499,11 @@ class FrontendConfig(RouterConfigBase, KvRouterConfigBase, AisPerfConfigBase):
                 "--l2-seed is only supported by the HTTP frontend, "
                 f"so it cannot be combined with {mode_flag}"
             )
-        if self.l2_tls_ca_path and self.l2_tls_insecure:
+        if self._l2_set(self.l2_tls_ca_path) and self.l2_tls_insecure:
             raise ValueError(
                 "--l2-tls-ca-path and --l2-tls-insecure are mutually exclusive"
             )
-        if not self.l2_tls_ca_path and not self.l2_tls_insecure:
+        if not self._l2_set(self.l2_tls_ca_path) and not self.l2_tls_insecure:
             raise ValueError(
                 "L2 needs --l2-tls-ca-path, or --l2-tls-insecure for local development"
             )
@@ -1260,7 +1265,9 @@ class FrontendArgGroup(ArgGroup):
             default=None,
             help=(
                 "This replica's L2 ID. Default: POD_UID, else HOSTNAME, else "
-                "/etc/hostname."
+                "/etc/hostname. Must be unique per frontend process: two frontends "
+                "with one ID displace each other at Stargate. In Kubernetes set "
+                "POD_UID from the downward API (metadata.uid)."
             ),
             env=self.env,
         )
@@ -1290,7 +1297,8 @@ class FrontendArgGroup(ArgGroup):
             default=False,
             help=(
                 "Do not verify Stargate's certificate. For local development only; "
-                "excludes --l2-tls-ca-path."
+                "excludes --l2-tls-ca-path. With --l2-token-file the pool token is "
+                "sent to an unverified peer."
             ),
             env=self.env,
         )

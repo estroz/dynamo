@@ -1831,11 +1831,40 @@ impl Metrics {
     }
 
     /// Snapshot existing metric handles; counters are never reset by publication.
+    ///
+    /// Each call advances the frame `sequence`, so only the frame publisher calls it: the Pool
+    /// Relay reads the first frame it sees as counting from zero only when its sequence is 1.
+    /// Other readers use [`Self::frontend_load_snapshot`].
     pub fn frontend_load(
         &self,
         frontend_instance_id: u64,
         is_serving_ready: bool,
         models: Vec<ModelLoadView>,
+    ) -> FrontendLoadFrame {
+        let sequence = self.load_sequence.fetch_add(1, Relaxed) + 1;
+        self.build_frontend_load(frontend_instance_id, is_serving_ready, models, sequence)
+    }
+
+    /// The same frame as [`Self::frontend_load`] without advancing the sequence: it carries the
+    /// sequence of the last frame `frontend_load` built (0 before the first). For in-process
+    /// readers that are not the publisher, such as the L2 relay load source in `dynamo-llm`, so
+    /// they never change what the publisher sends.
+    pub fn frontend_load_snapshot(
+        &self,
+        frontend_instance_id: u64,
+        is_serving_ready: bool,
+        models: Vec<ModelLoadView>,
+    ) -> FrontendLoadFrame {
+        let sequence = self.load_sequence.load(Relaxed);
+        self.build_frontend_load(frontend_instance_id, is_serving_ready, models, sequence)
+    }
+
+    fn build_frontend_load(
+        &self,
+        frontend_instance_id: u64,
+        is_serving_ready: bool,
+        models: Vec<ModelLoadView>,
+        sequence: u64,
     ) -> FrontendLoadFrame {
         let mut totals = HashMap::<String, RequestTotals>::new();
         for family in self.request_started_counter.collect() {
@@ -1928,7 +1957,7 @@ impl Metrics {
         FrontendLoadFrame {
             frontend_instance_id,
             incarnation: self.load_incarnation,
-            sequence: self.load_sequence.fetch_add(1, Relaxed) + 1,
+            sequence,
             is_serving_ready,
             models,
         }
@@ -3091,6 +3120,21 @@ mod tests {
         assert_eq!(finished.totals.requests_completed, 1);
         assert_eq!(finished.totals.input_tokens, 14);
         assert_eq!(finished.totals.output_tokens, 5);
+    }
+
+    /// A snapshot reader never changes the publisher's sequence (the Pool Relay counts from
+    /// zero only for a first frame with sequence 1).
+    #[test]
+    fn frontend_load_snapshots_do_not_advance_the_sequence() {
+        let metrics = Metrics::new();
+        let before = metrics.frontend_load_snapshot(7, true, Vec::new());
+        assert_eq!(before.sequence, 0);
+        let first = metrics.frontend_load(7, true, Vec::new());
+        assert_eq!(first.sequence, 1);
+        let snapshot = metrics.frontend_load_snapshot(7, true, Vec::new());
+        assert_eq!(snapshot.sequence, 1);
+        assert_eq!(snapshot.incarnation, first.incarnation);
+        assert_eq!(metrics.frontend_load(7, true, Vec::new()).sequence, 2);
     }
 
     #[test]

@@ -987,6 +987,24 @@ impl HttpService {
         self.router.clone()
     }
 
+    // D-PXY-13 (SRD PXY-12, PRC-03): additive; the L2 entrypoint binds before it dials.
+    /// Binds `{host}:{port}` as [`Self::run`] does, with the same backlog and the same error for
+    /// a port in use, for a caller that must know the listener is bound before it starts serving
+    /// requests through [`Self::router`] (the L2 tunnel): a bind failure then ends startup
+    /// before any request was accepted. Pass the listener to [`Self::run_with_listener`].
+    pub fn bind_listener(&self) -> Result<tokio::net::TcpListener> {
+        let protocol = if self.enable_tls { "HTTPS" } else { "HTTP" };
+        let addr = listen_socket_addr(&self.host, self.port)?;
+        dynamo_http_server::server::bind_listener(addr).map_err(|error| match error.kind() {
+            std::io::ErrorKind::AddrInUse => anyhow::anyhow!(
+                "Failed to start {protocol} server: port {} already in use. Use --http-port to \
+                 specify a different port.",
+                self.port
+            ),
+            _ => anyhow::anyhow!("Failed to start {protocol} server on {addr}: {error}"),
+        })
+    }
+
     pub fn anthropic_api_enabled(&self) -> bool {
         self.state().anthropic_api_enabled()
     }

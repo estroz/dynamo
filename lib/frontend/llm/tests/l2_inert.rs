@@ -21,10 +21,16 @@
 //!   `x-dynamo-request-priority` from a direct client still sets the engine priority.
 //! - Metric names: no series names L2, Stargate, the tunnel or pool-link.
 //! - Routes: no route is added.
+//! - Identical across builds: the response header names of every request above, the metric
+//!   names (the service's own families; not the platform's `process_*` family nor the families
+//!   registered once per process) and the route list are compared with one
+//!   golden file, `tests/data/l2_inert_golden.json`, in both builds. A difference fails one
+//!   build; regenerate the file with `DYNAMO_UPDATE_L2_INERT_GOLDEN=1` only after checking that the
+//!   change is not an L2 leak.
 //! - Outbound connections, tasks and listeners (`l2` build only, where the code exists): with no
-//!   settings, `l2::start_if_configured` returns `None` without building its start options, and
-//!   the runtime has exactly as many tasks, and the process as many open file descriptors (a QUIC
-//!   endpoint is a UDP socket), as before the call.
+//!   settings, `L2Settings::resolve_off_runtime` returns `None`, and the runtime has exactly as
+//!   many tasks, and the process as many open file descriptors (a QUIC endpoint is a UDP socket),
+//!   as before the call. `l2_entrypoint.rs` checks the entrypoint itself.
 
 #[allow(dead_code)]
 #[path = "common/l2_frontend.rs"]
@@ -97,12 +103,104 @@ fn metric_names(exposition: &str) -> BTreeSet<String> {
         .collect()
 }
 
+/// What a direct client observes, compared across builds through the golden file.
+#[derive(Default)]
+struct Observed {
+    /// Response header names per request, in request order.
+    headers: BTreeMap<String, BTreeSet<String>>,
+    metric_names: BTreeSet<String>,
+    routes: BTreeSet<String>,
+}
+
+impl Observed {
+    fn record(&mut self, case: &str, headers: &HeaderMap) {
+        self.headers.insert(
+            case.to_owned(),
+            headers
+                .keys()
+                .map(|name| name.as_str().to_owned())
+                .collect(),
+        );
+    }
+
+    fn to_json(&self) -> Value {
+        json!({
+            "response_header_names": self.headers,
+            "metric_names": self.metric_names,
+            "routes": self.routes,
+        })
+    }
+}
+
+const GOLDEN: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/tests/data/l2_inert_golden.json"
+);
+
+// D-TST-02 (SRD PRC-01), D-PXY-13 (SRD PXY-12): one golden file for both builds.
+fn check_golden(observed: &Observed) {
+    let observed = observed.to_json();
+    if std::env::var_os("DYNAMO_UPDATE_L2_INERT_GOLDEN").is_some() {
+        let mut text = serde_json::to_string_pretty(&observed).unwrap();
+        text.push('\n');
+        std::fs::write(GOLDEN, text).unwrap();
+        return;
+    }
+    let expected: Value = serde_json::from_str(
+        &std::fs::read_to_string(GOLDEN).expect("tests/data/l2_inert_golden.json is missing"),
+    )
+    .unwrap();
+    let differences = golden_differences("", &observed, &expected);
+    assert!(
+        differences.is_empty(),
+        "direct-client headers, metric names or routes differ from \
+         tests/data/l2_inert_golden.json, which both builds (with and without `l2`) must match; \
+         regenerate it with DYNAMO_UPDATE_L2_INERT_GOLDEN=1 only after checking the difference \
+         is not an L2 leak:\n{}",
+        differences.join("\n")
+    );
+}
+
+/// The paths where `observed` and `expected` differ, with the names only one of them has.
+fn golden_differences(path: &str, observed: &Value, expected: &Value) -> Vec<String> {
+    match (observed, expected) {
+        (Value::Object(observed), Value::Object(expected)) => {
+            let keys: BTreeSet<&String> = observed.keys().chain(expected.keys()).collect();
+            keys.into_iter()
+                .flat_map(|key| {
+                    golden_differences(
+                        &format!("{path}/{key}"),
+                        observed.get(key).unwrap_or(&Value::Null),
+                        expected.get(key).unwrap_or(&Value::Null),
+                    )
+                })
+                .collect()
+        }
+        (Value::Array(observed), Value::Array(expected)) => {
+            let extra: Vec<_> = observed.iter().filter(|v| !expected.contains(v)).collect();
+            let missing: Vec<_> = expected.iter().filter(|v| !observed.contains(v)).collect();
+            if extra.is_empty() && missing.is_empty() {
+                Vec::new()
+            } else {
+                vec![format!("{path}: extra {extra:?}, missing {missing:?}")]
+            }
+        }
+        (observed, expected) if observed == expected => Vec::new(),
+        (observed, expected) => vec![format!("{path}: {observed} != {expected}")],
+    }
+}
+
 // D-PXY-13 (SRD PXY-12, PRC-03), D-TST-02 (SRD PRC-01): direct HTTP clients see today's
 // frontend, in both builds.
 #[tokio::test]
 #[serial]
 async fn direct_http_behaviour_is_unchanged() {
     temp_env::async_with_vars(unset_l2_env(), async {
+        // The process-wide metric families (frontend perf, request plane, tokio, transport) are
+        // registered once per process, into the first service built. Build a throwaway service
+        // first so the measured one never holds them, whichever test ran before: the golden file
+        // then lists the per-service families only, the same in every test order.
+        drop(dynamo_llm::http::service::service_v2::HttpService::builder().build().unwrap());
         let frontend = frontend();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
@@ -113,6 +211,7 @@ async fn direct_http_behaviour_is_unchanged() {
             .await;
         let client = client();
         let chat_url = format!("{base}/v1/chat/completions");
+        let mut observed = Observed::default();
 
         // Streaming chat: today's status, content type and body.
         let response = client
@@ -124,6 +223,7 @@ async fn direct_http_behaviour_is_unchanged() {
             .unwrap();
         assert_eq!(response.status().as_u16(), 200);
         assert_no_l2_headers(response.headers(), "streaming chat");
+        observed.record("streaming chat", response.headers());
         assert_eq!(response.headers()["content-type"], "text/event-stream");
         assert_eq!(response.headers()["x-request-id"], "direct-1");
         let text = response.text().await.unwrap();
@@ -138,6 +238,7 @@ async fn direct_http_behaviour_is_unchanged() {
             .unwrap();
         assert_eq!(response.status().as_u16(), 200);
         assert_no_l2_headers(response.headers(), "unary chat");
+        observed.record("unary chat", response.headers());
         let body: Value = response.json().await.unwrap();
         assert_eq!(body["choices"][0]["message"]["content"], "hello");
 
@@ -159,6 +260,7 @@ async fn direct_http_behaviour_is_unchanged() {
                     .unwrap();
                 assert_eq!(response.status().as_u16(), status, "{model}");
                 assert_no_l2_headers(response.headers(), model);
+                observed.record(&format!("{model} stream={stream}"), response.headers());
                 let body: Value = response.json().await.unwrap();
                 assert_eq!(body["code"], status, "{model}");
             }
@@ -177,6 +279,7 @@ async fn direct_http_behaviour_is_unchanged() {
             .unwrap();
         assert_eq!(response.status().as_u16(), 200);
         assert_eq!(response.headers()["x-stargate-retryable"], "true");
+        observed.record("extension route", response.headers());
         let seen: BTreeMap<String, String> = response.json().await.unwrap();
         assert_eq!(seen["x-stargate-conversation-key"], "ck1:0123456789abcdef");
         assert_eq!(seen["x-priority"], "100");
@@ -225,7 +328,19 @@ async fn direct_http_behaviour_is_unchanged() {
             }
         }
 
+        observed.metric_names = names
+            .iter()
+            .filter(|name| !name.starts_with("process_"))
+            .cloned()
+            .collect();
+
         // Routes: none added.
+        observed.routes = frontend
+            .service
+            .route_docs()
+            .iter()
+            .map(ToString::to_string)
+            .collect();
         for doc in frontend.service.route_docs() {
             let path = doc.path();
             assert!(
@@ -234,6 +349,8 @@ async fn direct_http_behaviour_is_unchanged() {
             );
             assert!(!path.contains("stargate"), "unexpected route {doc}");
         }
+
+        check_golden(&observed);
 
         cancel.cancel();
         let _ = tokio::time::timeout(Duration::from_secs(5), server).await;
@@ -256,10 +373,10 @@ fn open_fds() -> Option<usize> {
 #[tokio::test(flavor = "current_thread")]
 #[serial]
 async fn unconfigured_l2_starts_nothing() {
-    use dynamo_llm::l2::{L2Settings, start_if_configured};
+    use dynamo_llm::l2::L2Settings;
 
     temp_env::async_with_vars(unset_l2_env(), async {
-        let frontend = frontend();
+        let _frontend = frontend();
         let settings = L2Settings::from_env();
         assert_eq!(settings, L2Settings::default());
         assert!(!settings.is_requested());
@@ -267,14 +384,12 @@ async fn unconfigured_l2_starts_nothing() {
         let metrics = tokio::runtime::Handle::current().metrics();
         let tasks_before = metrics.num_alive_tasks();
         let fds_before = open_fds();
-        let started = start_if_configured(&frontend.service, &settings, || {
-            panic!("start options must not be built when L2 is not configured")
-        })
-        .unwrap();
+        // Ready on its first poll when L2 is not requested: nothing else runs in between.
+        let resolved = settings.resolve_off_runtime().await.unwrap();
         let tasks_after = metrics.num_alive_tasks();
         let fds_after = open_fds();
 
-        assert!(started.is_none());
+        assert!(resolved.is_none());
         assert_eq!(tasks_after, tasks_before, "an L2 task was started");
         assert_eq!(fds_after, fds_before, "a socket or file was opened");
     })
@@ -287,24 +402,20 @@ async fn unconfigured_l2_starts_nothing() {
 #[tokio::test(flavor = "current_thread")]
 #[serial]
 async fn auxiliary_l2_settings_alone_start_nothing() {
-    use dynamo_llm::l2::{L2Settings, start_if_configured};
+    use dynamo_llm::l2::L2Settings;
 
     let mut vars = unset_l2_env();
     vars.retain(|(name, _)| !matches!(*name, "DYN_L2_TOKEN_FILE" | "DYN_L2_TLS_INSECURE"));
     vars.push(("DYN_L2_TOKEN_FILE", Some("/var/run/secrets/stargate/token")));
     vars.push(("DYN_L2_TLS_INSECURE", Some("1")));
     temp_env::async_with_vars(vars, async {
-        let frontend = frontend();
         let settings = L2Settings::from_env();
         assert!(!settings.is_requested());
         let tasks_before = tokio::runtime::Handle::current()
             .metrics()
             .num_alive_tasks();
-        let started = start_if_configured(&frontend.service, &settings, || {
-            panic!("start options must not be built when L2 is not configured")
-        })
-        .unwrap();
-        assert!(started.is_none());
+        let resolved = settings.resolve_off_runtime().await.unwrap();
+        assert!(resolved.is_none());
         assert_eq!(
             tokio::runtime::Handle::current()
                 .metrics()

@@ -192,6 +192,15 @@ async fn run_with_router_plugins(
 ) -> anyhow::Result<()> {
     #[cfg(not(feature = "l2"))]
     let () = l2;
+    // D-PXY-13 (SRD PXY-12, PRC-03): resolve the L2 settings before anything is built, so a bad
+    // configuration fails startup at once. Without settings this reads nothing and starts
+    // nothing. The frontend's parsed settings win; a Rust entrypoint without them reads
+    // `DYN_L2_*`.
+    #[cfg(feature = "l2")]
+    let l2_config = l2
+        .unwrap_or_else(crate::l2::L2Settings::from_env)
+        .resolve_off_runtime()
+        .await?;
     let local_model = engine_config.local_model();
     let mut http_service_builder = match (
         local_model.tls_cert_path(),
@@ -261,7 +270,7 @@ async fn run_with_router_plugins(
         http_service_builder = http_service_builder.add_frontend_route_extension_arc(extension);
     }
 
-    let http_service = match engine_config {
+    let (http_service, initial_sync) = match engine_config {
         EngineConfig::Dynamic {
             ref model,
             ref chat_engine_factory,
@@ -285,7 +294,7 @@ async fn run_with_router_plugins(
                 (!model.path().as_os_str().is_empty()).then(|| model.path().to_path_buf());
             let generate_engine_capabilities = http_service.generate_engine_capabilities();
             let systemone_enabled = http_service.state().systemone_enabled();
-            run_watcher(
+            let initial_sync = run_watcher(
                 distributed_runtime.clone(),
                 http_service.state().manager_clone(),
                 router_config.clone(),
@@ -304,7 +313,7 @@ async fn run_with_router_plugins(
                 plugins,
             )
             .await?;
-            http_service
+            (http_service, Some(initial_sync))
         }
         EngineConfig::InProcessText { engine, model, .. } => {
             let http_service = http_service_builder.build()?;
@@ -315,7 +324,7 @@ async fn run_with_router_plugins(
             manager.add_chat_completions_model(model.display_name(), checksum, engine)?;
 
             enable_in_process_model_endpoints(&http_service)?;
-            http_service
+            (http_service, None)
         }
         EngineConfig::InProcessTokens {
             engine: inner_engine,
@@ -338,9 +347,11 @@ async fn run_with_router_plugins(
                 common::build_completions_pipeline(model.card(), inner_engine, tokenizer)?;
             manager.add_completions_model(model.display_name(), checksum, cmpl_pipeline)?;
             enable_in_process_model_endpoints(&http_service)?;
-            http_service
+            (http_service, None)
         }
     };
+    #[cfg(not(feature = "l2"))]
+    let _: Option<tokio::sync::watch::Receiver<bool>> = initial_sync;
     tracing::debug!(
         "Supported routes: {:?}",
         http_service
@@ -350,26 +361,45 @@ async fn run_with_router_plugins(
             .collect::<Vec<String>>()
     );
 
-    // D-PXY-13 (SRD PXY-12, PRC-03): the L2 tunnel starts only when `--l2-seed` and
-    // `--l2-pool-config` are set; otherwise this opens, spawns and registers nothing. The
-    // frontend's parsed settings win; a Rust entrypoint without them reads `DYN_L2_*`.
-    // D-PXY-06 (SRD PXY-09, MDL-08): it drains on the same token as the HTTP listener.
+    // D-PXY-13 (SRD PXY-12, PRC-03): with no L2 configuration the service binds and serves
+    // exactly as without the feature. With one, the listener is bound first (a bind failure ends
+    // startup before the tunnel accepted any request), then the tunnel starts; it dials once the
+    // first discovery sync settled (D-PXY-05) and drains on the same token as the listener
+    // (D-PXY-06), holding a graceful-task guard until it has.
     #[cfg(feature = "l2")]
-    let l2_tunnel = crate::l2::start_if_configured(
-        &http_service,
-        &l2.unwrap_or_else(crate::l2::L2Settings::from_env),
-        || crate::l2::L2StartOptions {
-            frontend_instance_id: distributed_runtime.connection_id(),
-            graceful: Some(distributed_runtime.register_graceful_task()),
-            ..crate::l2::L2StartOptions::new(distributed_runtime.child_token())
-        },
-    )?;
+    let (l2_tunnel, l2_listener) = match l2_config {
+        None => (None, None),
+        Some(config) => {
+            let listener = http_service.bind_listener()?;
+            let tunnel = crate::l2::start(
+                &http_service,
+                config,
+                crate::l2::L2StartOptions {
+                    frontend_instance_id: distributed_runtime.connection_id(),
+                    graceful: Some(distributed_runtime.register_graceful_task()),
+                    initial_sync,
+                    ..crate::l2::L2StartOptions::new(distributed_runtime.child_token())
+                },
+            )?;
+            (Some(tunnel), Some(listener))
+        }
+    };
 
     let _graceful_task = distributed_runtime.register_graceful_task();
+    #[cfg(feature = "l2")]
+    let run_result = match l2_listener {
+        Some(listener) => {
+            http_service
+                .run_with_listener(distributed_runtime.child_token(), listener)
+                .await
+        }
+        None => http_service.run(distributed_runtime.child_token()).await,
+    };
+    #[cfg(not(feature = "l2"))]
     let run_result = http_service.run(distributed_runtime.child_token()).await;
 
     // The listener has drained; wait (bounded) for the tunnel's drain too, and stop it if the
-    // listener ended for another reason, such as a bind failure.
+    // listener ended for another reason.
     #[cfg(feature = "l2")]
     if let Some(l2_tunnel) = l2_tunnel {
         l2_tunnel.stop().await;
@@ -394,6 +424,7 @@ fn enable_in_process_model_endpoints(http_service: &HttpService) -> anyhow::Resu
 
 /// Spawns a task that watches for new models in store,
 /// and registers them with the ModelManager so that the HTTP service can use them.
+/// Returns the watcher's first-sync signal (`ModelWatcher::initial_sync`).
 #[allow(clippy::too_many_arguments)]
 async fn run_watcher(
     runtime: DistributedRuntime,
@@ -412,7 +443,7 @@ async fn run_watcher(
     generate_engine_capabilities: Vec<&'static str>,
     systemone_enabled: bool,
     plugins: RouterPluginBuilder,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<tokio::sync::watch::Receiver<bool>> {
     // Start the LoRA allocation controller when LoRA serving is enabled. The
     // controller itself is additionally gated on the allocation config
     // (DYN_LORA_ALLOCATION_ENABLED) inside `start_lora_controller`.
@@ -449,6 +480,7 @@ async fn run_watcher(
     // Create a channel to receive model type updates
     let (tx, mut rx) = tokio::sync::mpsc::channel(32);
     watch_obj.set_notify_on_model_update(tx);
+    let initial_sync = watch_obj.initial_sync();
     let watch_obj = Arc::new(watch_obj);
 
     // Spawn a task to watch for model type changes and update HTTP service endpoints and metrics
@@ -466,7 +498,7 @@ async fn run_watcher(
         watch_obj.watch(discovery_stream, namespace_filter).await;
     });
 
-    Ok(())
+    Ok(initial_sync)
 }
 
 /// Updates HTTP service endpoints based on available model types

@@ -1,23 +1,32 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Starting and stopping the frontend's L2 tunnel (SDD 3.5, D-PXY-01, D-PXY-06, D-PXY-13).
+//! Starting and stopping the frontend's L2 tunnel (SDD 3.5, D-PXY-01, D-PXY-05, D-PXY-06,
+//! D-PXY-13).
 //!
-//! [`start_if_configured`] is what the HTTP entrypoint calls: with no L2 settings it returns
-//! `None` and has started nothing (D-PXY-13); with them it starts one pool-link `ReplicaTunnel` to
-//! the seed, serving requests with [`FrontendTunnelHandler`], in one task tied to the frontend's
-//! shutdown.
+//! The HTTP entrypoint (`entrypoint::input::http`) resolves the settings first
+//! ([`super::config::L2Settings::resolve_off_runtime`], before it builds anything, so a bad
+//! configuration fails startup at once), then, only when L2 is configured, binds the HTTP
+//! listener and calls [`start`]: one pool-link `ReplicaTunnel` to the seed, serving requests with
+//! [`FrontendTunnelHandler`], in one task tied to the frontend's shutdown.
 //!
 //! Implements:
 //! - SDD 3.5, D-PXY-01 (SRD PXY-01, RES-07): the tunnel client, dial and reconnect are pool-link's
 //!   (`TunnelClient`, `ReplicaTunnel::run`); this module gives them the frontend's handler, the
 //!   pool token provider (D-SEC-03) and the trust (D-SEC-02).
+//! - SDD 3.5, D-PXY-05 (SRD PXY-08, MDL-02): the tunnel is not dialed until the model watcher's
+//!   first discovery sync has settled ([`L2StartOptions::initial_sync`]), so Stargate sends no
+//!   request while this replica cannot yet tell a model it serves from one it does not. The hold
+//!   is bounded ([`L2StartOptions::initial_sync_hold`], default [`DEFAULT_INITIAL_SYNC_HOLD`]);
+//!   past it the tunnel dials anyway, and a declared model that is still missing gets a transient
+//!   refusal, never an eviction (`l2_tunnel`).
 //! - SDD 3.5, D-PXY-06 (SRD PXY-09, MDL-08): on the frontend's shutdown (SIGTERM cancels the
 //!   runtime's endpoint token, the same token the HTTP listener drains on) the tunnel drains:
 //!   new streams get pool-link's `draining` refusal, in-flight requests finish within the HTTP
 //!   drain budget (`DYN_HTTP_GRACEFUL_SHUTDOWN_TIMEOUT_SECS`), then the connection closes. The task
 //!   holds a runtime graceful-task guard until then, so the runtime does not tear down discovery
-//!   and the request plane under the tunnel's in-flight requests.
+//!   and the request plane under the tunnel's in-flight requests. In-flight tunnel requests also
+//!   hold the HTTP listener's drain, through its inflight tracking.
 //! - SDD 3.5, D-PXY-13 (SRD PXY-12, PRC-03): nothing is opened, spawned or bound unless L2 is
 //!   configured.
 //!
@@ -54,10 +63,13 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
-use super::config::{L2Settings, PoolConfig};
+use super::config::{L2Config, PoolConfig};
 use super::load::FrontendLoadSource;
 use crate::http::service::l2_tunnel::FrontendTunnelHandler;
 use crate::http::service::service_v2::HttpService;
+
+/// Longest the tunnel waits for the first discovery sync before it dials anyway (60 s).
+pub const DEFAULT_INITIAL_SYNC_HOLD: Duration = Duration::from_secs(60);
 
 /// What the frontend hands the L2 tunnel when starting it.
 pub struct L2StartOptions {
@@ -69,21 +81,27 @@ pub struct L2StartOptions {
     /// Bound on in-flight tunnel requests at shutdown; the HTTP drain budget by default.
     pub drain_timeout: Duration,
     /// Held by the tunnel task until the tunnel has drained, so the runtime's shutdown waits for
-    /// it (`DistributedRuntime::register_graceful_task`). Dropped at once when L2 is not
-    /// configured.
+    /// it (`DistributedRuntime::register_graceful_task`).
     pub graceful: Option<GracefulTaskGuard>,
+    /// The model watcher's first-sync signal (`ModelWatcher::initial_sync`); the tunnel dials
+    /// once it is `true`. `None` dials at once (models registered in process before the start).
+    pub initial_sync: Option<watch::Receiver<bool>>,
+    /// Longest wait for `initial_sync`.
+    pub initial_sync_hold: Duration,
 }
 
 impl L2StartOptions {
     /// Options draining on `shutdown` within the HTTP drain budget
-    /// (`DYN_HTTP_GRACEFUL_SHUTDOWN_TIMEOUT_SECS`, default 5 s), with instance ID 0 and no
-    /// graceful-task guard.
+    /// (`DYN_HTTP_GRACEFUL_SHUTDOWN_TIMEOUT_SECS`, default 5 s), with instance ID 0, no
+    /// graceful-task guard and no sync to wait for.
     pub fn new(shutdown: CancellationToken) -> Self {
         Self {
             shutdown,
             frontend_instance_id: 0,
             drain_timeout: dynamo_runtime::config::http_graceful_shutdown_timeout(),
             graceful: None,
+            initial_sync: None,
+            initial_sync_hold: DEFAULT_INITIAL_SYNC_HOLD,
         }
     }
 }
@@ -94,6 +112,8 @@ impl std::fmt::Debug for L2StartOptions {
             .field("frontend_instance_id", &self.frontend_instance_id)
             .field("drain_timeout", &self.drain_timeout)
             .field("graceful", &self.graceful.is_some())
+            .field("initial_sync", &self.initial_sync.is_some())
+            .field("initial_sync_hold", &self.initial_sync_hold)
             .finish_non_exhaustive()
     }
 }
@@ -120,7 +140,8 @@ impl std::fmt::Debug for L2Tunnel {
 }
 
 impl L2Tunnel {
-    /// The tunnel's status: connecting, connected (with the Stargate session), retrying, stopped.
+    /// The tunnel's status: idle (holding for the first sync), connecting, connected (with the
+    /// Stargate session), retrying, stopped.
     pub fn status(&self) -> watch::Receiver<ReplicaStatus> {
         self.status.clone()
     }
@@ -156,20 +177,15 @@ impl Drop for L2Tunnel {
     }
 }
 
-// D-PXY-13 (SRD PXY-12, PRC-03): the only entry from the HTTP entrypoint; inert without settings.
-/// Starts the L2 tunnel when `settings` request it. With no seed and no pool config it returns
-/// `Ok(None)` having opened, spawned, bound and registered nothing: `options` is called only when
-/// L2 is configured, so not even a graceful-task guard is taken. Fails on an invalid
-/// configuration, which stops the frontend's startup.
-pub fn start_if_configured(
+// D-PXY-01 (SRD PXY-01, RES-07): the configured tunnel, from the resolved settings.
+/// Starts the tunnel `config` describes: pool-link's client defaults with this replica's
+/// identity, token and trust, `options.drain_timeout` as the drain bound, and the pool's
+/// declared models for the handler and the load source. See [`start_tunnel`].
+pub fn start(
     service: &HttpService,
-    settings: &L2Settings,
-    options: impl FnOnce() -> L2StartOptions,
-) -> anyhow::Result<Option<L2Tunnel>> {
-    let Some(config) = settings.resolve(|name| std::env::var(name).ok())? else {
-        return Ok(None);
-    };
-    let options = options();
+    config: L2Config,
+    options: L2StartOptions,
+) -> anyhow::Result<L2Tunnel> {
     let client_config = config.client_config(options.drain_timeout);
     tracing::info!(
         seed = %config.target.dial_addr,
@@ -178,14 +194,15 @@ pub fn start_if_configured(
         models = ?config.pool.model_names().collect::<Vec<_>>(),
         "starting the L2 tunnel"
     );
-    start_tunnel(service, config.target, client_config, config.pool, options).map(Some)
+    start_tunnel(service, config.target, client_config, config.pool, options)
 }
 
 // D-PXY-01 (SRD PXY-01, RES-07), D-PXY-02 (SRD PXY-02): one replica tunnel serving the frontend's
 // router.
-/// Starts a tunnel to `target` with `client_config`, serving requests through `service`'s router.
-/// Spawns one task; must be called inside a Tokio runtime. Fails when the client configuration or
-/// the target is invalid.
+/// Starts a tunnel to `target` with `client_config`, serving requests through `service`'s router
+/// with the models `pool` declares. Spawns one task, which waits for `options.initial_sync`
+/// (bounded) before it dials; must be called inside a Tokio runtime. Fails when the client
+/// configuration or the target is invalid.
 pub fn start_tunnel(
     service: &HttpService,
     target: ReplicaTarget,
@@ -197,11 +214,11 @@ pub fn start_tunnel(
         + client_config.connect_timeout
         + client_config.close_linger
         + Duration::from_secs(1);
-    let handler = FrontendTunnelHandler::new(service);
-    let load = Arc::new(FrontendLoadSource::new(
-        service.state_clone(),
-        options.frontend_instance_id,
-    ));
+    let handler = FrontendTunnelHandler::new(service).with_declared_models(pool.model_names());
+    let load = Arc::new(
+        FrontendLoadSource::new(service.state_clone(), options.frontend_instance_id)
+            .with_declared_models(pool.model_names()),
+    );
     let client = TunnelClient::new(client_config, handler)?;
     // RELAY ROLE SEAM (1): build `RelayRole` from `pool`, `load` and a `ConnectedStargates`, and
     // register it with `client.with_control_hook(..).with_connected_stargates(..)` (module docs).
@@ -212,6 +229,8 @@ pub fn start_tunnel(
         options.shutdown,
         tunnel_shutdown.clone(),
         options.graceful,
+        options.initial_sync,
+        options.initial_sync_hold,
     ));
     Ok(L2Tunnel {
         status,
@@ -223,16 +242,46 @@ pub fn start_tunnel(
     })
 }
 
+// D-PXY-05 (SRD PXY-08, MDL-02): no request reaches this replica before its first discovery sync.
+/// Waits until `initial_sync` is `true`, at most `hold`; past `hold` it logs and returns, so the
+/// tunnel dials anyway.
+async fn hold_for_initial_sync(initial_sync: Option<watch::Receiver<bool>>, hold: Duration) {
+    let Some(mut initial_sync) = initial_sync else {
+        return;
+    };
+    if *initial_sync.borrow() {
+        return;
+    }
+    tracing::info!("L2 tunnel waits for the first model discovery sync before dialing");
+    let synced = tokio::time::timeout(hold, initial_sync.wait_for(|synced| *synced)).await;
+    if !matches!(synced, Ok(Ok(_))) {
+        tracing::warn!(
+            hold_secs = hold.as_secs(),
+            "first model discovery sync did not settle in time; dialing the L2 tunnel anyway \
+             (declared models this replica has not registered get transient refusals)"
+        );
+    }
+}
+
 // D-PXY-06 (SRD PXY-09, MDL-08): the tunnel drains on the frontend's shutdown.
 /// Runs the replica tunnel until `tunnel_shutdown`, which is cancelled when the frontend shuts
-/// down (or by [`L2Tunnel::stop`]); holds `graceful` until the tunnel has drained.
+/// down (or by [`L2Tunnel::stop`]); holds `graceful` until the tunnel has drained. Before dialing
+/// it waits for the first discovery sync ([`hold_for_initial_sync`]); a shutdown during that wait
+/// ends the task without dialing.
 async fn run_tunnel(
     replica: ReplicaTunnel<FrontendTunnelHandler>,
     frontend_shutdown: CancellationToken,
     tunnel_shutdown: CancellationToken,
     graceful: Option<GracefulTaskGuard>,
+    initial_sync: Option<watch::Receiver<bool>>,
+    initial_sync_hold: Duration,
 ) {
     let _graceful = graceful;
+    tokio::select! {
+        () = frontend_shutdown.cancelled() => return,
+        () = tunnel_shutdown.cancelled() => return,
+        () = hold_for_initial_sync(initial_sync, initial_sync_hold) => {}
+    }
     let run = replica.run(tunnel_shutdown.clone());
     tokio::pin!(run);
     tokio::select! {

@@ -143,3 +143,12 @@ def test_auxiliary_flags_alone_keep_l2_off() -> None:
         ["--l2-token-file", "/token", "--l2-tls-ca-path", "/ca.pem"]
     )
     assert not config.l2_requested()
+
+
+# Blank values count as unset, as the Rust entrypoint reads them.
+def test_blank_l2_values_are_unset(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("DYN_L2_SEED", "   ")
+    config = parse_frontend_config([])
+    assert not config.l2_requested()
+    with pytest.raises(ValueError, match="must be set together"):
+        parse_frontend_config(["--l2-pool-config", "/pool.json", "--l2-tls-insecure"])

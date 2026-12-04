@@ -16,7 +16,7 @@
 //! | `--l2-seed` | `DYN_L2_SEED` | `host:port` of the Stargate replica (or its regional ingress) to dial |
 //! | `--l2-pool-config` | `DYN_L2_POOL_CONFIG` | Path of the pool declaration file (JSON, below) |
 //! | `--l2-token-file` | `DYN_L2_TOKEN_FILE` | Projected service-account token (audience `stargate`), re-read on every handshake |
-//! | `--l2-replica-id` | `DYN_L2_REPLICA_ID` | This replica's ID; default `POD_UID`, else `HOSTNAME`, else `/etc/hostname` |
+//! | `--l2-replica-id` | `DYN_L2_REPLICA_ID` | This replica's ID; default `POD_UID`, else `HOSTNAME`, else `/etc/hostname`. Must be unique per frontend process: two processes with one ID displace each other at Stargate (the newer incarnation wins), so set `POD_UID` from the downward API (`metadata.uid`) and never rely on `HOSTNAME` where two frontends share a hostname |
 //! | `--l2-tls-ca-path` | `DYN_L2_TLS_CA_PATH` | PEM bundle of the L2 private CA that signs Stargate's certificate |
 //! | `--l2-tls-server-name` | `DYN_L2_TLS_SERVER_NAME` | TLS SNI and certificate name of the seed; default the seed's host (`stargate` for an IP or `localhost`) |
 //! | `--l2-tls-insecure` | `DYN_L2_TLS_INSECURE` | Skip certificate verification; local development only |
@@ -70,8 +70,9 @@ use dynamo_pool_link::auth::TokenProvider;
 use dynamo_pool_link::client::{ReplicaTarget, TlsTrust, TunnelClientConfig, TunnelError};
 use dynamo_pool_link::names::{BackendKind, Feature, parse_declared_features};
 use dynamo_pool_link::wire::control::{
-    DesiredState, MAX_METADATA_ENTRIES_PER_MODEL, MAX_MODELS_PER_FRAME, MAX_POOL_WEIGHT,
-    ModelAnnouncement,
+    ControlFrame, DesiredState, MAX_CONNECTED_STARGATES, MAX_CONTROL_FRAME_BYTES,
+    MAX_METADATA_ENTRIES_PER_MODEL, MAX_MODELS_PER_FRAME, MAX_POOL_WEIGHT, ModelAnnouncement,
+    PoolHello, encode_control_frame,
 };
 use serde::Deserialize;
 
@@ -111,8 +112,13 @@ const HOSTNAME: &str = "HOSTNAME";
 /// `PoolControlConfig::DEFAULT_DRAIN_DEADLINE`.
 pub const DEFAULT_POOL_DRAIN: Duration = Duration::from_secs(5 * 60);
 
-/// Largest pool declaration file read (1 MiB); a real one is a few KiB.
+/// Largest pool declaration file read (1 MiB); a real one is a few KiB. A file under this size
+/// must also fit one `poolHello` ([`PoolConfig::check_announcement_size`]).
 pub const MAX_POOL_CONFIG_BYTES: u64 = 1024 * 1024;
+
+/// Room reserved per connected Stargate ID (`<region>/<pod>`, D-DSC-01) when checking that a
+/// declaration fits one `poolHello`: 128 bytes.
+pub const ANNOUNCEMENT_STARGATE_ID_BYTES: usize = 128;
 
 /// Why the L2 configuration was refused. The frontend fails to start with it.
 #[derive(Debug, thiserror::Error)]
@@ -193,8 +199,16 @@ impl L2Settings {
                 .map(|value| value.trim().to_owned())
                 .filter(|value| !value.is_empty())
         }
+        // A path that is not UTF-8 is kept as given: trimming it would need a lossy conversion.
         fn path(value: Option<PathBuf>) -> Option<PathBuf> {
-            text(value.map(|path| path.to_string_lossy().into_owned())).map(PathBuf::from)
+            let path = value?;
+            match path.to_str() {
+                Some(text) => {
+                    let text = text.trim();
+                    (!text.is_empty()).then(|| PathBuf::from(text))
+                }
+                None => Some(path),
+            }
         }
         Self {
             seed: text(self.seed),
@@ -211,6 +225,22 @@ impl L2Settings {
     /// Whether L2 is requested: the seed or the pool config is set.
     pub fn is_requested(&self) -> bool {
         self.seed.is_some() || self.pool_config.is_some()
+    }
+
+    // D-PXY-13 (SRD PXY-12, PRC-03): file reads happen off the async runtime, and only when L2
+    // is requested.
+    /// [`Self::resolve`] with the process environment, run on a blocking thread when L2 is
+    /// requested (it reads the pool declaration, the CA bundle and maybe `/etc/hostname`). When L2
+    /// is not requested it returns `None` at once and starts nothing.
+    pub async fn resolve_off_runtime(self) -> Result<Option<L2Config>, L2ConfigError> {
+        if !self.is_requested() {
+            return self.resolve(|name| std::env::var(name).ok());
+        }
+        tokio::task::spawn_blocking(move || self.resolve(|name| std::env::var(name).ok()))
+            .await
+            .map_err(|error| {
+                L2ConfigError::Invalid(format!("L2 configuration task failed: {error}"))
+            })?
     }
 
     /// Whether any setting is present at all.
@@ -284,6 +314,16 @@ impl L2Settings {
 
         // D-SEC-03 (SRD PSA-02, PSA-06): the projected token, read on every handshake.
         let token = self.token_file.clone().map(TokenProvider::File);
+        // D-SEC-02 (SRD SEC-L2-02), D-SEC-10 (SRD SEC-L2-06): an unverified peer receives the
+        // token. The frontend has no production-mode flag to refuse this under, so it is loud.
+        if token.is_some() && self.tls_insecure {
+            tracing::warn!(
+                "SECURITY: {DYN_L2_TLS_INSECURE} is set together with {DYN_L2_TOKEN_FILE}: the \
+                 pool token is presented to a Stargate whose certificate is NOT verified, so \
+                 anyone who can intercept the connection can replay it against Stargate until it \
+                 expires. Never run this outside local development."
+            );
+        }
         if token.is_none() {
             tracing::warn!(
                 "no L2 pool token ({DYN_L2_TOKEN_FILE}); only a Stargate that accepts \
@@ -302,6 +342,11 @@ impl L2Settings {
         };
 
         let pool = PoolConfig::load(pool_path)?;
+        pool.check_announcement_size(&replica_id)
+            .map_err(|message| L2ConfigError::PoolConfig {
+                path: pool_path.clone(),
+                message,
+            })?;
         Ok(Some(L2Config {
             target,
             pool,
@@ -532,6 +577,44 @@ impl PoolConfig {
         })
     }
 
+    // D-PRL-01 (SRD PRL-01, DSC-04), D-API-05 (SRD PRL-01): the declaration must fit one
+    // `poolHello`, checked at startup instead of at the first announcement.
+    /// Checks that a `poolHello` carrying this declaration fits one control frame
+    /// (`MAX_CONTROL_FRAME_BYTES`, 256 KiB), with `replica_id`, the largest incarnation and
+    /// revision, and room for [`MAX_CONNECTED_STARGATES`] connected Stargate IDs of
+    /// [`ANNOUNCEMENT_STARGATE_ID_BYTES`] bytes each. Fails with the encoder's message otherwise.
+    pub fn check_announcement_size(&self, replica_id: &str) -> Result<(), String> {
+        let hello = PoolHello {
+            replica_id: replica_id.to_owned(),
+            incarnation: u64::MAX,
+            revision: u64::MAX,
+            backend_kind: self.backend_kind.as_str().to_owned(),
+            features: self
+                .features
+                .iter()
+                .map(|feature| feature.as_str().to_owned())
+                .collect(),
+            routing_key: self.routing_key.clone(),
+            models: self.models.clone(),
+            desired_state: Some(self.desired_state),
+            drain_deadline_unix_ms: self.drain_deadline_unix_ms,
+            weight: self.weight,
+            connected_stargates: vec![
+                "s".repeat(ANNOUNCEMENT_STARGATE_ID_BYTES);
+                MAX_CONNECTED_STARGATES
+            ],
+        };
+        encode_control_frame(&ControlFrame::PoolHello(hello))
+            .map(|_| ())
+            .map_err(|error| {
+                format!(
+                    "the declaration does not fit one poolHello control frame (limit \
+                     {MAX_CONTROL_FRAME_BYTES} bytes, with room for {MAX_CONNECTED_STARGATES} \
+                     connected Stargate IDs): {error}"
+                )
+            })
+    }
+
     /// Names of the declared models, in declaration order.
     pub fn model_names(&self) -> impl Iterator<Item = &str> {
         self.models.iter().map(|model| model.name.as_str())
@@ -541,6 +624,8 @@ impl PoolConfig {
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
+
+    use serde_json::json;
 
     use super::*;
 
@@ -768,6 +853,57 @@ mod tests {
             let error = PoolConfig::parse(json).unwrap_err();
             assert!(error.contains(expected), "{json}: {error}");
         }
+    }
+
+    // D-PRL-01 (SRD PRL-01), D-API-05 (SRD PRL-01): a declaration that cannot be announced
+    // fails at startup.
+    #[test]
+    fn oversize_declaration_fails_the_announcement_check() {
+        let small = PoolConfig::parse(POOL).unwrap();
+        small.check_announcement_size("pod-uid-1").unwrap();
+
+        // 1024 models with 64 metadata entries each: under the file cap, over the frame cap.
+        let metadata: serde_json::Map<String, serde_json::Value> = (0..64)
+            .map(|index| (format!("k{index:02}"), "v".into()))
+            .collect();
+        let models: Vec<_> = (0..1024)
+            .map(|index| json!({"name": format!("m{index:04}"), "metadata": metadata}))
+            .collect();
+        let json = json!({ "models": models }).to_string();
+        assert!(json.len() < MAX_POOL_CONFIG_BYTES as usize);
+        let large = PoolConfig::parse(&json).unwrap();
+        let error = large.check_announcement_size("pod-uid-1").unwrap_err();
+        assert!(error.contains("does not fit one poolHello"), "{error}");
+
+        // The same failure through `resolve`, with the file's path.
+        let file = pool_file(&json);
+        let settings = L2Settings::from_lookup(lookup(&[
+            (DYN_L2_SEED, "127.0.0.1:4433"),
+            (DYN_L2_POOL_CONFIG, file.path().to_str().unwrap()),
+            (DYN_L2_TLS_INSECURE, "1"),
+            (DYN_L2_REPLICA_ID, "pod-1"),
+        ]));
+        let error = settings.resolve(lookup(&[])).unwrap_err().to_string();
+        assert!(error.contains(file.path().to_str().unwrap()), "{error}");
+        assert!(error.contains("does not fit one poolHello"), "{error}");
+    }
+
+    // Non-UTF-8 paths survive normalization unchanged (no lossy round trip).
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_paths_are_kept() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let raw = PathBuf::from(std::ffi::OsStr::from_bytes(b"/etc/l2/\xffpool.json"));
+        let settings = L2Settings {
+            pool_config: Some(raw.clone()),
+            token_file: Some(PathBuf::from("  /token  ")),
+            tls_ca_path: Some(PathBuf::from("   ")),
+            ..L2Settings::default()
+        }
+        .normalized();
+        assert_eq!(settings.pool_config, Some(raw));
+        assert_eq!(settings.token_file, Some(PathBuf::from("/token")));
+        assert_eq!(settings.tls_ca_path, None);
     }
 
     #[test]

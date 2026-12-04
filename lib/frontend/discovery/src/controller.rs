@@ -218,6 +218,22 @@ pub(crate) trait ControllerHost: Send + Sync + 'static {
     /// [`NamespaceFilter::model_query`], so an exact filter lists only its namespace.
     async fn list_instances(&self, query: DiscoveryQuery)
     -> anyhow::Result<Vec<DiscoveryInstance>>;
+
+    /// Called once, when the first discovery sync has settled: the backend's startup snapshot
+    /// (`DiscoveryEvent::Resync`) was applied and no WorkerSet build is queued or running, so
+    /// every model the snapshot listed is either committed or failed (and retrying).
+    fn initial_sync_complete(&self) {}
+}
+
+/// Progress of the first discovery sync; see [`ControllerHost::initial_sync_complete`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InitialSync {
+    /// The backend's startup snapshot has not arrived yet.
+    AwaitingSnapshot,
+    /// The snapshot was applied; builds it started may still be queued or running.
+    AwaitingBuilds,
+    /// Reported to the host.
+    Done,
 }
 
 #[derive(Clone)]
@@ -372,6 +388,7 @@ pub(crate) struct ModelDiscoveryController<H: ControllerHost> {
     active_builds: usize,
     max_concurrent_builds: usize,
     next_build_generation: u64,
+    initial_sync: InitialSync,
 }
 
 impl<H: ControllerHost> ModelDiscoveryController<H> {
@@ -392,6 +409,7 @@ impl<H: ControllerHost> ModelDiscoveryController<H> {
             active_builds: 0,
             max_concurrent_builds: max_concurrent_builds.max(1),
             next_build_generation: 1,
+            initial_sync: InitialSync::AwaitingSnapshot,
         }
     }
 
@@ -407,6 +425,7 @@ impl<H: ControllerHost> ModelDiscoveryController<H> {
         reconciliation_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             self.start_queued_builds();
+            self.report_initial_sync();
             let retry_deadline = self.next_retry_deadline();
 
             tokio::select! {
@@ -479,6 +498,9 @@ impl<H: ControllerHost> ModelDiscoveryController<H> {
                 false
             }
             DiscoveryEvent::Resync(instances) => {
+                if self.initial_sync == InitialSync::AwaitingSnapshot {
+                    self.initial_sync = InitialSync::AwaitingBuilds;
+                }
                 // A resync supersedes every list that started before it, including one that
                 // started at the current revision: the events it missed never reached the
                 // controller, so nothing advanced the revision on their behalf.
@@ -967,6 +989,26 @@ impl<H: ControllerHost> ModelDiscoveryController<H> {
     fn record_mutation(&mut self, instance_key: String) {
         self.revision = self.revision.wrapping_add(1);
         self.instance_revisions.insert(instance_key, self.revision);
+    }
+
+    /// Reports the first discovery sync to the host once it has settled: the startup snapshot
+    /// was applied and no group is queued or building. Failed builds (retrying or blocked) count
+    /// as settled; their models stay unregistered until a retry succeeds.
+    fn report_initial_sync(&mut self) {
+        if self.initial_sync != InitialSync::AwaitingBuilds {
+            return;
+        }
+        let settling = self.groups.values().any(|group| {
+            matches!(
+                group.status,
+                GroupStatus::Queued { .. } | GroupStatus::Building { .. }
+            )
+        });
+        if settling {
+            return;
+        }
+        self.initial_sync = InitialSync::Done;
+        self.host.initial_sync_complete();
     }
 
     fn start_queued_builds(&mut self) {
@@ -1495,6 +1537,7 @@ mod tests {
         discarded: AtomicUsize,
         inventory: super::super::worker_inventory::WorkerInventory,
         prepared_replacements: AtomicUsize,
+        initial_syncs: AtomicUsize,
     }
 
     impl FakeHost {
@@ -1516,6 +1559,7 @@ mod tests {
                     discarded: AtomicUsize::new(0),
                     inventory: Default::default(),
                     prepared_replacements: AtomicUsize::new(0),
+                    initial_syncs: AtomicUsize::new(0),
                 }),
                 start_rx,
             )
@@ -1734,6 +1778,10 @@ mod tests {
             _query: DiscoveryQuery,
         ) -> anyhow::Result<Vec<DiscoveryInstance>> {
             Ok(Vec::new())
+        }
+
+        fn initial_sync_complete(&self) {
+            self.initial_syncs.fetch_add(1, Ordering::SeqCst);
         }
     }
 
@@ -2962,6 +3010,67 @@ mod tests {
             &NamespaceFilter::Global,
         );
         assert_eq!(host.members(&group_key()), BTreeSet::from([second.key]));
+    }
+
+    // The first discovery sync settles only after the startup snapshot and the builds it
+    // started (the L2 tunnel waits for it before dialing Stargate, SDD 3.5 D-PXY-05).
+    #[tokio::test]
+    async fn initial_sync_is_reported_once_after_the_snapshot_and_its_builds() {
+        let (host, mut starts) = FakeHost::new();
+        let mut controller = ModelDiscoveryController::new(host.clone());
+        let first = instance(1, "spec");
+
+        // Events before the snapshot do not settle the sync.
+        controller.apply_added(first.clone());
+        controller.start_queued_builds();
+        controller.report_initial_sync();
+        assert_eq!(host.initial_syncs.load(Ordering::SeqCst), 0);
+
+        // The snapshot arrived, but its build is still running.
+        controller.apply_event(
+            DiscoveryEvent::Resync(vec![discovery_instance(&first)]),
+            &NamespaceFilter::Global,
+        );
+        controller.start_queued_builds();
+        controller.report_initial_sync();
+        assert_eq!(host.initial_syncs.load(Ordering::SeqCst), 0);
+
+        starts.recv().await.unwrap();
+        host.release.add_permits(1);
+        finish_build(&mut controller).await;
+        controller.start_queued_builds();
+        controller.report_initial_sync();
+        assert_eq!(host.initial_syncs.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            host.members(&group_key()),
+            BTreeSet::from([first.key.clone()])
+        );
+
+        // Reported once: a later resync does not report again.
+        controller.apply_event(DiscoveryEvent::Resync(Vec::new()), &NamespaceFilter::Global);
+        controller.report_initial_sync();
+        assert_eq!(host.initial_syncs.load(Ordering::SeqCst), 1);
+    }
+
+    // A failed build settles the first sync too: the model stays unregistered and retries.
+    #[tokio::test]
+    async fn a_failed_build_settles_the_initial_sync() {
+        let (host, mut starts) = FakeHost::new();
+        host.failures.store(1, Ordering::SeqCst);
+        let mut controller = ModelDiscoveryController::new(host.clone());
+        let first = instance(1, "spec");
+        controller.apply_event(
+            DiscoveryEvent::Resync(vec![discovery_instance(&first)]),
+            &NamespaceFilter::Global,
+        );
+        controller.start_queued_builds();
+        starts.recv().await.unwrap();
+        host.release.add_permits(1);
+        finish_build(&mut controller).await;
+        controller.start_queued_builds();
+        controller.report_initial_sync();
+        assert_eq!(host.initial_syncs.load(Ordering::SeqCst), 1);
+        assert!(host.members(&group_key()).is_empty());
     }
 
     #[tokio::test]
