@@ -83,6 +83,18 @@ async fn health_handler(
     }
 
     let stage = state.service_stage().to_string();
+    // D-PXY-05 (SRD PXY-08): a component's extra readiness condition, such as L2 membership.
+    if let Some(condition) = state.unmet_readiness_condition() {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({
+                "status": "not_ready",
+                "stage": stage,
+                "waiting_for": condition,
+                "message": "Service is not ready"
+            })),
+        );
+    }
     // Opt-in: listing serializes every discovered instance on the async runtime, which costs
     // tens of milliseconds per probe on large deployments.
     if !query.instances {

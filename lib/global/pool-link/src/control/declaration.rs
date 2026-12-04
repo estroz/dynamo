@@ -8,16 +8,200 @@
 //! the DGD's frontend, mounted as a file) and announces it on each control stream. The replica's
 //! own identity (replica ID, incarnation) and the connected Stargate replicas are added per stream
 //! by the relay role.
+//!
+//! # The declaration file (D-PRL-06, D-DEP-01)
+//!
+//! Both pool proxies read the same file format, so its reader and parser are here, once
+//! ([`read_declaration`], [`PoolDeclaration::parse`], [`PoolDeclaration::check_announcement_size`]).
+//! JSON, one object, unknown fields refused:
+//!
+//! ```json
+//! {
+//!   "backend_kind": "dynamo",
+//!   "features": ["kv_aware_selection"],
+//!   "routing_key": "team-a",
+//!   "models": [{"name": "Qwen/Qwen3-0.6B", "metadata": {"tier": "standard"}}],
+//!   "desired_state": "active",
+//!   "weight": 100
+//! }
+//! ```
+//!
+//! - `backend_kind`: optional; defaults to, and must be, the reading proxy's kind (`dynamo` for
+//!   the Dynamo frontend, `openai_http` for Pylon).
+//! - `features`: optional names from `crate::names`; unknown names are dropped and returned
+//!   ([`ParsedDeclaration::unknown_features`]) so the proxy can warn, and a file written for a
+//!   newer release still loads (SRD SVC-04).
+//! - `routing_key`: optional, not empty.
+//! - `models`: required, at least one; names unique and not blank; `metadata` an optional
+//!   string map, announced sorted by key.
+//! - `desired_state`: `active` (default) or `draining`. A draining pool needs
+//!   `drain_deadline_unix_ms`, or `drain_started_unix_ms`, from which the deadline is the start
+//!   plus [`DEFAULT_POOL_DRAIN`], so every replica announces the same deadline (D-SG-23); an
+//!   active one may have neither.
+//! - `weight`: optional, 0 to 100 (D-SG-25).
+//!
+//! A file is read with a bound of [`MAX_DECLARATION_FILE_BYTES`] (256 KiB, the control-frame cap:
+//! a declaration must fit one `poolHello` anyway, and its JSON is no smaller than the frame's
+//! encoding unless padded), must be UTF-8, and must fit one `poolHello` with the reader's replica
+//! ID and [`MAX_CONNECTED_STARGATES`] connected Stargate IDs
+//! ([`PoolDeclaration::check_announcement_size`]), so a declaration that cannot be announced
+//! fails when it is read, not at the first announcement.
+//!
+//! Compatibility kept: this is the format the Dynamo frontend's `l2::config::PoolConfig` read
+//! (ai-dynamo/dynamo `l2/frontend`) and Pylon's copy of it (nvcf `pylon-lib/src/l2/declaration.rs`),
+//! field for field and rule for rule; those copies move here.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use serde::Deserialize;
+
 use crate::control::RelayError;
-use crate::names::{BackendKind, Feature};
+use crate::names::{BackendKind, Feature, parse_declared_features};
 use crate::wire::control::{
-    DesiredState, MAX_CONNECTED_STARGATES, MAX_METADATA_ENTRIES_PER_MODEL, MAX_MODELS_PER_FRAME,
-    MAX_POOL_WEIGHT, ModelAnnouncement, PoolHello,
+    ControlFrame, DesiredState, MAX_CONNECTED_STARGATES, MAX_CONTROL_FRAME_BYTES,
+    MAX_METADATA_ENTRIES_PER_MODEL, MAX_MODELS_PER_FRAME, MAX_POOL_WEIGHT, ModelAnnouncement,
+    PoolHello, encode_control_frame,
 };
+
+/// Largest declaration file read: the control-frame cap (256 KiB, [`MAX_CONTROL_FRAME_BYTES`]).
+/// A real declaration is a few KiB.
+pub const MAX_DECLARATION_FILE_BYTES: u64 = MAX_CONTROL_FRAME_BYTES as u64;
+
+/// Room reserved per connected Stargate ID (`<region>/<pod>`, D-DSC-01) when checking that a
+/// declaration fits one `poolHello` (128 bytes, for [`MAX_CONNECTED_STARGATES`] of them).
+pub const ANNOUNCEMENT_STARGATE_ID_BYTES: usize = 128;
+
+/// Why a declaration file was refused. A proxy fails startup with it; a proxy watching the file
+/// logs it and keeps the declaration it has.
+#[derive(Debug, thiserror::Error)]
+pub enum DeclarationFileError {
+    /// The file could not be read.
+    #[error("cannot read the L2 pool declaration {path}: {source}")]
+    Read {
+        /// The file.
+        path: PathBuf,
+        /// The I/O error.
+        source: std::io::Error,
+    },
+    /// The file is not a valid declaration.
+    #[error("invalid L2 pool declaration {path}: {message}")]
+    Invalid {
+        /// The file.
+        path: PathBuf,
+        /// What is wrong.
+        message: String,
+    },
+}
+
+impl DeclarationFileError {
+    /// Whether the file does not exist (a deleted declaration, D-PRL-02).
+    pub fn is_not_found(&self) -> bool {
+        matches!(self, Self::Read { source, .. } if source.kind() == std::io::ErrorKind::NotFound)
+    }
+}
+
+/// A declaration parsed from the file format, with the feature names this build does not know
+/// (dropped from [`PoolDeclaration::features`]; the proxy warns about them).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedDeclaration {
+    /// The declaration, validated ([`PoolDeclaration::validate`]).
+    pub declaration: PoolDeclaration,
+    /// Declared feature names this build does not know, in declaration order.
+    pub unknown_features: Vec<String>,
+}
+
+/// A declaration read from its file ([`read_declaration`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReadDeclaration {
+    /// The file's contents, as read (a watcher compares them to see a change).
+    pub text: String,
+    /// The declaration, validated and checked to fit one `poolHello`.
+    pub declaration: PoolDeclaration,
+    /// Declared feature names this build does not know; not announced.
+    pub unknown_features: Vec<String>,
+}
+
+// D-PRL-06 (SRD DSC-11), D-DEP-01 (SRD PRC-03): one bounded, strict reader for both pool proxies,
+// at startup and for their file watchers.
+/// Reads the declaration file at `path` for a proxy of `backend_kind` whose replica ID is
+/// `replica_id`: at most [`MAX_DECLARATION_FILE_BYTES`] (a file that grows past the cap is
+/// refused without being read whole), strictly UTF-8, parsed ([`PoolDeclaration::parse`]) and
+/// checked to fit one `poolHello` ([`PoolDeclaration::check_announcement_size`]). Errors name
+/// the file. Blocking: call it off the async runtime.
+pub fn read_declaration(
+    path: &Path,
+    backend_kind: BackendKind,
+    replica_id: &str,
+) -> Result<ReadDeclaration, DeclarationFileError> {
+    use std::io::Read as _;
+    let read_error = |source| DeclarationFileError::Read {
+        path: path.to_path_buf(),
+        source,
+    };
+    let invalid = |message: String| DeclarationFileError::Invalid {
+        path: path.to_path_buf(),
+        message,
+    };
+    let file = std::fs::File::open(path).map_err(read_error)?;
+    let mut contents = Vec::new();
+    file.take(MAX_DECLARATION_FILE_BYTES + 1)
+        .read_to_end(&mut contents)
+        .map_err(read_error)?;
+    if contents.len() as u64 > MAX_DECLARATION_FILE_BYTES {
+        return Err(invalid(format!(
+            "larger than {MAX_DECLARATION_FILE_BYTES} bytes"
+        )));
+    }
+    let text = String::from_utf8(contents).map_err(|_| invalid("not UTF-8".to_owned()))?;
+    let parsed = PoolDeclaration::parse(&text, backend_kind).map_err(invalid)?;
+    parsed
+        .declaration
+        .check_announcement_size(replica_id)
+        .map_err(invalid)?;
+    Ok(ReadDeclaration {
+        text,
+        declaration: parsed.declaration,
+        unknown_features: parsed.unknown_features,
+    })
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DeclarationFile {
+    #[serde(default)]
+    backend_kind: Option<BackendKind>,
+    #[serde(default)]
+    features: Vec<String>,
+    #[serde(default)]
+    routing_key: Option<String>,
+    models: Vec<DeclarationFileModel>,
+    #[serde(default)]
+    desired_state: DesiredStateName,
+    #[serde(default)]
+    drain_started_unix_ms: Option<u64>,
+    #[serde(default)]
+    drain_deadline_unix_ms: Option<u64>,
+    #[serde(default)]
+    weight: Option<u8>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DeclarationFileModel {
+    name: String,
+    #[serde(default)]
+    metadata: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum DesiredStateName {
+    #[default]
+    Active,
+    Draining,
+}
 
 // D-SG-23 (SRD MDL-07, UC-3): the drain deadline when the declaration names none.
 /// Drain length when a draining declaration gives no deadline: 5 minutes after the drain
@@ -131,6 +315,101 @@ impl PoolDeclaration {
             return invalid(format!("weight must be at most {MAX_POOL_WEIGHT}"));
         }
         Ok(())
+    }
+
+    // D-PRL-06 (SRD DSC-11), D-DEP-01 (SRD PRC-03): one parser for both pool proxies.
+    /// Parses and validates a declaration in the file format (module docs) for a proxy of
+    /// `backend_kind`: the file's kind defaults to it and must equal it. Fails with a message
+    /// naming the broken rule.
+    pub fn parse(json: &str, backend_kind: BackendKind) -> Result<ParsedDeclaration, String> {
+        let file: DeclarationFile =
+            serde_json::from_str(json).map_err(|error| error.to_string())?;
+        let declared_kind = file.backend_kind.unwrap_or(backend_kind);
+        if declared_kind != backend_kind {
+            return Err(format!(
+                "backend_kind {declared_kind} is not served by this pool proxy; expected \
+                 {backend_kind}"
+            ));
+        }
+        if file.models.is_empty() {
+            return Err("models must list at least one model".to_owned());
+        }
+        if file.models.iter().any(|model| model.name.trim().is_empty()) {
+            return Err("model names must not be empty".to_owned());
+        }
+        // D-SG-23 (SRD MDL-07), D-PRL-06 (SRD DSC-11): one deadline, computed from the file, so
+        // every replica announces the same one.
+        let (desired_state, drain_deadline_unix_ms) = match file.desired_state {
+            DesiredStateName::Active => {
+                if file.drain_started_unix_ms.is_some() || file.drain_deadline_unix_ms.is_some() {
+                    return Err(
+                        "drain_started_unix_ms and drain_deadline_unix_ms need desired_state \
+                         draining"
+                            .to_owned(),
+                    );
+                }
+                (DesiredState::Active, None)
+            }
+            DesiredStateName::Draining => {
+                let deadline = file.drain_deadline_unix_ms.or_else(|| {
+                    file.drain_started_unix_ms.map(|started| {
+                        started.saturating_add(DEFAULT_POOL_DRAIN.as_millis() as u64)
+                    })
+                });
+                let Some(deadline) = deadline else {
+                    return Err(
+                        "a draining pool needs drain_deadline_unix_ms or drain_started_unix_ms"
+                            .to_owned(),
+                    );
+                };
+                (DesiredState::Draining, Some(deadline))
+            }
+        };
+        let declared = parse_declared_features(&file.features);
+        let declaration = Self {
+            backend_kind: declared_kind,
+            features: declared.known,
+            routing_key: file.routing_key,
+            models: file
+                .models
+                .into_iter()
+                .map(|model| ModelAnnouncement {
+                    name: model.name,
+                    metadata: model.metadata.into_iter().collect(),
+                })
+                .collect(),
+            desired_state,
+            drain_deadline_unix_ms,
+            weight: file.weight,
+        };
+        declaration.validate().map_err(|error| match error {
+            RelayError::InvalidDeclaration(message) => message,
+            other => other.to_string(),
+        })?;
+        Ok(ParsedDeclaration {
+            declaration,
+            unknown_features: declared.unknown,
+        })
+    }
+
+    // D-PRL-01 (SRD PRL-01, DSC-04), D-API-05 (SRD PRL-01): the declaration must fit one
+    // `poolHello`, checked when it is read instead of at the first announcement.
+    /// Checks that a `poolHello` carrying this declaration fits one control frame
+    /// ([`MAX_CONTROL_FRAME_BYTES`], 256 KiB) with `replica_id`, the largest incarnation and
+    /// revision, and [`MAX_CONNECTED_STARGATES`] connected Stargate IDs of
+    /// [`ANNOUNCEMENT_STARGATE_ID_BYTES`] bytes each. Fails with the encoder's message otherwise.
+    pub fn check_announcement_size(&self, replica_id: &str) -> Result<(), String> {
+        let connected = vec!["s".repeat(ANNOUNCEMENT_STARGATE_ID_BYTES); MAX_CONNECTED_STARGATES];
+        let hello = self.hello(replica_id, u64::MAX, u64::MAX, connected);
+        encode_control_frame(&ControlFrame::PoolHello(hello))
+            .map(|_| ())
+            .map_err(|error| {
+                format!(
+                    "the declaration does not fit one poolHello control frame (limit \
+                     {MAX_CONTROL_FRAME_BYTES} bytes, with room for {MAX_CONNECTED_STARGATES} \
+                     connected Stargate IDs): {error}"
+                )
+            })
     }
 
     /// Names of the declared models, sorted.
@@ -249,5 +528,181 @@ mod tests {
             assert!(error.contains(expected), "{expected}: {error}");
         }
         declaration().validate().unwrap();
+    }
+
+    const MINIMAL: &str = r#"{"models": [{"name": "model-a"}]}"#;
+
+    fn file(contents: &str) -> tempfile::NamedTempFile {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), contents).unwrap();
+        file
+    }
+
+    // D-PRL-01 (SRD PRL-01, DSC-04), D-PRL-06 (SRD DSC-11): every field of the file format.
+    #[test]
+    fn declaration_file_parses_every_field() {
+        let parsed = PoolDeclaration::parse(
+            r#"{
+                "backend_kind": "dynamo",
+                "features": ["stateful_responses", "kv_aware_selection", "from_the_future"],
+                "routing_key": "team-a",
+                "models": [
+                    {"name": "model-a", "metadata": {"z": "1", "a": "2"}},
+                    {"name": "model-b"}
+                ],
+                "desired_state": "draining",
+                "drain_started_unix_ms": 1000,
+                "weight": 40
+            }"#,
+            BackendKind::Dynamo,
+        )
+        .unwrap();
+        let declaration = &parsed.declaration;
+        assert_eq!(declaration.backend_kind, BackendKind::Dynamo);
+        assert_eq!(
+            declaration.features,
+            [Feature::KvAwareSelection, Feature::StatefulResponses]
+        );
+        assert_eq!(parsed.unknown_features, ["from_the_future"]);
+        assert_eq!(declaration.routing_key.as_deref(), Some("team-a"));
+        assert_eq!(declaration.models.len(), 2);
+        assert_eq!(
+            declaration.models[0].metadata,
+            [
+                ("a".to_owned(), "2".to_owned()),
+                ("z".to_owned(), "1".to_owned())
+            ]
+        );
+        assert_eq!(declaration.desired_state, DesiredState::Draining);
+        assert_eq!(declaration.drain_deadline_unix_ms, Some(1000 + 300_000));
+        assert_eq!(declaration.weight, Some(40));
+
+        let minimal = PoolDeclaration::parse(MINIMAL, BackendKind::Dynamo).unwrap();
+        assert_eq!(minimal.declaration.backend_kind, BackendKind::Dynamo);
+        assert_eq!(minimal.declaration.desired_state, DesiredState::Active);
+        assert_eq!(minimal.declaration.drain_deadline_unix_ms, None);
+        assert!(minimal.declaration.features.is_empty());
+
+        // The kind defaults to the reader's.
+        let pylon = PoolDeclaration::parse(MINIMAL, BackendKind::OpenAiHttp).unwrap();
+        assert_eq!(pylon.declaration.backend_kind, BackendKind::OpenAiHttp);
+    }
+
+    #[test]
+    fn declaration_file_rejects_each_broken_rule() {
+        for (json, expected) in [
+            (r#"{"models": []}"#, "at least one model"),
+            (r#"{"models": [{"name": ""}]}"#, "must not be empty"),
+            (r#"{"models": [{"name": "  "}]}"#, "must not be empty"),
+            (
+                r#"{"models": [{"name": "a"}, {"name": "a"}]}"#,
+                "declared twice",
+            ),
+            (
+                r#"{"backend_kind": "openai_http", "models": [{"name": "a"}]}"#,
+                "expected dynamo",
+            ),
+            (
+                r#"{"backend_kind": "triton", "models": [{"name": "a"}]}"#,
+                "unknown backend kind",
+            ),
+            (
+                r#"{"routing_key": "", "models": [{"name": "a"}]}"#,
+                "routing_key",
+            ),
+            (
+                r#"{"desired_state": "draining", "models": [{"name": "a"}]}"#,
+                "draining pool needs",
+            ),
+            (
+                r#"{"drain_deadline_unix_ms": 5, "models": [{"name": "a"}]}"#,
+                "need desired_state draining",
+            ),
+            (r#"{"weight": 101, "models": [{"name": "a"}]}"#, "weight"),
+            (
+                r#"{"models": [{"name": "a"}], "extra": 1}"#,
+                "unknown field",
+            ),
+            (
+                r#"{"models": [{"name": "a", "metadata": {"k": 1}}]}"#,
+                "invalid type",
+            ),
+        ] {
+            let error = PoolDeclaration::parse(json, BackendKind::Dynamo).unwrap_err();
+            assert!(error.contains(expected), "{json}: {error}");
+        }
+    }
+
+    #[test]
+    fn declaration_file_errors_name_the_path() {
+        let read = |path: &Path| read_declaration(path, BackendKind::Dynamo, "pod-1");
+        let missing = read(Path::new("/nonexistent/l2/pool.json")).unwrap_err();
+        assert!(missing.is_not_found());
+        let bad = file("{");
+        let error = read(bad.path()).unwrap_err();
+        assert!(!error.is_not_found());
+        assert!(
+            error.to_string().contains(bad.path().to_str().unwrap()),
+            "{error}"
+        );
+        let good = file(MINIMAL);
+        let read_back = read(good.path()).unwrap();
+        assert_eq!(read_back.text, MINIMAL);
+        assert_eq!(read_back.declaration.models[0].name, "model-a");
+
+        // Bounded at the control-frame cap; a file one byte larger is refused.
+        let large = file(&" ".repeat(MAX_DECLARATION_FILE_BYTES as usize + 1));
+        let error = read(large.path()).unwrap_err();
+        assert!(error.to_string().contains("larger than 262144"), "{error}");
+
+        let binary = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(binary.path(), b"{\"models\": [{\"name\": \"\xff\"}]}").unwrap();
+        let error = read(binary.path()).unwrap_err();
+        assert!(error.to_string().contains("not UTF-8"), "{error}");
+    }
+
+    // D-PRL-01 (SRD PRL-01), D-API-05 (SRD PRL-01): a declaration that cannot be announced is
+    // caught when it is read.
+    #[test]
+    fn oversize_declaration_fails_the_announcement_check() {
+        let small = PoolDeclaration::parse(MINIMAL, BackendKind::Dynamo).unwrap();
+        small
+            .declaration
+            .check_announcement_size("pod-uid-1")
+            .unwrap();
+
+        // 1024 models with 64 metadata entries each: under the file cap, over the frame cap.
+        let metadata: serde_json::Map<String, serde_json::Value> = (0..64)
+            .map(|index| (format!("k{index:02}"), "v".into()))
+            .collect();
+        let models: Vec<_> = (0..1024)
+            .map(|index| serde_json::json!({"name": format!("m{index:04}"), "metadata": metadata}))
+            .collect();
+        let json = serde_json::json!({ "models": models }).to_string();
+        let large = PoolDeclaration::parse(&json, BackendKind::Dynamo).unwrap();
+        let error = large
+            .declaration
+            .check_announcement_size("pod-uid-1")
+            .unwrap_err();
+        assert!(error.contains("does not fit one poolHello"), "{error}");
+
+        // The reader runs the same check, with the reader's replica ID: a file under the byte
+        // cap whose announcement does not fit (256 Stargate IDs of 128 bytes take 32 KiB of
+        // it) is refused.
+        let models: Vec<_> = (0..1024)
+            .map(|index| serde_json::json!({"name": format!("model-{index:04}-{}", "n".repeat(190))}))
+            .collect();
+        let json = serde_json::json!({ "models": models }).to_string();
+        assert!(
+            json.len() < MAX_DECLARATION_FILE_BYTES as usize,
+            "{}",
+            json.len()
+        );
+        let near_cap = file(&json);
+        let error = read_declaration(near_cap.path(), BackendKind::Dynamo, "pod-1").unwrap_err();
+        assert!(
+            error.to_string().contains("does not fit one poolHello"),
+            "{error}"
+        );
     }
 }

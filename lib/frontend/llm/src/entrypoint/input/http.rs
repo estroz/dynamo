@@ -201,6 +201,13 @@ async fn run_with_router_plugins(
         .unwrap_or_else(crate::l2::L2Settings::from_env)
         .resolve_off_runtime()
         .await?;
+    // D-PXY-05 (SRD PXY-08): model updates reach the L2 relay role at once; `None` without L2.
+    #[cfg(feature = "l2")]
+    let model_updates = l2_config
+        .as_ref()
+        .map(|_| Arc::new(tokio::sync::Notify::new()));
+    #[cfg(not(feature = "l2"))]
+    let model_updates: Option<Arc<tokio::sync::Notify>> = None;
     let local_model = engine_config.local_model();
     let mut http_service_builder = match (
         local_model.tls_cert_path(),
@@ -311,6 +318,7 @@ async fn run_with_router_plugins(
                 generate_engine_capabilities,
                 systemone_enabled,
                 plugins,
+                model_updates.clone(),
             )
             .await?;
             (http_service, Some(initial_sync))
@@ -378,6 +386,7 @@ async fn run_with_router_plugins(
                     frontend_instance_id: distributed_runtime.connection_id(),
                     graceful: Some(distributed_runtime.register_graceful_task()),
                     initial_sync,
+                    model_updates,
                     ..crate::l2::L2StartOptions::new(distributed_runtime.child_token())
                 },
             )?;
@@ -443,6 +452,7 @@ async fn run_watcher(
     generate_engine_capabilities: Vec<&'static str>,
     systemone_enabled: bool,
     plugins: RouterPluginBuilder,
+    model_updates: Option<Arc<tokio::sync::Notify>>,
 ) -> anyhow::Result<tokio::sync::watch::Receiver<bool>> {
     // Start the LoRA allocation controller when LoRA serving is enabled. The
     // controller itself is additionally gated on the allocation config
@@ -490,6 +500,10 @@ async fn run_watcher(
                 tracing::error!(%error, "failed to update HTTP endpoints");
             }
             update_model_metrics(model_update, metrics.clone(), migration_limit);
+            // D-PXY-05 (SRD PXY-08): the L2 relay role publishes model changes at once.
+            if let Some(model_updates) = &model_updates {
+                model_updates.notify_one();
+            }
         }
     });
 

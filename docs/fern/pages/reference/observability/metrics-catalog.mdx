@@ -268,6 +268,15 @@ Registered on every frontend and populated only when LoRA serving is enabled wit
 | `dynamo_frontend_lora_churn_unloads_total` | gauge | — | Adapter unloads in the latest allocation step. A per-step gauge despite its `_total` suffix; non-zero only with `DYN_LORA_ALLOCATION_ALGORITHM=mcf`. | |
 | `dynamo_frontend_lora_overflow_count` | gauge | — | Replicas the allocator could not place in the latest step. Non-zero only with `DYN_LORA_ALLOCATION_ALGORITHM=mcf`. | |
 
+### L2 Pool Proxy
+
+Registered only when the frontend runs as an L2 pool proxy (`--l2-seed` and `--l2-pool-config`), and read from its relay role at scrape time. Both series sets exist, at zero, from the start. Labels have a fixed set of values; no series carries a Stargate replica or a model.
+
+| Metric | Type | Labels | Description | Status |
+|---|---|---|---|---|
+| `dynamo_frontend_l2_relay_events_total` | counter | `event` | Relay-role control-stream events since start. `event` is `session` (control streams opened), `hello`, `state_update`, `heartbeat`, `token_refresh` or `withdraw` (frames sent), `rejection` (frames Stargate refused), `reannouncement`, `hello_retry`, `unresponsive` (streams ended because Stargate stopped answering) or `go_away` (drain notices received). | Experimental |
+| `dynamo_frontend_l2_stargate_replicas` | gauge | `state` | Stargate replicas by what they make of this replica: `joining`, `member`, `not_member` or `unresponsive`. While `member` is 0, Stargate routes nothing here and `/health` reports not ready (`waiting_for: l2_membership`). | Experimental |
+
 ### Async Runtime and Request Plane
 
 Health of the frontend's Tokio async runtime and of its request path to workers. Frontend only.

@@ -200,7 +200,11 @@ async fn direct_http_behaviour_is_unchanged() {
         // registered once per process, into the first service built. Build a throwaway service
         // first so the measured one never holds them, whichever test ran before: the golden file
         // then lists the per-service families only, the same in every test order.
-        drop(dynamo_llm::http::service::service_v2::HttpService::builder().build().unwrap());
+        drop(
+            dynamo_llm::http::service::service_v2::HttpService::builder()
+                .build()
+                .unwrap(),
+        );
         let frontend = frontend();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
@@ -432,8 +436,10 @@ async fn auxiliary_l2_settings_alone_start_nothing() {
 #[tokio::test(flavor = "current_thread")]
 #[serial]
 async fn configured_l2_is_visible_to_the_measurement() {
-    use dynamo_llm::l2::{L2StartOptions, PoolConfig, start_tunnel};
+    use dynamo_llm::l2::{L2StartOptions, start_tunnel};
     use dynamo_pool_link::client::{ReplicaTarget, TlsTrust, TunnelClientConfig};
+    use dynamo_pool_link::control::PoolDeclaration;
+    use dynamo_pool_link::names::BackendKind;
 
     let frontend = frontend();
     let tasks_before = tokio::runtime::Handle::current()
@@ -444,7 +450,8 @@ async fn configured_l2_is_visible_to_the_measurement() {
         // Nothing listens there; the tunnel keeps retrying until stopped.
         ReplicaTarget::from_dial_addr("127.0.0.1:9"),
         TunnelClientConfig::new("pod-1", TlsTrust::InsecureSkipVerify),
-        PoolConfig::parse(r#"{"models": [{"name": "echo-model"}]}"#).unwrap(),
+        PoolDeclaration::new(BackendKind::Dynamo, ["echo-model"]),
+        None,
         L2StartOptions::new(CancellationToken::new()),
     )
     .unwrap();

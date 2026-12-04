@@ -154,6 +154,14 @@ pub mod labels {
 
     /// Label for router instance (discovery.instance_id() of the frontend)
     pub const ROUTER_ID: &str = "router_id";
+
+    /// Label for an L2 relay-role event kind (`hello`, `state_update`, `heartbeat`, ...); a fixed
+    /// set of eleven values.
+    pub const L2_EVENT: &str = "event";
+
+    /// Label for what a Stargate replica makes of this L2 pool proxy replica: `joining`,
+    /// `member`, `not_member` or `unresponsive`.
+    pub const L2_MEMBER_STATE: &str = "state";
 }
 
 /// Well-known component names used as values for the `dynamo_component` label.
@@ -248,6 +256,14 @@ pub mod frontend_service {
 
     /// Predicted KV cache hit rate at routing time (0.0-1.0)
     pub const KV_HIT_RATE: &str = "kv_hit_rate";
+
+    /// L2 pool proxy: relay-role control-stream events since start, by `event` (counter;
+    /// registered only when the frontend is configured as an L2 pool proxy)
+    pub const L2_RELAY_EVENTS_TOTAL: &str = "l2_relay_events_total";
+
+    /// L2 pool proxy: Stargate replicas by what they make of this replica, by `state` (gauge;
+    /// registered only when the frontend is configured as an L2 pool proxy)
+    pub const L2_STARGATE_REPLICAS: &str = "l2_stargate_replicas";
 
     /// Raw cached prefix tokens on the best eligible worker at selection (per routing attempt)
     pub const KV_BEST_ELIGIBLE_CACHED_PREFIX_TOKENS_TOTAL: &str =

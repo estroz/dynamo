@@ -80,7 +80,6 @@
 //! - Not here: Pylon's first-output and between-chunk timeouts (D-PXY-10) and cancelling at
 //!   `x-stargate-deadline-ms` (D-SG-03).
 
-use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
@@ -100,6 +99,45 @@ use http_body_util::BodyExt as _;
 use tower::ServiceExt as _;
 
 use super::service_v2::{HttpService, State};
+
+// D-API-10 (SRD PXY-04, BKD-08), D-PRL-01 (SRD PRL-01): the pool's current declaration, shared
+// by the tunnel handler (eviction rule) and the relay load source (one share per name).
+/// The model names the pool currently declares. Cheap to clone; clones share the names, so the
+/// L2 start replaces them for every holder when the declaration file changes.
+#[derive(Clone, Debug, Default)]
+pub struct DeclaredModels(Arc<parking_lot::RwLock<Vec<String>>>);
+
+impl DeclaredModels {
+    /// Declared `names`, in declaration order.
+    pub fn new<I, S>(names: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        let declared = Self::default();
+        declared.replace(names);
+        declared
+    }
+
+    /// Replaces the names (a changed declaration).
+    pub fn replace<I, S>(&self, names: I)
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        *self.0.write() = names.into_iter().map(Into::into).collect();
+    }
+
+    /// Whether `model` is declared.
+    pub fn contains(&self, model: &str) -> bool {
+        self.0.read().iter().any(|name| name == model)
+    }
+
+    /// The names, in declaration order.
+    pub fn names(&self) -> Vec<String> {
+        self.0.read().clone()
+    }
+}
 
 // D-PXY-03 (SRD PXY-04, OVL-03): every transient refusal says when to come back.
 /// `x-stargate-retry-after-ms` of a mapped transient refusal when the frontend sent no
@@ -121,7 +159,7 @@ pub struct FrontendTunnelHandler {
     overload_status: DynamoOverloadStatus,
     priority_ceiling: u32,
     /// The pool's declared model names (see [`Self::with_declared_models`]).
-    declared: HashSet<String>,
+    declared: DeclaredModels,
     /// Longest wait for one response write (see [`Self::with_write_idle_timeout`]).
     write_idle_timeout: Duration,
 }
@@ -172,20 +210,17 @@ impl FrontendTunnelHandler {
             state: service.state_clone(),
             overload_status,
             priority_ceiling: DEFAULT_PRIORITY_CEILING,
-            declared: HashSet::new(),
+            declared: DeclaredModels::default(),
             write_idle_timeout: dynamo_http_server::server::write_idle_timeout(),
         }
     }
 
     // D-API-10 (SRD PXY-04, BKD-08): only an undeclared, unregistered model evicts.
-    /// The pool's declared model names (its declaration's `models`). A 404 for a declared model
-    /// this replica has not registered is a transient refusal, never an eviction.
-    pub fn with_declared_models<I, S>(mut self, models: I) -> Self
-    where
-        I: IntoIterator<Item = S>,
-        S: Into<String>,
-    {
-        self.declared = models.into_iter().map(Into::into).collect();
+    /// The pool's declared model names (its declaration's `models`, kept current by the L2
+    /// start). A 404 for a declared model this replica has not registered is a transient
+    /// refusal, never an eviction.
+    pub fn with_declared_models(mut self, declared: DeclaredModels) -> Self {
+        self.declared = declared;
         self
     }
 

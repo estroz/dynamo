@@ -7,8 +7,10 @@
 //! process, an ephemeral HTTP port and explicit L2 settings that point at an in-process Stargate
 //! replica (`common/l2_stargate.rs`). These tests check what only the entrypoint does:
 //!
-//! - the settings are resolved and the tunnel dials once the listener is bound;
-//! - the runtime's shutdown drains the tunnel and the HTTP listener together: a new tunnel
+//! - the settings are resolved and the tunnel dials once the listener is bound, and the relay
+//!   role joins with the declaration on the control stream;
+//! - the runtime's shutdown first reports the replica's models draining on the control stream,
+//!   then drains the tunnel and the HTTP listener together: a new tunnel
 //!   request gets `draining`, an in-flight tunnel request holds the listener's drain (its
 //!   inflight permit) and finishes, and `run` returns only after the tunnel has closed (its
 //!   `stop` and graceful-task guard);
@@ -38,8 +40,8 @@ use dynamo_pool_link::wire::RecvBodyFrame;
 use dynamo_runtime::{DistributedRuntime, Runtime, distributed::DistributedConfig};
 use l2_frontend::{ECHO_MODEL, within};
 use l2_stargate::{
-    REPLICA_ID, SERVER_NAME, TestStargate, assert_draining_refusal, chat, chat_body, read_head,
-    send_request, stargate_headers, streamed_content,
+    ControlPeer, REPLICA_ID, SERVER_NAME, TestStargate, assert_draining_refusal, chat, chat_body,
+    read_head, send_request, stargate_headers, streamed_content,
 };
 use serde_json::json;
 use serial_test::serial;
@@ -113,8 +115,18 @@ async fn entrypoint_serves_the_tunnel_and_drains_it_with_the_listener() {
             .run(drt.clone(), engine_config().await),
     );
 
-    // The listener is bound before the tunnel dials; the tunnel serves through the router.
+    // The listener is bound before the tunnel dials; the relay role joins on the control
+    // stream with the declaration, and the tunnel serves through the router.
     let connection = stargate.accept().await;
+    let control = ControlPeer::accept(&connection).await;
+    control
+        .wait_for("the pool's hello", |_| {
+            control
+                .hellos()
+                .iter()
+                .any(|hello| hello.models.iter().any(|model| model.name == ECHO_MODEL))
+        })
+        .await;
     let response = chat(&connection, "req-1", ECHO_MODEL, &[], true).await;
     assert_eq!(response.status, 200, "{}", response.text());
     assert_eq!(streamed_content(&response.text()), "hello");
@@ -131,9 +143,19 @@ async fn entrypoint_serves_the_tunnel_and_drains_it_with_the_listener() {
     let (status, _) = read_head(&mut in_flight).await;
     assert_eq!(status, 200);
 
-    // SIGTERM: the runtime cancels its endpoint token.
+    // SIGTERM: the runtime cancels its endpoint token. The role reports the model draining
+    // first (D-PRL-02), while the tunnel still serves.
     drt.shutdown();
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    control
+        .wait_for("the draining report", |_| {
+            control.updates().iter().any(|update| {
+                update.models.iter().any(|m| {
+                    m.model == ECHO_MODEL
+                        && m.status == Some(dynamo_pool_link::state::ModelStatus::Draining)
+                })
+            })
+        })
+        .await;
 
     // A new tunnel request is refused with `draining`.
     let refused = chat(&connection, "req-new", ECHO_MODEL, &[], true).await;
@@ -212,6 +234,7 @@ async fn without_explicit_settings_the_environment_is_read() {
         let drt = runtime().await;
         let run = tokio::spawn(HttpFrontend::default().run(drt.clone(), engine_config().await));
         let connection = stargate.accept().await;
+        let _control = ControlPeer::accept(&connection).await;
         let response = chat(&connection, "req-env", ECHO_MODEL, &[], false).await;
         assert_eq!(response.status, 200);
         drt.shutdown();

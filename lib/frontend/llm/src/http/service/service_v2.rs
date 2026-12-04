@@ -202,6 +202,15 @@ pub struct State {
     systemone_max_inflight_branches: usize,
     systemone_max_input_tokens: usize,
     systemone_request_timeout: Duration,
+    /// Extra conditions `/health` requires (see [`State::add_readiness_condition`]); empty
+    /// unless a component adds one.
+    readiness_conditions: parking_lot::RwLock<Vec<ReadinessCondition>>,
+}
+
+/// A named condition `/health` requires besides the service stage.
+struct ReadinessCondition {
+    name: &'static str,
+    met: Arc<dyn Fn() -> bool + Send + Sync>,
 }
 
 const DEFAULT_SYSTEMONE_MAX_INFLIGHT_BRANCHES: usize = 256;
@@ -537,7 +546,33 @@ impl State {
                 300,
                 MAX_SYSTEMONE_REQUEST_TIMEOUT_SECS,
             ) as u64),
+            readiness_conditions: parking_lot::RwLock::new(Vec::new()),
         }
+    }
+
+    // D-PXY-05 (SRD PXY-08, MDL-02): `/health` can require more than the service stage; the L2
+    // pool proxy adds its membership. Additive: nothing adds a condition in the default build.
+    /// Makes `/health` report not ready, naming `name`, while `met` returns `false`. It does not
+    /// change request admission ([`Self::is_ready`]): only the readiness probe. `met` is called on
+    /// every probe, so it must be cheap and must not block.
+    pub fn add_readiness_condition(
+        &self,
+        name: &'static str,
+        met: impl Fn() -> bool + Send + Sync + 'static,
+    ) {
+        self.readiness_conditions.write().push(ReadinessCondition {
+            name,
+            met: Arc::new(met),
+        });
+    }
+
+    /// The first readiness condition (see [`Self::add_readiness_condition`]) that is not met.
+    pub fn unmet_readiness_condition(&self) -> Option<&'static str> {
+        self.readiness_conditions
+            .read()
+            .iter()
+            .find(|condition| !(condition.met)())
+            .map(|condition| condition.name)
     }
 
     /// Get the Prometheus [`Metrics`] object which tracks request counts and inflight requests

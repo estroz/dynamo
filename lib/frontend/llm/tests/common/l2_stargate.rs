@@ -21,6 +21,13 @@ use quinn::Endpoint;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use serde_json::{Value, json};
 
+use std::sync::Mutex;
+
+use dynamo_pool_link::wire::control::{
+    Ack, ControlFrame, PoolHello, StateUpdate, read_control_frame, write_control_frame,
+};
+use tokio::sync::watch;
+
 use super::l2_frontend::within;
 
 /// The Stargate replica's name: its certificate's name and the client's SNI.
@@ -283,4 +290,142 @@ pub fn assert_draining_refusal(response: &TestResponse, request_id: &str) {
     assert_eq!(headers["x-stargate-error-code"], "draining");
     assert_eq!(headers["x-request-id"], request_id);
     assert_eq!(response.json()["error"]["code"], "draining");
+}
+
+/// Stargate's side of a tunnel's control stream, simplified from pool-link's control test
+/// acceptor (`control/tests.rs`, the frame rules of nvcf `tunnel/reverse/control.rs`): a
+/// `poolHello` makes the replica a member, a `stateUpdate` from a non-member is refused with
+/// "not a member", `withdraw` ends the membership, and every frame is answered with an ack of the
+/// highest revision applied. Answers can be held back ([`Self::accept_held`]), to observe the
+/// replica before Stargate counts it a member.
+pub struct ControlPeer {
+    frames: Arc<Mutex<Vec<ControlFrame>>>,
+    received: watch::Receiver<usize>,
+    release: watch::Sender<bool>,
+}
+
+impl ControlPeer {
+    /// Accepts the control stream the relay role opens on `connection` and answers it.
+    pub async fn accept(connection: &quinn::Connection) -> Self {
+        let peer = Self::accept_held(connection).await;
+        peer.release();
+        peer
+    }
+
+    /// Accepts the control stream but answers nothing until [`Self::release`].
+    pub async fn accept_held(connection: &quinn::Connection) -> Self {
+        let (mut send, mut recv) = within(connection.accept_bi()).await.unwrap();
+        let (frames_tx, mut frames_rx) = tokio::sync::mpsc::unbounded_channel();
+        // A capnp read is not cancel-safe: frames are read in their own task, as Stargate does.
+        tokio::spawn(async move {
+            while let Ok(Some(frame)) = read_control_frame(&mut recv).await {
+                if frames_tx.send(frame).is_err() {
+                    return;
+                }
+            }
+        });
+        let frames = Arc::new(Mutex::new(Vec::new()));
+        let (received_tx, received) = watch::channel(0usize);
+        let (release, mut released) = watch::channel(false);
+        let log = frames.clone();
+        tokio::spawn(async move {
+            if released.wait_for(|released| *released).await.is_err() {
+                return;
+            }
+            let (mut member, mut revision) = (false, 0u64);
+            while let Some(frame) = frames_rx.recv().await {
+                let rejected = match &frame {
+                    ControlFrame::PoolHello(hello) => {
+                        member = true;
+                        revision = revision.max(hello.revision);
+                        None
+                    }
+                    ControlFrame::StateUpdate(update) if member => {
+                        revision = revision.max(update.revision);
+                        None
+                    }
+                    ControlFrame::StateUpdate(_) => {
+                        Some("not a member: send poolHello first".to_owned())
+                    }
+                    ControlFrame::Withdraw(_) => {
+                        member = false;
+                        None
+                    }
+                    ControlFrame::TokenRefresh(_) => None,
+                    ControlFrame::Ack(_) | ControlFrame::GoAway(_) => {
+                        Some("ack and goAway are sent by Stargate only".to_owned())
+                    }
+                };
+                let ack = ControlFrame::Ack(Ack {
+                    accepted_revision: revision,
+                    rejected_reason: rejected,
+                });
+                log.lock().unwrap().push(frame);
+                received_tx.send_modify(|count| *count += 1);
+                if write_control_frame(&mut send, &ack).await.is_err() {
+                    return;
+                }
+            }
+            let _ = send.finish();
+        });
+        Self {
+            frames,
+            received,
+            release,
+        }
+    }
+
+    /// Starts answering frames.
+    pub fn release(&self) {
+        self.release.send_replace(true);
+    }
+
+    /// Every frame received so far, in order.
+    pub fn frames(&self) -> Vec<ControlFrame> {
+        self.frames.lock().unwrap().clone()
+    }
+
+    /// Every `poolHello` received so far.
+    pub fn hellos(&self) -> Vec<PoolHello> {
+        self.frames()
+            .into_iter()
+            .filter_map(|frame| match frame {
+                ControlFrame::PoolHello(hello) => Some(hello),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Every `stateUpdate` received so far.
+    pub fn updates(&self) -> Vec<StateUpdate> {
+        self.frames()
+            .into_iter()
+            .filter_map(|frame| match frame {
+                ControlFrame::StateUpdate(update) => Some(update),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Waits until the received frames satisfy `check`.
+    pub async fn wait_for(&self, what: &str, check: impl Fn(&[ControlFrame]) -> bool) {
+        let mut received = self.received.clone();
+        let waited = tokio::time::timeout(super::l2_frontend::WAIT, async {
+            loop {
+                // A copy: `check` may call `Self::frames` and friends, which lock again.
+                if check(&self.frames()) {
+                    return;
+                }
+                if received.changed().await.is_err() {
+                    std::future::pending::<()>().await;
+                }
+            }
+        })
+        .await;
+        assert!(
+            waited.is_ok(),
+            "timed out waiting for {what}: {:?}",
+            self.frames()
+        );
+    }
 }

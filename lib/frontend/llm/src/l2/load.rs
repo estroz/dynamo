@@ -35,23 +35,17 @@
 //! Design note (D-PRL-01, D-PRL-08): an alias and the model it resolves to, both declared, report
 //! the same counters under two names; the frontend does not split load by the requested name.
 //!
-//! # Seam for the relay role
+//! # The relay role's load source
 //!
-//! [`LoadSource`] is a local copy of pool-link's `control::LoadSource` on `l2/control-role`
-//! (same name, same single method). That branch is not merged, so this crate cannot name it yet.
-//! When it merges, replace the trait below with `pub use dynamo_pool_link::control::LoadSource;`;
-//! [`FrontendLoadSource`]'s impl then compiles unchanged and is passed to
-//! `RelayRole::builder(declaration, Arc::new(source), connected)`.
+//! [`FrontendLoadSource`] implements pool-link's `control::LoadSource` (re-exported here as
+//! [`LoadSource`]) and is handed to the relay role by `super::start`, which also calls
+//! `RelayRole::load_changed` when the model watcher reports an update and on a short tick, so
+//! changes reach Stargate within that tick or at once.
 //!
 //! Design note (D-PRL-08, D-PXY-03): the admission state is set only when it is known: `HardFull`
 //! from draining on (the frontend refuses every new request then, `track_inflight_inference` and
 //! the tunnel's `draining` refusal), else `None`. The frontend's other refusals are decided per
 //! request (all workers busy, queue deadline), and the frame carries no coarse admission state.
-//!
-//! Design note (D-PXY-05): "readiness changes are published at once" needs the relay role to be
-//! told when a model's readiness changes (`RelayRole::load_changed`). The frontend learns that
-//! in `entrypoint::input::http`'s model-update task; calling `load_changed` there is part of
-//! wiring the role. Until then a change is published at the next heartbeat (1 s).
 
 use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -60,18 +54,11 @@ use dynamo_http_server::lifecycle::ServiceStage;
 use dynamo_pool_link::state::{Admission, ModelStatus, PoolShare, RateBaseline};
 use parking_lot::Mutex;
 
+use crate::http::service::l2_tunnel::DeclaredModels;
 use crate::http::service::service_v2::State;
 
-// D-PRL-05 (SRD PRL-07, PRL-09): the seam; identical in shape to pool-link's
-// `control::LoadSource` (l2/control-role). Replace with a re-export once that branch merges.
-/// Where the relay role reads this replica's load: one [`PoolShare`] per model it serves.
-///
-/// Implementations read in-process counters and return at once (SRD PRL-10); the role calls
-/// [`Self::shares`] on every control stream after each coalescing window and heartbeat.
-pub trait LoadSource: Send + Sync + 'static {
-    /// This replica's current share of each model it serves.
-    fn shares(&self) -> Vec<PoolShare>;
-}
+/// Re-exported: the relay role's load source trait (pool-link `control`).
+pub use dynamo_pool_link::control::LoadSource;
 
 // D-PRL-05 (SRD PRL-07, PRL-09), D-PXY-04 (SRD PXY-07): the frontend's accounting as pool state.
 /// The Dynamo frontend's [`LoadSource`]: its `frontend_load` frame, converted by pool-link, with
@@ -80,7 +67,7 @@ pub struct FrontendLoadSource {
     state: Arc<State>,
     frontend_instance_id: u64,
     /// The pool's declared model names; `None` emits one share per committed model.
-    declared: Option<Vec<String>>,
+    declared: Option<DeclaredModels>,
     /// Rate baselines for `output_tps`; shared by every control stream that reads this source.
     baseline: Mutex<RateBaseline>,
 }
@@ -107,15 +94,11 @@ impl FrontendLoadSource {
     }
 
     // D-PRL-01 (SRD PRL-01, DSC-04): one share per declared name, aliases resolved.
-    /// Emit exactly one share per name in `models` (the pool declaration's): the share of the
-    /// committed model the name resolves to, renamed to the declared name, or an inactive share
-    /// with every other value unknown when this replica has not registered it.
-    pub fn with_declared_models<I, S>(mut self, models: I) -> Self
-    where
-        I: IntoIterator<Item = S>,
-        S: Into<String>,
-    {
-        self.declared = Some(models.into_iter().map(Into::into).collect());
+    /// Emit exactly one share per name `declared` holds (the pool declaration's, kept current):
+    /// the share of the committed model the name resolves to, renamed to the declared name, or an
+    /// inactive share with every other value unknown when this replica has not registered it.
+    pub fn with_declared_models(mut self, declared: DeclaredModels) -> Self {
+        self.declared = Some(declared);
         self
     }
 }
@@ -146,19 +129,20 @@ impl LoadSource for FrontendLoadSource {
         let mut shares = match &self.declared {
             None => served,
             Some(declared) => declared
-                .iter()
+                .names()
+                .into_iter()
                 .map(|name| {
-                    let canonical = self.state.manager().resolve_canonical_name(name);
+                    let canonical = self.state.manager().resolve_canonical_name(&name);
                     match served.iter().find(|share| share.model == canonical) {
                         Some(share) => PoolShare {
-                            model: name.clone(),
+                            model: name,
                             ..share.clone()
                         },
                         // D-PXY-05 (SRD PXY-08, MDL-02): declared but not served here.
                         None => PoolShare {
                             status: Some(ModelStatus::Inactive),
                             state_observed_at_unix_ms: Some(collected_at_unix_ms),
-                            ..PoolShare::unknown(name.clone())
+                            ..PoolShare::unknown(name)
                         },
                     }
                 })
@@ -243,7 +227,7 @@ mod tests {
         let service = service_with_model("model-a");
         assert!(service.model_manager().register_alias("alias-a", "model-a"));
         let source = FrontendLoadSource::new(service.state_clone(), 7)
-            .with_declared_models(["model-a", "alias-a", "model-b"]);
+            .with_declared_models(DeclaredModels::new(["model-a", "alias-a", "model-b"]));
         let shares = source.shares();
         let names: Vec<_> = shares.iter().map(|share| share.model.as_str()).collect();
         assert_eq!(names, ["model-a", "alias-a", "model-b"]);

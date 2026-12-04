@@ -1,80 +1,96 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Starting and stopping the frontend's L2 tunnel (SDD 3.5, D-PXY-01, D-PXY-05, D-PXY-06,
-//! D-PXY-13).
+//! Starting and stopping the frontend's L2 tunnel and its relay role (SDD 3.5, D-PXY-01,
+//! D-PXY-05, D-PXY-06, D-PXY-13; SDD 3.6, D-PRL-01, D-PRL-02, D-PRL-03, D-PRL-05, D-PRL-06).
 //!
 //! The HTTP entrypoint (`entrypoint::input::http`) resolves the settings first
 //! ([`super::config::L2Settings::resolve_off_runtime`], before it builds anything, so a bad
 //! configuration fails startup at once), then, only when L2 is configured, binds the HTTP
 //! listener and calls [`start`]: one pool-link `ReplicaTunnel` to the seed, serving requests with
-//! [`FrontendTunnelHandler`], in one task tied to the frontend's shutdown.
+//! [`FrontendTunnelHandler`] and running pool-link's relay role (`control::RelayRole`) on its
+//! control stream, in one task tied to the frontend's shutdown.
 //!
 //! Implements:
 //! - SDD 3.5, D-PXY-01 (SRD PXY-01, RES-07): the tunnel client, dial and reconnect are pool-link's
 //!   (`TunnelClient`, `ReplicaTunnel::run`); this module gives them the frontend's handler, the
-//!   pool token provider (D-SEC-03) and the trust (D-SEC-02).
+//!   pool token provider (D-SEC-03), the trust (D-SEC-02) and the relay role as the control-stream
+//!   hook, with one `ConnectedStargates` shared by client and role (D-DSC-05).
+//! - SDD 3.6, D-PRL-01, D-PRL-03, D-PRL-05 (SRD PRL-01, PRL-03, PRL-07): the role announces the
+//!   pool declaration and publishes [`FrontendLoadSource`]'s shares. The role is told the load
+//!   changed (`RelayRole::load_changed`) at once when the model watcher reports an update
+//!   ([`L2StartOptions::model_updates`]) and otherwise every [`L2StartOptions::load_tick`]
+//!   (100 ms): a cheap coalesced trigger for counter and readiness changes; the role sends only
+//!   the models whose state changed, coalesced to 10 ms.
+//! - SDD 3.6, D-PRL-06 (SRD DSC-11) and D-PRL-02 (SRD PRL-02, DSC-07): the declaration file is
+//!   polled every [`L2StartOptions::declaration_poll`] (5 s). A changed, valid file is announced
+//!   (`RelayRole::set_declaration`) and replaces the declared models of the handler and the load
+//!   source; an invalid one is logged and the last good declaration kept. A file missing on two
+//!   polls in a row is a deleted declaration: the role sends `withdraw` and the tunnel shuts down
+//!   (the process keeps serving direct HTTP clients).
 //! - SDD 3.5, D-PXY-05 (SRD PXY-08, MDL-02): the tunnel is not dialed until the model watcher's
-//!   first discovery sync has settled ([`L2StartOptions::initial_sync`]), so Stargate sends no
-//!   request while this replica cannot yet tell a model it serves from one it does not. The hold
-//!   is bounded ([`L2StartOptions::initial_sync_hold`], default [`DEFAULT_INITIAL_SYNC_HOLD`]);
-//!   past it the tunnel dials anyway, and a declared model that is still missing gets a transient
-//!   refusal, never an eviction (`l2_tunnel`).
-//! - SDD 3.5, D-PXY-06 (SRD PXY-09, MDL-08): on the frontend's shutdown (SIGTERM cancels the
-//!   runtime's endpoint token, the same token the HTTP listener drains on) the tunnel drains:
-//!   new streams get pool-link's `draining` refusal, in-flight requests finish within the HTTP
-//!   drain budget (`DYN_HTTP_GRACEFUL_SHUTDOWN_TIMEOUT_SECS`), then the connection closes. The task
-//!   holds a runtime graceful-task guard until then, so the runtime does not tear down discovery
-//!   and the request plane under the tunnel's in-flight requests. In-flight tunnel requests also
-//!   hold the HTTP listener's drain, through its inflight tracking.
-//! - SDD 3.5, D-PXY-13 (SRD PXY-12, PRC-03): nothing is opened, spawned or bound unless L2 is
-//!   configured.
+//!   first discovery sync has settled ([`L2StartOptions::initial_sync`]), bounded by
+//!   [`DEFAULT_INITIAL_SYNC_HOLD`]. The frontend's `/health` reports not ready
+//!   (`waiting_for: l2_membership`) until at least one Stargate replica counts this replica a
+//!   member (`RelayRole::status`), and again when none does.
+//! - SDD 3.5, D-PXY-06 (SRD PXY-09, MDL-08) and D-PRL-02 (SRD PRL-02): on the frontend's shutdown
+//!   (SIGTERM cancels the runtime's endpoint token, the same token the HTTP listener drains on)
+//!   the role first reports every model draining (`RelayRole::report_replica_draining`, bounded
+//!   by [`L2StartOptions::draining_report_timeout`]), then the tunnel drains: new streams get
+//!   pool-link's `draining` refusal, in-flight requests finish within the HTTP drain budget
+//!   (`DYN_HTTP_GRACEFUL_SHUTDOWN_TIMEOUT_SECS`), the control stream finishes and the connection
+//!   closes. The task holds a runtime graceful-task guard until then. In-flight tunnel requests
+//!   also hold the HTTP listener's drain, through its inflight tracking.
+//! - SDD 3.5, D-PXY-13 (SRD PXY-12, PRC-03): nothing is opened, spawned, bound or registered
+//!   unless L2 is configured.
 //!
-//! # Seam for the relay role (D-PRL-01..03, D-PRL-05, D-DSC-05)
-//!
-//! The relay role (pool-link `control`, on `l2/control-role`) is not wired in this slice; the two
-//! places marked `RELAY ROLE SEAM` below are where it goes. Once that branch merges:
-//!
-//! 1. In [`start_tunnel`], build the role and register it on the client:
-//!    `let connected = ConnectedStargates::new();`
-//!    `let role = RelayRole::builder(declaration_from(&pool), load.clone(), connected.clone())`
-//!    `.token(token).build()?;`
-//!    `client = client.with_control_hook(role.hook()).with_connected_stargates(connected);`
-//!    where `declaration_from` copies [`PoolConfig`]'s fields into a `PoolDeclaration`, and
-//!    [`super::load::LoadSource`] becomes a re-export of pool-link's trait.
-//! 2. In `run_tunnel`, before cancelling the tunnel's shutdown token:
-//!    `role.report_replica_draining(drain_timeout).await;` (D-PRL-02: a replica's shutdown reports
-//!    its models draining; never `withdraw`).
-//! 3. Call `role.load_changed()` from the model-update task in `entrypoint::input::http` so
-//!    readiness changes are published at once (D-PXY-05), and `role.set_declaration(..)` when the
-//!    declaration file changes (D-PRL-06).
-//!
-//! Until then a v2 tunnel carries request streams only (pool-link `client`), which today's
-//! Stargate serves through its legacy registration path.
+//! Design note (D-PRL-02): pool-link's role and the tunnel share one shutdown order: the drain
+//! report goes out while the tunnel still serves (the report is awaited beside the tunnel's
+//! serving future, so request streams keep being accepted and answered), and only then is the
+//! tunnel's shutdown token cancelled.
 
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
 use dynamo_pool_link::client::{
-    ReplicaStatus, ReplicaTarget, ReplicaTunnel, TunnelClient, TunnelClientConfig,
+    ConnectedStargates, ReplicaStatus, ReplicaTarget, ReplicaTunnel, TunnelClient,
+    TunnelClientConfig,
 };
+use dynamo_pool_link::control::{
+    MemberState, PoolDeclaration, RelayRole, RelayTiming, read_declaration,
+};
+use dynamo_pool_link::names::BackendKind;
 use dynamo_runtime::utils::GracefulTaskGuard;
-use tokio::sync::watch;
+use tokio::sync::{Notify, watch};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
-use super::config::{L2Config, PoolConfig};
+use super::config::L2Config;
 use super::load::FrontendLoadSource;
-use crate::http::service::l2_tunnel::FrontendTunnelHandler;
+use super::metrics::RelayMetrics;
+use crate::http::service::l2_tunnel::{DeclaredModels, FrontendTunnelHandler};
 use crate::http::service::service_v2::HttpService;
 
 /// Longest the tunnel waits for the first discovery sync before it dials anyway (60 s).
 pub const DEFAULT_INITIAL_SYNC_HOLD: Duration = Duration::from_secs(60);
+/// How often the declaration file is read for changes (5 s).
+pub const DEFAULT_DECLARATION_POLL: Duration = Duration::from_secs(5);
+/// How often the relay role is told the load may have changed, at most (100 ms).
+pub const DEFAULT_LOAD_TICK: Duration = Duration::from_millis(100);
+/// Longest the shutdown waits for Stargate to answer the draining report (2 s).
+pub const DEFAULT_DRAINING_REPORT_TIMEOUT: Duration = Duration::from_secs(2);
+/// Longest the deletion waits for Stargate to answer `withdraw` (2 s).
+pub const DEFAULT_WITHDRAW_TIMEOUT: Duration = Duration::from_secs(2);
+/// Consecutive polls that must find the declaration file missing before it counts as deleted.
+pub const DELETION_POLLS: u32 = 2;
+/// Name of the `/health` readiness condition the L2 start adds.
+pub const MEMBERSHIP_CONDITION: &str = "l2_membership";
 
 /// What the frontend hands the L2 tunnel when starting it.
 pub struct L2StartOptions {
     /// The frontend's shutdown signal: the runtime's endpoint token, cancelled on SIGTERM. The
-    /// tunnel drains when it is cancelled.
+    /// tunnel reports draining and drains when it is cancelled.
     pub shutdown: CancellationToken,
     /// Labels the load frames of the relay load source (the runtime's connection ID).
     pub frontend_instance_id: u64,
@@ -88,12 +104,24 @@ pub struct L2StartOptions {
     pub initial_sync: Option<watch::Receiver<bool>>,
     /// Longest wait for `initial_sync`.
     pub initial_sync_hold: Duration,
+    /// Notified by the model watcher on every model update; tells the relay role at once.
+    pub model_updates: Option<Arc<Notify>>,
+    /// How often the relay role is told the load may have changed.
+    pub load_tick: Duration,
+    /// How often the declaration file is read for changes.
+    pub declaration_poll: Duration,
+    /// Longest wait for Stargate's answer to the draining report on shutdown.
+    pub draining_report_timeout: Duration,
+    /// Longest wait for Stargate's answer to `withdraw` when the declaration is deleted.
+    pub withdraw_timeout: Duration,
+    /// The relay role's timing (coalescing, heartbeat default, liveness).
+    pub relay_timing: RelayTiming,
 }
 
 impl L2StartOptions {
     /// Options draining on `shutdown` within the HTTP drain budget
     /// (`DYN_HTTP_GRACEFUL_SHUTDOWN_TIMEOUT_SECS`, default 5 s), with instance ID 0, no
-    /// graceful-task guard and no sync to wait for.
+    /// graceful-task guard, no sync to wait for, and the `DEFAULT_*` timings of this module.
     pub fn new(shutdown: CancellationToken) -> Self {
         Self {
             shutdown,
@@ -102,6 +130,12 @@ impl L2StartOptions {
             graceful: None,
             initial_sync: None,
             initial_sync_hold: DEFAULT_INITIAL_SYNC_HOLD,
+            model_updates: None,
+            load_tick: DEFAULT_LOAD_TICK,
+            declaration_poll: DEFAULT_DECLARATION_POLL,
+            draining_report_timeout: DEFAULT_DRAINING_REPORT_TIMEOUT,
+            withdraw_timeout: DEFAULT_WITHDRAW_TIMEOUT,
+            relay_timing: RelayTiming::default(),
         }
     }
 }
@@ -114,19 +148,23 @@ impl std::fmt::Debug for L2StartOptions {
             .field("graceful", &self.graceful.is_some())
             .field("initial_sync", &self.initial_sync.is_some())
             .field("initial_sync_hold", &self.initial_sync_hold)
+            .field("model_updates", &self.model_updates.is_some())
+            .field("load_tick", &self.load_tick)
+            .field("declaration_poll", &self.declaration_poll)
             .finish_non_exhaustive()
     }
 }
 
 // D-PXY-01 (SRD PXY-01, RES-07), D-PXY-06 (SRD PXY-09, MDL-08): the running tunnel.
-/// The running L2 tunnel. Dropping it stops the tunnel (it drains on its own task);
-/// [`Self::stop`] also waits for that.
+/// The running L2 tunnel and its relay role. Dropping it stops the tunnel (it drains on its own
+/// task); [`Self::stop`] also waits for that.
 pub struct L2Tunnel {
     status: watch::Receiver<ReplicaStatus>,
     tunnel_shutdown: CancellationToken,
     task: Option<JoinHandle<()>>,
     load: Arc<FrontendLoadSource>,
-    pool: PoolConfig,
+    role: RelayRole,
+    declared: DeclaredModels,
     stop_bound: Duration,
 }
 
@@ -134,7 +172,8 @@ impl std::fmt::Debug for L2Tunnel {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("L2Tunnel")
             .field("status", &*self.status.borrow())
-            .field("models", &self.pool.model_names().collect::<Vec<_>>())
+            .field("models", &self.declared.names())
+            .field("role", &self.role)
             .finish_non_exhaustive()
     }
 }
@@ -146,20 +185,31 @@ impl L2Tunnel {
         self.status.clone()
     }
 
-    /// The relay load source (D-PRL-05), for the relay role once it is wired (see the module
-    /// docs).
+    /// The relay role: its declaration, phase, counters and membership per Stargate replica.
+    pub fn role(&self) -> &RelayRole {
+        &self.role
+    }
+
+    /// The relay load source (D-PRL-05).
     pub fn load_source(&self) -> Arc<FrontendLoadSource> {
         self.load.clone()
     }
 
-    /// The pool declaration this replica announces once the relay role is wired.
-    pub fn pool(&self) -> &PoolConfig {
-        &self.pool
+    /// The model names the pool currently declares.
+    pub fn declared_models(&self) -> Vec<String> {
+        self.declared.names()
+    }
+
+    /// Whether at least one Stargate replica counts this replica a member (the `/health`
+    /// condition).
+    pub fn is_member(&self) -> bool {
+        is_member(&self.role)
     }
 
     /// Starts the tunnel's drain, if the frontend's shutdown has not already, and waits until the
     /// tunnel task ended: in-flight requests finished or were cancelled at the drain deadline.
-    /// The wait is bounded by the drain timeout plus the connect timeout and close linger.
+    /// The wait is bounded by the drain timeout plus the connect timeout, the close linger and
+    /// the draining report.
     pub async fn stop(mut self) {
         self.tunnel_shutdown.cancel();
         let Some(task) = self.task.take() else {
@@ -177,10 +227,17 @@ impl Drop for L2Tunnel {
     }
 }
 
+// D-PXY-05 (SRD PXY-08, MDL-02): a replica no Stargate counts a member receives no requests.
+fn is_member(role: &RelayRole) -> bool {
+    role.status()
+        .values()
+        .any(|state| *state == MemberState::Member)
+}
+
 // D-PXY-01 (SRD PXY-01, RES-07): the configured tunnel, from the resolved settings.
 /// Starts the tunnel `config` describes: pool-link's client defaults with this replica's
-/// identity, token and trust, `options.drain_timeout` as the drain bound, and the pool's
-/// declared models for the handler and the load source. See [`start_tunnel`].
+/// identity, token and trust, `options.drain_timeout` as the drain bound, the pool declaration
+/// for the relay role, and its file for the declaration watch. See [`start_tunnel`].
 pub fn start(
     service: &HttpService,
     config: L2Config,
@@ -191,53 +248,88 @@ pub fn start(
         seed = %config.target.dial_addr,
         server_name = %config.target.server_name,
         replica_id = %config.replica_id,
-        models = ?config.pool.model_names().collect::<Vec<_>>(),
+        models = ?config.pool.models.iter().map(|model| &model.name).collect::<Vec<_>>(),
         "starting the L2 tunnel"
     );
-    start_tunnel(service, config.target, client_config, config.pool, options)
+    start_tunnel(
+        service,
+        config.target,
+        client_config,
+        config.pool,
+        Some(config.pool_path),
+        options,
+    )
 }
 
-// D-PXY-01 (SRD PXY-01, RES-07), D-PXY-02 (SRD PXY-02): one replica tunnel serving the frontend's
-// router.
+// D-PXY-01 (SRD PXY-01, RES-07), D-PXY-02 (SRD PXY-02), D-PRL-01 (SRD PRL-01, DSC-04): one
+// replica tunnel serving the frontend's router, with the relay role on its control stream.
 /// Starts a tunnel to `target` with `client_config`, serving requests through `service`'s router
-/// with the models `pool` declares. Spawns one task, which waits for `options.initial_sync`
-/// (bounded) before it dials; must be called inside a Tokio runtime. Fails when the client
-/// configuration or the target is invalid.
+/// and announcing `declaration` through the relay role. With `declaration_file`, the file is
+/// watched for changes and deletion. Adds the `/health` membership condition and registers the
+/// role's metrics. Spawns one task, which waits for `options.initial_sync` (bounded) before it
+/// dials; must be called inside a Tokio runtime. Fails when the client configuration, the target,
+/// the declaration or the timing is invalid.
 pub fn start_tunnel(
     service: &HttpService,
     target: ReplicaTarget,
     client_config: TunnelClientConfig,
-    pool: PoolConfig,
+    declaration: PoolDeclaration,
+    declaration_file: Option<PathBuf>,
     options: L2StartOptions,
 ) -> anyhow::Result<L2Tunnel> {
     let stop_bound = client_config.drain_timeout
         + client_config.connect_timeout
         + client_config.close_linger
+        + options.draining_report_timeout
         + Duration::from_secs(1);
-    let handler = FrontendTunnelHandler::new(service).with_declared_models(pool.model_names());
+    let replica_id = client_config.replica_id.clone();
+    let declared = DeclaredModels::new(declaration.models.iter().map(|model| model.name.clone()));
+    let handler = FrontendTunnelHandler::new(service).with_declared_models(declared.clone());
     let load = Arc::new(
         FrontendLoadSource::new(service.state_clone(), options.frontend_instance_id)
-            .with_declared_models(pool.model_names()),
+            .with_declared_models(declared.clone()),
     );
-    let client = TunnelClient::new(client_config, handler)?;
-    // RELAY ROLE SEAM (1): build `RelayRole` from `pool`, `load` and a `ConnectedStargates`, and
-    // register it with `client.with_control_hook(..).with_connected_stargates(..)` (module docs).
+
+    // D-PRL-01..03 (SRD PRL-01, PRL-03), D-DSC-05 (SRD DSC-05): the relay role, sharing the
+    // token provider and the connected-Stargates registry with the client.
+    let connected = ConnectedStargates::new();
+    let mut builder = RelayRole::builder(declaration, load.clone(), connected.clone())
+        .timing(options.relay_timing.clone());
+    if let Some(token) = client_config.token.clone() {
+        builder = builder.token(token);
+    }
+    let role = builder.build()?;
+    let client = TunnelClient::new(client_config, handler)?
+        .with_control_hook(role.hook())
+        .with_connected_stargates(connected);
     let (replica, status) = client.replica(target)?;
+
+    // D-PXY-05 (SRD PXY-08): `/health` waits for a Stargate replica to count this one a member.
+    let membership = role.clone();
+    service
+        .state()
+        .add_readiness_condition(MEMBERSHIP_CONDITION, move || is_member(&membership));
+    if let Err(error) = RelayMetrics::register(service.prometheus_registry(), role.clone()) {
+        tracing::warn!(%error, "L2 relay metrics not registered");
+    }
+
     let tunnel_shutdown = CancellationToken::new();
-    let task = tokio::spawn(run_tunnel(
+    let task = tokio::spawn(run_tunnel(TunnelTask {
         replica,
-        options.shutdown,
-        tunnel_shutdown.clone(),
-        options.graceful,
-        options.initial_sync,
-        options.initial_sync_hold,
-    ));
+        role: role.clone(),
+        declared: declared.clone(),
+        watcher: declaration_file.map(|path| DeclarationWatcher::new(path, replica_id)),
+        frontend_shutdown: options.shutdown.clone(),
+        tunnel_shutdown: tunnel_shutdown.clone(),
+        options,
+    }));
     Ok(L2Tunnel {
         status,
         tunnel_shutdown,
         task: Some(task),
         load,
-        pool,
+        role,
+        declared,
         stop_bound,
     })
 }
@@ -263,34 +355,212 @@ async fn hold_for_initial_sync(initial_sync: Option<watch::Receiver<bool>>, hold
     }
 }
 
-// D-PXY-06 (SRD PXY-09, MDL-08): the tunnel drains on the frontend's shutdown.
-/// Runs the replica tunnel until `tunnel_shutdown`, which is cancelled when the frontend shuts
-/// down (or by [`L2Tunnel::stop`]); holds `graceful` until the tunnel has drained. Before dialing
-/// it waits for the first discovery sync ([`hold_for_initial_sync`]); a shutdown during that wait
-/// ends the task without dialing.
-async fn run_tunnel(
+/// What a poll of the declaration file found.
+#[derive(Debug)]
+enum DeclarationEvent {
+    /// Same contents as last time, or missing fewer than [`DELETION_POLLS`] times.
+    Unchanged,
+    /// New, valid contents.
+    Changed(PoolDeclaration),
+    /// New contents that are not a valid declaration; the last good one stays.
+    Invalid(String),
+    /// Missing on [`DELETION_POLLS`] polls in a row.
+    Deleted,
+}
+
+// D-PRL-06 (SRD DSC-11), D-PRL-02 (SRD PRL-02): the mounted declaration, watched by polling.
+/// Polls the declaration file with pool-link's bounded reader (`read_declaration`, which also
+/// checks that the declaration fits one `poolHello`): no inotify handle, no task of its own (it
+/// runs in the tunnel's task; each read runs on the blocking pool).
+#[derive(Debug)]
+struct DeclarationWatcher {
+    path: PathBuf,
+    replica_id: String,
+    /// The last valid contents announced.
+    last: Option<String>,
+    /// The last error logged, so a file left invalid is logged once.
+    last_error: Option<String>,
+    missing: u32,
+}
+
+impl DeclarationWatcher {
+    fn new(path: PathBuf, replica_id: String) -> Self {
+        Self {
+            path,
+            replica_id,
+            last: None,
+            last_error: None,
+            missing: 0,
+        }
+    }
+
+    async fn poll(&mut self) -> DeclarationEvent {
+        let (path, replica_id) = (self.path.clone(), self.replica_id.clone());
+        // pool-link's bounded, strict reader; blocking, so off the runtime.
+        let read = tokio::task::spawn_blocking(move || {
+            read_declaration(&path, BackendKind::Dynamo, &replica_id)
+        })
+        .await;
+        let read = match read {
+            Ok(read) => read,
+            Err(error) => return DeclarationEvent::Invalid(error.to_string()),
+        };
+        match read {
+            Err(error) if error.is_not_found() => {
+                self.missing += 1;
+                if self.missing >= DELETION_POLLS {
+                    DeclarationEvent::Deleted
+                } else {
+                    DeclarationEvent::Unchanged
+                }
+            }
+            Err(error) => {
+                self.missing = 0;
+                // Logged once per content: an unchanged invalid file stays quiet.
+                let message = error.to_string();
+                if self.last_error.as_deref() == Some(message.as_str()) {
+                    return DeclarationEvent::Unchanged;
+                }
+                self.last_error = Some(message.clone());
+                DeclarationEvent::Invalid(message)
+            }
+            Ok(read) => {
+                self.missing = 0;
+                self.last_error = None;
+                if self.last.as_deref() == Some(read.text.as_str()) {
+                    return DeclarationEvent::Unchanged;
+                }
+                self.last = Some(read.text);
+                DeclarationEvent::Changed(read.declaration)
+            }
+        }
+    }
+}
+
+/// Everything the tunnel's task owns.
+struct TunnelTask {
     replica: ReplicaTunnel<FrontendTunnelHandler>,
+    role: RelayRole,
+    declared: DeclaredModels,
+    watcher: Option<DeclarationWatcher>,
     frontend_shutdown: CancellationToken,
     tunnel_shutdown: CancellationToken,
-    graceful: Option<GracefulTaskGuard>,
-    initial_sync: Option<watch::Receiver<bool>>,
-    initial_sync_hold: Duration,
-) {
-    let _graceful = graceful;
+    options: L2StartOptions,
+}
+
+/// Waits for `notify` when there is one; never completes otherwise.
+async fn notified(notify: Option<&Notify>) {
+    match notify {
+        Some(notify) => notify.notified().await,
+        None => std::future::pending().await,
+    }
+}
+
+// D-PXY-06 (SRD PXY-09, MDL-08), D-PRL-02 (SRD PRL-02), D-PRL-03 (SRD PRL-03), D-PRL-06 (SRD
+// DSC-11): the tunnel, the role's triggers and the declaration watch, in one task.
+/// Runs the replica tunnel until `tunnel_shutdown`, which is cancelled when the frontend shuts
+/// down (after the draining report), when the declaration is deleted (after `withdraw`), or by
+/// [`L2Tunnel::stop`]; holds the graceful guard until the tunnel has drained. Before dialing it
+/// waits for the first discovery sync ([`hold_for_initial_sync`]); a shutdown during that wait
+/// ends the task without dialing.
+async fn run_tunnel(task: TunnelTask) {
+    let TunnelTask {
+        replica,
+        role,
+        declared,
+        mut watcher,
+        frontend_shutdown,
+        tunnel_shutdown,
+        mut options,
+    } = task;
+    let _graceful = options.graceful.take();
     tokio::select! {
         () = frontend_shutdown.cancelled() => return,
         () = tunnel_shutdown.cancelled() => return,
-        () = hold_for_initial_sync(initial_sync, initial_sync_hold) => {}
+        () = hold_for_initial_sync(options.initial_sync.take(), options.initial_sync_hold) => {}
     }
+
     let run = replica.run(tunnel_shutdown.clone());
     tokio::pin!(run);
+    let mut load_tick = tokio::time::interval(options.load_tick);
+    load_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut declaration_poll = tokio::time::interval(options.declaration_poll);
+    declaration_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let model_updates = options.model_updates.clone();
+    loop {
+        tokio::select! {
+            () = &mut run => return,
+            () = frontend_shutdown.cancelled() => break,
+            () = tunnel_shutdown.cancelled() => {
+                run.await;
+                return;
+            }
+            // D-PXY-05 (SRD PXY-08): a model update reaches Stargate at once.
+            () = notified(model_updates.as_deref()) => role.load_changed(),
+            // D-PRL-03 (SRD PRL-03): counter changes, coalesced to the tick.
+            _ = load_tick.tick() => role.load_changed(),
+            _ = declaration_poll.tick(), if watcher.is_some() => {
+                let Some(watcher) = watcher.as_mut() else { continue };
+                match watcher.poll().await {
+                    DeclarationEvent::Unchanged => {}
+                    DeclarationEvent::Changed(declaration) => {
+                        let names: Vec<String> =
+                            declaration.models.iter().map(|model| model.name.clone()).collect();
+                        match role.set_declaration(declaration) {
+                            Ok(()) => {
+                                if names != declared.names() {
+                                    tracing::info!(models = ?names, "L2 pool declaration changed");
+                                }
+                                declared.replace(names);
+                                role.load_changed();
+                            }
+                            Err(error) => tracing::warn!(
+                                %error,
+                                "L2 pool declaration refused; keeping the last good one"
+                            ),
+                        }
+                    }
+                    DeclarationEvent::Invalid(message) => tracing::warn!(
+                        path = %watcher.path.display(),
+                        %message,
+                        "invalid L2 pool declaration; keeping the last good one"
+                    ),
+                    DeclarationEvent::Deleted => {
+                        // D-PRL-02 (SRD PRL-02, DSC-07): the pool's declaration is gone.
+                        tracing::warn!(
+                            path = %watcher.path.display(),
+                            "L2 pool declaration deleted; withdrawing the pool and closing the \
+                             L2 tunnel"
+                        );
+                        let withdraw =
+                            role.withdraw("pool declaration deleted", options.withdraw_timeout);
+                        tokio::pin!(withdraw);
+                        tokio::select! {
+                            () = &mut run => return,
+                            _ = &mut withdraw => {}
+                        }
+                        tunnel_shutdown.cancel();
+                        run.await;
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    // D-PRL-02 (SRD PRL-02), D-PXY-06 (SRD PXY-09, MDL-08): report draining while the tunnel
+    // still serves, then drain it.
+    tracing::info!("frontend shutting down; reporting draining and draining the L2 tunnel");
+    let report = role.report_replica_draining(options.draining_report_timeout);
+    tokio::pin!(report);
     tokio::select! {
         () = &mut run => return,
-        () = frontend_shutdown.cancelled() => {}
+        answered = &mut report => {
+            if !answered {
+                tracing::warn!("not every Stargate replica answered the draining report in time");
+            }
+        }
     }
-    // RELAY ROLE SEAM (2): `role.report_replica_draining(drain_timeout).await` goes here, so
-    // Stargate stops sending before the tunnel refuses (D-PRL-02).
-    tracing::info!("frontend shutting down; draining the L2 tunnel");
     tunnel_shutdown.cancel();
     run.await;
 }

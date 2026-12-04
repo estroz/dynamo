@@ -30,8 +30,10 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use bytes::Bytes;
-use dynamo_llm::l2::{FrontendTunnelHandler, L2StartOptions, L2Tunnel, PoolConfig, start_tunnel};
+use dynamo_llm::l2::{FrontendTunnelHandler, L2StartOptions, L2Tunnel, start_tunnel};
 use dynamo_pool_link::client::{ReplicaStatus, TunnelClient};
+use dynamo_pool_link::control::PoolDeclaration;
+use dynamo_pool_link::names::BackendKind;
 use dynamo_pool_link::refusal::RefusalScope;
 use dynamo_pool_link::wire::{self, RecvBodyFrame};
 use l2_frontend::{
@@ -39,8 +41,9 @@ use l2_frontend::{
     UNAVAILABLE_MODEL, frontend, within,
 };
 use l2_stargate::{
-    TestStargate, assert_draining_refusal, assert_no_internal_headers, chat, chat_body, read_head,
-    read_response, send_request, stargate_headers, streamed_content, tunnel_headers,
+    ControlPeer, TestStargate, assert_draining_refusal, assert_no_internal_headers, chat,
+    chat_body, read_head, read_response, send_request, stargate_headers, streamed_content,
+    tunnel_headers,
 };
 use serde_json::json;
 use tokio::sync::watch;
@@ -50,11 +53,14 @@ const CONVERSATION_KEY: &str = "ck1:0123456789abcdef";
 /// Declared by the test pool, served by no engine of the test frontend.
 const DECLARED_MISSING_MODEL: &str = "declared-missing-model";
 
-fn pool() -> PoolConfig {
-    PoolConfig::parse(
-        &json!({"models": [{"name": ECHO_MODEL}, {"name": DECLARED_MISSING_MODEL}]}).to_string(),
-    )
-    .unwrap()
+fn pool_json() -> String {
+    json!({"models": [{"name": ECHO_MODEL}, {"name": DECLARED_MISSING_MODEL}]}).to_string()
+}
+
+fn pool() -> PoolDeclaration {
+    PoolDeclaration::parse(&pool_json(), BackendKind::Dynamo)
+        .unwrap()
+        .declaration
 }
 
 fn options(shutdown: &CancellationToken) -> L2StartOptions {
@@ -72,23 +78,37 @@ async fn wait_connected(tunnel: &L2Tunnel) {
         .unwrap();
 }
 
-/// The frontend's tunnel to `stargate`, connected; it drains when `shutdown` is cancelled.
+/// Waits until a Stargate replica counts the tunnel's replica a member.
+async fn wait_member(tunnel: &L2Tunnel) {
+    within(async {
+        while !tunnel.is_member() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+}
+
+/// The frontend's tunnel to `stargate`, connected, with its control stream answered and the
+/// replica a member; it drains when `shutdown` is cancelled.
 async fn connect(
     frontend: &Frontend,
     stargate: &TestStargate,
     shutdown: &CancellationToken,
-) -> (L2Tunnel, quinn::Connection) {
+) -> (L2Tunnel, quinn::Connection, ControlPeer) {
     let tunnel = start_tunnel(
         &frontend.service,
         stargate.target(),
         stargate.client_config(),
         pool(),
+        None,
         options(shutdown),
     )
     .unwrap();
     let connection = stargate.accept().await;
+    let control = ControlPeer::accept(&connection).await;
     wait_connected(&tunnel).await;
-    (tunnel, connection)
+    wait_member(&tunnel).await;
+    (tunnel, connection, control)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -101,7 +121,7 @@ async fn streaming_chat_completion_round_trip() {
     let frontend = frontend();
     let stargate = TestStargate::start();
     let shutdown = CancellationToken::new();
-    let (tunnel, connection) = connect(&frontend, &stargate, &shutdown).await;
+    let (tunnel, connection, _control) = connect(&frontend, &stargate, &shutdown).await;
 
     let response = chat(&connection, "req-stream", ECHO_MODEL, &[], true).await;
     assert_eq!(response.status, 200, "{}", response.text());
@@ -135,7 +155,7 @@ async fn unregistered_model_404_is_an_evict_refusal() {
     let frontend = frontend();
     let stargate = TestStargate::start();
     let shutdown = CancellationToken::new();
-    let (tunnel, connection) = connect(&frontend, &stargate, &shutdown).await;
+    let (tunnel, connection, _control) = connect(&frontend, &stargate, &shutdown).await;
 
     let response = chat(&connection, "req-404", "no-such-model", &[], true).await;
     assert_eq!(response.status, 404);
@@ -167,7 +187,7 @@ async fn registered_model_404_passes_through() {
     let frontend = frontend();
     let stargate = TestStargate::start();
     let shutdown = CancellationToken::new();
-    let (tunnel, connection) = connect(&frontend, &stargate, &shutdown).await;
+    let (tunnel, connection, _control) = connect(&frontend, &stargate, &shutdown).await;
 
     let response = chat(&connection, "req-nf", NOT_FOUND_MODEL, &[], true).await;
     assert_eq!(response.status, 404, "{}", response.text());
@@ -184,7 +204,7 @@ async fn overload_deadline_and_unavailable_become_refusals() {
     let frontend = frontend();
     let stargate = TestStargate::start();
     let shutdown = CancellationToken::new();
-    let (tunnel, connection) = connect(&frontend, &stargate, &shutdown).await;
+    let (tunnel, connection, _control) = connect(&frontend, &stargate, &shutdown).await;
 
     for (model, status, reason) in [
         (OVERLOADED_MODEL, 529, "upstream_overloaded"),
@@ -223,7 +243,7 @@ async fn internal_headers_are_stripped_and_priority_is_mapped() {
     let frontend = frontend();
     let stargate = TestStargate::start();
     let shutdown = CancellationToken::new();
-    let (tunnel, connection) = connect(&frontend, &stargate, &shutdown).await;
+    let (tunnel, connection, _control) = connect(&frontend, &stargate, &shutdown).await;
 
     let mut headers = stargate_headers("req-headers", ECHO_MODEL);
     headers.extend(
@@ -275,7 +295,7 @@ async fn session_affinity_follows_the_conversation_key() {
     let frontend = frontend();
     let stargate = TestStargate::start();
     let shutdown = CancellationToken::new();
-    let (tunnel, connection) = connect(&frontend, &stargate, &shutdown).await;
+    let (tunnel, connection, _control) = connect(&frontend, &stargate, &shutdown).await;
 
     for (extra, expected) in [
         (
@@ -322,7 +342,7 @@ async fn cancellation_mid_stream_kills_the_request() {
     let frontend = frontend();
     let stargate = TestStargate::start();
     let shutdown = CancellationToken::new();
-    let (tunnel, connection) = connect(&frontend, &stargate, &shutdown).await;
+    let (tunnel, connection, _control) = connect(&frontend, &stargate, &shutdown).await;
 
     // About 20 s of output at 10 ms per character.
     let long_prompt = "x".repeat(2000);
@@ -353,7 +373,7 @@ async fn cancellation_before_the_head_kills_the_request() {
     let frontend = frontend();
     let stargate = TestStargate::start();
     let shutdown = CancellationToken::new();
-    let (tunnel, connection) = connect(&frontend, &stargate, &shutdown).await;
+    let (tunnel, connection, _control) = connect(&frontend, &stargate, &shutdown).await;
 
     let started = frontend.silent.started.notified();
     let recv = send_request(
@@ -377,7 +397,7 @@ async fn shutdown_drains_the_tunnel() {
     let frontend = frontend();
     let stargate = TestStargate::start();
     let shutdown = CancellationToken::new();
-    let (tunnel, connection) = connect(&frontend, &stargate, &shutdown).await;
+    let (tunnel, connection, _control) = connect(&frontend, &stargate, &shutdown).await;
 
     // About 600 ms of output.
     let prompt = "y".repeat(60);
@@ -422,7 +442,7 @@ async fn draining_frontend_refuses_tunnel_requests() {
     let frontend = frontend();
     let stargate = TestStargate::start();
     let shutdown = CancellationToken::new();
-    let (tunnel, connection) = connect(&frontend, &stargate, &shutdown).await;
+    let (tunnel, connection, _control) = connect(&frontend, &stargate, &shutdown).await;
 
     frontend.service.state().start_draining();
     let refused = chat(&connection, "req-draining", ECHO_MODEL, &[], true).await;
@@ -440,7 +460,7 @@ async fn declared_model_missing_here_is_a_transient_refusal() {
     let frontend = frontend();
     let stargate = TestStargate::start();
     let shutdown = CancellationToken::new();
-    let (tunnel, connection) = connect(&frontend, &stargate, &shutdown).await;
+    let (tunnel, connection, _control) = connect(&frontend, &stargate, &shutdown).await;
 
     let response = chat(
         &connection,
@@ -470,7 +490,7 @@ async fn required_headers_are_checked() {
     let frontend = frontend();
     let stargate = TestStargate::start();
     let shutdown = CancellationToken::new();
-    let (tunnel, connection) = connect(&frontend, &stargate, &shutdown).await;
+    let (tunnel, connection, _control) = connect(&frontend, &stargate, &shutdown).await;
 
     let complete = stargate_headers("req-headers", ECHO_MODEL);
     for (missing, extra, expected) in [
@@ -541,6 +561,7 @@ async fn tunnel_waits_for_the_first_discovery_sync() {
         stargate.target(),
         stargate.client_config(),
         pool(),
+        None,
         L2StartOptions {
             initial_sync: Some(initial_sync),
             ..options(&shutdown)
@@ -555,6 +576,7 @@ async fn tunnel_waits_for_the_first_discovery_sync() {
 
     synced.send_replace(true);
     let connection = stargate.accept().await;
+    let _control = ControlPeer::accept(&connection).await;
     wait_connected(&tunnel).await;
     let response = chat(&connection, "req-synced", ECHO_MODEL, &[], true).await;
     assert_eq!(response.status, 200);
@@ -574,6 +596,7 @@ async fn initial_sync_hold_is_bounded() {
         stargate.target(),
         stargate.client_config(),
         pool(),
+        None,
         L2StartOptions {
             initial_sync: Some(initial_sync),
             initial_sync_hold: Duration::from_millis(200),
@@ -581,7 +604,8 @@ async fn initial_sync_hold_is_bounded() {
         },
     )
     .unwrap();
-    let _connection = stargate.accept().await;
+    let connection = stargate.accept().await;
+    let _control = ControlPeer::accept(&connection).await;
     wait_connected(&tunnel).await;
     tunnel.stop().await;
 }
@@ -599,6 +623,7 @@ async fn shutdown_during_the_hold_never_dials() {
         stargate.target(),
         stargate.client_config(),
         pool(),
+        None,
         L2StartOptions {
             initial_sync: Some(initial_sync),
             ..options(&shutdown)
@@ -659,7 +684,7 @@ async fn request_body_streams_in_frames() {
     let frontend = frontend();
     let stargate = TestStargate::start();
     let shutdown = CancellationToken::new();
-    let (tunnel, connection) = connect(&frontend, &stargate, &shutdown).await;
+    let (tunnel, connection, _control) = connect(&frontend, &stargate, &shutdown).await;
 
     let body = serde_json::to_vec(&chat_body(ECHO_MODEL, "hello", true)).unwrap();
     let (send, recv) = within(connection.open_bi()).await.unwrap();
@@ -690,7 +715,7 @@ async fn request_body_reset_mid_upload_never_reaches_the_engine() {
     let frontend = frontend();
     let stargate = TestStargate::start();
     let shutdown = CancellationToken::new();
-    let (tunnel, connection) = connect(&frontend, &stargate, &shutdown).await;
+    let (tunnel, connection, _control) = connect(&frontend, &stargate, &shutdown).await;
 
     let body = serde_json::to_vec(&chat_body(ECHO_MODEL, "hello", true)).unwrap();
     let (send, recv) = within(connection.open_bi()).await.unwrap();
@@ -717,4 +742,267 @@ async fn request_body_reset_mid_upload_never_reaches_the_engine() {
     assert!(frontend.echo.seen.lock().unwrap().is_empty());
 
     tunnel.stop().await;
+}
+
+// ---------------------------------------------------------------------------------------------
+// The relay role on the control stream
+
+/// A GET through the frontend's router (the HTTP listener's routes, in process).
+async fn get(frontend: &Frontend, path: &str) -> (u16, String) {
+    use tower::ServiceExt as _;
+    let request = axum::http::Request::builder()
+        .uri(path)
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let response = frontend
+        .service
+        .router()
+        .with_state(())
+        .oneshot(request)
+        .await
+        .unwrap();
+    let status = response.status().as_u16();
+    let body = http_body_util::BodyExt::collect(response.into_body())
+        .await
+        .unwrap()
+        .to_bytes();
+    (status, String::from_utf8(body.to_vec()).unwrap())
+}
+
+// D-PRL-01 (SRD PRL-01, DSC-04), D-PXY-05 (SRD PXY-08, MDL-02): the replica joins with its
+// declaration and its load; `/health` is ready only once Stargate counts it a member, and the
+// membership and the role's counters are metrics.
+#[tokio::test]
+async fn join_member_then_ready() {
+    let frontend = frontend();
+    let stargate = TestStargate::start();
+    let shutdown = CancellationToken::new();
+    let tunnel = start_tunnel(
+        &frontend.service,
+        stargate.target(),
+        stargate.client_config(),
+        pool(),
+        None,
+        options(&shutdown),
+    )
+    .unwrap();
+    let (status, body) = get(&frontend, "/health").await;
+    assert_eq!(status, 503, "{body}");
+    assert!(body.contains("l2_membership"), "{body}");
+
+    let connection = stargate.accept().await;
+    let control = ControlPeer::accept_held(&connection).await;
+    wait_connected(&tunnel).await;
+    // Joining: Stargate has not answered the hello yet.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!tunnel.is_member());
+    assert_eq!(get(&frontend, "/health").await.0, 503);
+
+    control.release();
+    wait_member(&tunnel).await;
+    let (status, body) = get(&frontend, "/health").await;
+    assert_eq!(status, 200, "{body}");
+
+    // The hello carries the declaration and the handshake's identity.
+    let hello = control.hellos().remove(0);
+    assert_eq!(hello.replica_id, l2_stargate::REPLICA_ID);
+    assert_eq!(hello.backend_kind, "dynamo");
+    let models: Vec<_> = hello
+        .models
+        .iter()
+        .map(|model| model.name.as_str())
+        .collect();
+    assert_eq!(models, [ECHO_MODEL, DECLARED_MISSING_MODEL]);
+
+    // D-PRL-03 (SRD PRL-03), D-PRL-05 (SRD PRL-07): the full state follows: the served model is
+    // active with its counters, the declared model this replica does not serve is inactive.
+    control
+        .wait_for("the full state", |_| {
+            control
+                .updates()
+                .iter()
+                .any(|update| update.models.len() == 2)
+        })
+        .await;
+    let update = control
+        .updates()
+        .into_iter()
+        .find(|update| update.models.len() == 2)
+        .unwrap();
+    let echo = update
+        .models
+        .iter()
+        .find(|m| m.model == ECHO_MODEL)
+        .unwrap();
+    assert_eq!(
+        echo.status,
+        Some(dynamo_pool_link::state::ModelStatus::Active)
+    );
+    let stats = echo.stats.as_ref().unwrap();
+    assert_eq!(stats.queue_size, Some(0));
+    assert_eq!(stats.num_running_queries, Some(0));
+    let missing = update
+        .models
+        .iter()
+        .find(|m| m.model == DECLARED_MISSING_MODEL)
+        .unwrap();
+    assert_eq!(
+        missing.status,
+        Some(dynamo_pool_link::state::ModelStatus::Inactive)
+    );
+
+    // Metrics with bounded labels.
+    let (_, metrics) = get(&frontend, "/metrics").await;
+    assert!(
+        metrics.contains("dynamo_frontend_l2_stargate_replicas{state=\"member\"} 1"),
+        "{metrics}"
+    );
+    assert!(
+        metrics.lines().any(|line| line
+            .starts_with("dynamo_frontend_l2_relay_events_total{event=\"hello\"}")
+            && !line.ends_with(" 0")),
+        "{metrics}"
+    );
+
+    tunnel.stop().await;
+}
+
+// D-PRL-03 (SRD PRL-03, PRL-07): load changes reach Stargate without waiting for a heartbeat.
+#[tokio::test]
+async fn load_changes_are_published() {
+    let frontend = frontend();
+    let stargate = TestStargate::start();
+    let shutdown = CancellationToken::new();
+    let (tunnel, connection, control) = connect(&frontend, &stargate, &shutdown).await;
+
+    // A long streaming request keeps one request running on the echo model.
+    let mut in_flight = send_request(
+        &connection,
+        "/v1/chat/completions",
+        &stargate_headers("req-load", ECHO_MODEL),
+        &chat_body(ECHO_MODEL, &"w".repeat(300), true),
+    )
+    .await;
+    let (status, _) = read_head(&mut in_flight).await;
+    assert_eq!(status, 200);
+    control
+        .wait_for("a running query on the echo model", |_| {
+            control.updates().iter().any(|update| {
+                update.models.iter().any(|m| {
+                    m.model == ECHO_MODEL
+                        && m.stats.as_ref().and_then(|stats| stats.num_running_queries) == Some(1)
+                })
+            })
+        })
+        .await;
+    drop(in_flight);
+    tunnel.stop().await;
+}
+
+// D-PRL-02 (SRD PRL-02, DSC-07), D-PXY-06 (SRD PXY-09, MDL-08): on the frontend's shutdown the
+// role reports every declared model draining before the tunnel closes, and never withdraws.
+#[tokio::test]
+async fn shutdown_reports_draining_before_closing() {
+    let frontend = frontend();
+    let stargate = TestStargate::start();
+    let shutdown = CancellationToken::new();
+    let (tunnel, connection, control) = connect(&frontend, &stargate, &shutdown).await;
+
+    shutdown.cancel();
+    control
+        .wait_for("the draining report", |_| {
+            control.updates().iter().any(|update| {
+                update.models.len() == 2
+                    && update
+                        .models
+                        .iter()
+                        .all(|m| m.status == Some(dynamo_pool_link::state::ModelStatus::Draining))
+            })
+        })
+        .await;
+    within(connection.closed()).await;
+    assert!(
+        !control.frames().iter().any(|frame| matches!(
+            frame,
+            dynamo_pool_link::wire::control::ControlFrame::Withdraw(_)
+        )),
+        "a replica's shutdown must not withdraw the pool"
+    );
+    let mut status = tunnel.status();
+    within(status.wait_for(|status| *status == ReplicaStatus::Stopped))
+        .await
+        .unwrap();
+}
+
+// D-PRL-06 (SRD DSC-11), D-PRL-02 (SRD PRL-02, DSC-07): a changed declaration file is announced
+// again and replaces the declared models; a deleted one withdraws the pool and closes the tunnel.
+#[tokio::test]
+async fn declaration_file_changes_are_announced_and_deletion_withdraws() {
+    let frontend = frontend();
+    let stargate = TestStargate::start();
+    let shutdown = CancellationToken::new();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("pool.json");
+    std::fs::write(&path, pool_json()).unwrap();
+    let tunnel = start_tunnel(
+        &frontend.service,
+        stargate.target(),
+        stargate.client_config(),
+        pool(),
+        Some(path.clone()),
+        L2StartOptions {
+            declaration_poll: Duration::from_millis(50),
+            ..options(&shutdown)
+        },
+    )
+    .unwrap();
+    let connection = stargate.accept().await;
+    let control = ControlPeer::accept(&connection).await;
+    wait_member(&tunnel).await;
+
+    // A third model is declared: announced, and a 404 for it is now this replica's transient
+    // refusal (declared here, not served), not an eviction.
+    const ADDED: &str = "added-model";
+    std::fs::write(
+        &path,
+        json!({"models": [{"name": ECHO_MODEL}, {"name": DECLARED_MISSING_MODEL}, {"name": ADDED}]})
+            .to_string(),
+    )
+    .unwrap();
+    control
+        .wait_for("the changed declaration", |_| {
+            control
+                .hellos()
+                .iter()
+                .any(|hello| hello.models.iter().any(|model| model.name == ADDED))
+        })
+        .await;
+    assert!(tunnel.declared_models().contains(&ADDED.to_owned()));
+    let refused = chat(&connection, "req-added", ADDED, &[], true).await;
+    assert_eq!(refused.status, 503);
+    assert_eq!(refused.headers["x-stargate-refusal-scope"], "transient");
+
+    // An invalid file is ignored: the last good declaration stays.
+    std::fs::write(&path, "{").unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(tunnel.declared_models().contains(&ADDED.to_owned()));
+
+    // Deleted: the pool is withdrawn and the tunnel closes.
+    std::fs::remove_file(&path).unwrap();
+    control
+        .wait_for("withdraw", |frames| {
+            frames.iter().any(|frame| {
+                matches!(
+                    frame,
+                    dynamo_pool_link::wire::control::ControlFrame::Withdraw(_)
+                )
+            })
+        })
+        .await;
+    let mut status = tunnel.status();
+    within(status.wait_for(|status| *status == ReplicaStatus::Stopped))
+        .await
+        .unwrap();
+    assert!(!tunnel.is_member());
+    assert_eq!(get(&frontend, "/health").await.0, 503);
 }

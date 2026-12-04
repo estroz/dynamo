@@ -139,6 +139,12 @@ class frontend_service:
     OUTPUT_SEQUENCE_TOKENS = "output_sequence_tokens"
     # Predicted KV cache hit rate at routing time (0.0-1.0)
     KV_HIT_RATE = "kv_hit_rate"
+    # L2 pool proxy: relay-role control-stream events since start, by `event` (counter;
+    # registered only when the frontend is configured as an L2 pool proxy)
+    L2_RELAY_EVENTS_TOTAL = "l2_relay_events_total"
+    # L2 pool proxy: Stargate replicas by what they make of this replica, by `state` (gauge;
+    # registered only when the frontend is configured as an L2 pool proxy)
+    L2_STARGATE_REPLICAS = "l2_stargate_replicas"
     # Raw cached prefix tokens on the best eligible worker at selection (per routing attempt)
     KV_BEST_ELIGIBLE_CACHED_PREFIX_TOKENS_TOTAL = (
         "kv_best_eligible_cached_prefix_tokens_total"
@@ -395,6 +401,12 @@ class labels:
     REQUEST_PHASE = "request_phase"
     # Label for router instance (discovery.instance_id() of the frontend)
     ROUTER_ID = "router_id"
+    # Label for an L2 relay-role event kind (`hello`, `state_update`, `heartbeat`, ...); a fixed
+    # set of eleven values.
+    L2_EVENT = "event"
+    # Label for what a Stargate replica makes of this L2 pool proxy replica: `joining`,
+    # `member`, `not_member` or `unresponsive`.
+    L2_MEMBER_STATE = "state"
 
 
 class lifecycle:

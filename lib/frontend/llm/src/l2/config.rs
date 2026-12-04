@@ -29,9 +29,11 @@
 //!
 //! # Pool declaration file
 //!
-//! JSON, one object, unknown fields refused. Every replica of the pool mounts the same file (the
-//! L2 pool chart's values or a field on the DGD's frontend, D-PRL-06), so every replica announces
-//! the same declaration:
+//! JSON, one object, unknown fields refused; read by pool-link
+//! (`dynamo_pool_link::control::read_declaration`, the one bounded reader and parser both pool
+//! proxies use, D-DEP-01), with this proxy's kind, `dynamo`, and at most 256 KiB. Every replica of the pool mounts the
+//! same file (the L2 pool chart's values or a field on the DGD's frontend, D-PRL-06), so every
+//! replica announces the same declaration:
 //!
 //! ```json
 //! {
@@ -44,37 +46,20 @@
 //! }
 //! ```
 //!
-//! - `backend_kind`: optional, default `dynamo`; the frontend refuses any other kind.
-//! - `features`: optional names from pool-link's `names` list; unknown names are dropped with a
-//!   warning, so a file written for a newer release still loads (SRD SVC-04).
-//! - `routing_key`: optional, not empty.
-//! - `models`: required, names unique and not empty; `metadata` is an optional string map, sent
-//!   sorted by key.
-//! - `desired_state`: `active` (default) or `draining`. A draining pool needs
-//!   `drain_deadline_unix_ms`, or `drain_started_unix_ms` from which the deadline is the start
-//!   plus 5 minutes (the default of pool-link's relay role, `DEFAULT_POOL_DRAIN` on
-//!   `l2/control-role`); an active one may have neither.
-//! - `weight`: optional, 0 to 100.
+//! pool-link's module docs (`control::declaration`) state the rules; the reader also checks that
+//! the declaration fits one `poolHello` with this replica's ID, so a bad file fails startup. The running tunnel
+//! watches the file and announces changes (`super::start`).
 //!
-//! Design note (D-PRL-06): the SDD leaves the file format open; JSON is used because the
-//! frontend already links `serde_json` and a Helm value renders to it with `toJson`. The rules are
-//! those of `PoolDeclaration::validate` on `l2/control-role`, checked here so a bad file fails
-//! startup instead of the first announcement. [`PoolConfig`] has the declaration's fields one for
-//! one, so building the relay role's `PoolDeclaration` from it is a field copy.
+//! Design note (D-PRL-06): the SDD leaves the file format open; JSON is used because both proxies
+//! already link `serde_json` and a Helm value renders to it with `toJson`.
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::Duration;
 
 use dynamo_pool_link::auth::TokenProvider;
 use dynamo_pool_link::client::{ReplicaTarget, TlsTrust, TunnelClientConfig, TunnelError};
-use dynamo_pool_link::names::{BackendKind, Feature, parse_declared_features};
-use dynamo_pool_link::wire::control::{
-    ControlFrame, DesiredState, MAX_CONNECTED_STARGATES, MAX_CONTROL_FRAME_BYTES,
-    MAX_METADATA_ENTRIES_PER_MODEL, MAX_MODELS_PER_FRAME, MAX_POOL_WEIGHT, ModelAnnouncement,
-    PoolHello, encode_control_frame,
-};
-use serde::Deserialize;
+use dynamo_pool_link::control::{DeclarationFileError, PoolDeclaration, read_declaration};
+use dynamo_pool_link::names::BackendKind;
 
 /// `--l2-seed`: `host:port` of the Stargate replica to dial.
 pub const DYN_L2_SEED: &str = "DYN_L2_SEED";
@@ -107,19 +92,6 @@ const POD_UID: &str = "POD_UID";
 /// Hostname as Kubernetes sets it in every container (the pod name).
 const HOSTNAME: &str = "HOSTNAME";
 
-/// Drain length of a draining declaration that names only its start: 5 minutes, the value of
-/// pool-link's `control::DEFAULT_POOL_DRAIN` (on `l2/control-role`) and of Stargate's
-/// `PoolControlConfig::DEFAULT_DRAIN_DEADLINE`.
-pub const DEFAULT_POOL_DRAIN: Duration = Duration::from_secs(5 * 60);
-
-/// Largest pool declaration file read (1 MiB); a real one is a few KiB. A file under this size
-/// must also fit one `poolHello` ([`PoolConfig::check_announcement_size`]).
-pub const MAX_POOL_CONFIG_BYTES: u64 = 1024 * 1024;
-
-/// Room reserved per connected Stargate ID (`<region>/<pod>`, D-DSC-01) when checking that a
-/// declaration fits one `poolHello`: 128 bytes.
-pub const ANNOUNCEMENT_STARGATE_ID_BYTES: usize = 128;
-
 /// Why the L2 configuration was refused. The frontend fails to start with it.
 #[derive(Debug, thiserror::Error)]
 pub enum L2ConfigError {
@@ -136,14 +108,9 @@ pub enum L2ConfigError {
         /// The I/O error.
         source: std::io::Error,
     },
-    /// The pool declaration file is not a valid declaration.
-    #[error("invalid L2 pool config {path}: {message}")]
-    PoolConfig {
-        /// Its path.
-        path: PathBuf,
-        /// What is wrong.
-        message: String,
-    },
+    /// The pool declaration file cannot be read or is not a valid declaration.
+    #[error(transparent)]
+    Declaration(#[from] DeclarationFileError),
     /// The seed, server name or trust bundle was refused by the tunnel client.
     #[error("invalid L2 tunnel setting: {0}")]
     Tunnel(#[from] TunnelError),
@@ -341,15 +308,20 @@ impl L2Settings {
             })?,
         };
 
-        let pool = PoolConfig::load(pool_path)?;
-        pool.check_announcement_size(&replica_id)
-            .map_err(|message| L2ConfigError::PoolConfig {
-                path: pool_path.clone(),
-                message,
-            })?;
+        // D-PRL-06 (SRD DSC-11): pool-link's bounded reader, with the `poolHello` size check.
+        let read = read_declaration(pool_path, BackendKind::Dynamo, &replica_id)?;
+        if !read.unknown_features.is_empty() {
+            tracing::warn!(
+                unknown = ?read.unknown_features,
+                "L2 pool declaration names features this build does not know; they are not \
+                 announced"
+            );
+        }
+        let pool = read.declaration;
         Ok(Some(L2Config {
             target,
             pool,
+            pool_path: pool_path.clone(),
             replica_id,
             token,
             tls,
@@ -378,8 +350,10 @@ fn default_replica_id(lookup: &impl Fn(&str) -> Option<String>) -> Option<String
 pub struct L2Config {
     /// The Stargate replica to dial (the seed).
     pub target: ReplicaTarget,
-    /// The pool declaration.
-    pub pool: PoolConfig,
+    /// The pool declaration, validated.
+    pub pool: PoolDeclaration,
+    /// The declaration file, watched for changes and deletion while the tunnel runs.
+    pub pool_path: PathBuf,
     /// This replica's ID, sent in the handshake.
     pub replica_id: String,
     /// The pool token, if configured.
@@ -399,225 +373,6 @@ impl L2Config {
         config.token = self.token.clone();
         config.drain_timeout = drain_timeout;
         config
-    }
-}
-
-// D-PRL-01 (SRD PRL-01, DSC-04, MDL-09), D-PRL-06 (SRD DSC-11): the pool's declaration.
-/// The pool declaration, validated: the fields of pool-link's `control::PoolDeclaration`
-/// (`l2/control-role`) one for one, plus the feature names this build does not know.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PoolConfig {
-    /// Always [`BackendKind::Dynamo`] for the frontend.
-    pub backend_kind: BackendKind,
-    /// Declared features this build knows, each once, in [`Feature::ALL`] order.
-    pub features: Vec<Feature>,
-    /// Declared feature names this build does not know; not announced.
-    pub unknown_features: Vec<String>,
-    /// The routing key; `None` for an unscoped pool.
-    pub routing_key: Option<String>,
-    /// Models with their metadata (sorted by key).
-    pub models: Vec<ModelAnnouncement>,
-    /// The pool's desired state (D-PRL-06).
-    pub desired_state: DesiredState,
-    /// Drain deadline in Unix milliseconds; set exactly when draining.
-    pub drain_deadline_unix_ms: Option<u64>,
-    /// Ramp weight in percent; `None` is unknown (Stargate reads 100).
-    pub weight: Option<u8>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct PoolConfigFile {
-    #[serde(default)]
-    backend_kind: Option<BackendKind>,
-    #[serde(default)]
-    features: Vec<String>,
-    #[serde(default)]
-    routing_key: Option<String>,
-    models: Vec<PoolConfigModel>,
-    #[serde(default)]
-    desired_state: DesiredStateName,
-    #[serde(default)]
-    drain_started_unix_ms: Option<u64>,
-    #[serde(default)]
-    drain_deadline_unix_ms: Option<u64>,
-    #[serde(default)]
-    weight: Option<u8>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct PoolConfigModel {
-    name: String,
-    #[serde(default)]
-    metadata: BTreeMap<String, String>,
-}
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum DesiredStateName {
-    #[default]
-    Active,
-    Draining,
-}
-
-impl PoolConfig {
-    /// Reads and validates the declaration file at `path` ([`Self::parse`]).
-    pub fn load(path: &Path) -> Result<Self, L2ConfigError> {
-        let read_error = |source| L2ConfigError::Read {
-            what: "L2 pool config",
-            path: path.to_path_buf(),
-            source,
-        };
-        let metadata = std::fs::metadata(path).map_err(read_error)?;
-        if metadata.len() > MAX_POOL_CONFIG_BYTES {
-            return Err(L2ConfigError::PoolConfig {
-                path: path.to_path_buf(),
-                message: format!("larger than {MAX_POOL_CONFIG_BYTES} bytes"),
-            });
-        }
-        let text = std::fs::read_to_string(path).map_err(read_error)?;
-        let config = Self::parse(&text).map_err(|message| L2ConfigError::PoolConfig {
-            path: path.to_path_buf(),
-            message,
-        })?;
-        if !config.unknown_features.is_empty() {
-            tracing::warn!(
-                unknown = ?config.unknown_features,
-                "L2 pool config declares features this build does not know; they are not announced"
-            );
-        }
-        Ok(config)
-    }
-
-    /// Parses and validates a declaration (the module docs list the rules).
-    pub fn parse(json: &str) -> Result<Self, String> {
-        let file: PoolConfigFile = serde_json::from_str(json).map_err(|error| error.to_string())?;
-        let backend_kind = file.backend_kind.unwrap_or(BackendKind::Dynamo);
-        if backend_kind != BackendKind::Dynamo {
-            return Err(format!(
-                "backend_kind {backend_kind} is not served by the Dynamo frontend; expected dynamo"
-            ));
-        }
-        if file.routing_key.as_deref() == Some("") {
-            return Err("routing_key must not be empty".to_owned());
-        }
-        if file.models.is_empty() {
-            return Err("models must list at least one model".to_owned());
-        }
-        if file.models.len() > MAX_MODELS_PER_FRAME {
-            return Err(format!(
-                "{} models exceed the limit of {MAX_MODELS_PER_FRAME}",
-                file.models.len()
-            ));
-        }
-        let mut names = BTreeSet::new();
-        for model in &file.models {
-            if model.name.trim().is_empty() {
-                return Err("model names must not be empty".to_owned());
-            }
-            if !names.insert(model.name.as_str()) {
-                return Err(format!("model {:?} is declared twice", model.name));
-            }
-            if model.metadata.len() > MAX_METADATA_ENTRIES_PER_MODEL {
-                return Err(format!(
-                    "model {:?} has more than {MAX_METADATA_ENTRIES_PER_MODEL} metadata entries",
-                    model.name
-                ));
-            }
-        }
-        // D-SG-23 (SRD MDL-07), D-PRL-06 (SRD DSC-11): one deadline, computed from the file, so
-        // every replica announces the same one.
-        let (desired_state, drain_deadline_unix_ms) = match file.desired_state {
-            DesiredStateName::Active => {
-                if file.drain_started_unix_ms.is_some() || file.drain_deadline_unix_ms.is_some() {
-                    return Err(
-                        "drain_started_unix_ms and drain_deadline_unix_ms need desired_state \
-                         draining"
-                            .to_owned(),
-                    );
-                }
-                (DesiredState::Active, None)
-            }
-            DesiredStateName::Draining => {
-                let deadline = file.drain_deadline_unix_ms.or_else(|| {
-                    file.drain_started_unix_ms.map(|started| {
-                        started.saturating_add(DEFAULT_POOL_DRAIN.as_millis() as u64)
-                    })
-                });
-                let Some(deadline) = deadline else {
-                    return Err(
-                        "a draining pool needs drain_deadline_unix_ms or drain_started_unix_ms"
-                            .to_owned(),
-                    );
-                };
-                (DesiredState::Draining, Some(deadline))
-            }
-        };
-        if file.weight.is_some_and(|weight| weight > MAX_POOL_WEIGHT) {
-            return Err(format!("weight must be at most {MAX_POOL_WEIGHT}"));
-        }
-        let declared = parse_declared_features(&file.features);
-        Ok(Self {
-            backend_kind,
-            features: declared.known,
-            unknown_features: declared.unknown,
-            routing_key: file.routing_key,
-            models: file
-                .models
-                .into_iter()
-                .map(|model| ModelAnnouncement {
-                    name: model.name,
-                    metadata: model.metadata.into_iter().collect(),
-                })
-                .collect(),
-            desired_state,
-            drain_deadline_unix_ms,
-            weight: file.weight,
-        })
-    }
-
-    // D-PRL-01 (SRD PRL-01, DSC-04), D-API-05 (SRD PRL-01): the declaration must fit one
-    // `poolHello`, checked at startup instead of at the first announcement.
-    /// Checks that a `poolHello` carrying this declaration fits one control frame
-    /// (`MAX_CONTROL_FRAME_BYTES`, 256 KiB), with `replica_id`, the largest incarnation and
-    /// revision, and room for [`MAX_CONNECTED_STARGATES`] connected Stargate IDs of
-    /// [`ANNOUNCEMENT_STARGATE_ID_BYTES`] bytes each. Fails with the encoder's message otherwise.
-    pub fn check_announcement_size(&self, replica_id: &str) -> Result<(), String> {
-        let hello = PoolHello {
-            replica_id: replica_id.to_owned(),
-            incarnation: u64::MAX,
-            revision: u64::MAX,
-            backend_kind: self.backend_kind.as_str().to_owned(),
-            features: self
-                .features
-                .iter()
-                .map(|feature| feature.as_str().to_owned())
-                .collect(),
-            routing_key: self.routing_key.clone(),
-            models: self.models.clone(),
-            desired_state: Some(self.desired_state),
-            drain_deadline_unix_ms: self.drain_deadline_unix_ms,
-            weight: self.weight,
-            connected_stargates: vec![
-                "s".repeat(ANNOUNCEMENT_STARGATE_ID_BYTES);
-                MAX_CONNECTED_STARGATES
-            ],
-        };
-        encode_control_frame(&ControlFrame::PoolHello(hello))
-            .map(|_| ())
-            .map_err(|error| {
-                format!(
-                    "the declaration does not fit one poolHello control frame (limit \
-                     {MAX_CONTROL_FRAME_BYTES} bytes, with room for {MAX_CONNECTED_STARGATES} \
-                     connected Stargate IDs): {error}"
-                )
-            })
-    }
-
-    /// Names of the declared models, in declaration order.
-    pub fn model_names(&self) -> impl Iterator<Item = &str> {
-        self.models.iter().map(|model| model.name.as_str())
     }
 }
 
@@ -728,7 +483,8 @@ mod tests {
         assert_eq!(config.replica_id, "uid-1");
         assert!(matches!(config.token, Some(TokenProvider::File(_))));
         assert!(matches!(config.tls, TlsTrust::Roots(ref roots) if roots.len() == 1));
-        assert_eq!(config.pool.model_names().collect::<Vec<_>>(), ["model-a"]);
+        assert_eq!(config.pool.models[0].name, "model-a");
+        assert_eq!(config.pool.backend_kind, BackendKind::Dynamo);
         let client = config.client_config(Duration::from_secs(7));
         assert_eq!(client.replica_id, "uid-1");
         assert_eq!(client.drain_timeout, Duration::from_secs(7));
@@ -767,116 +523,16 @@ mod tests {
         ));
     }
 
-    // D-PRL-01 (SRD PRL-01, DSC-04), D-PRL-06 (SRD DSC-11): the declaration file.
+    // D-PRL-01 (SRD PRL-01), D-API-05 (SRD PRL-01): a declaration that cannot be announced with
+    // this replica's ID fails at startup, naming the file.
     #[test]
-    fn pool_config_parses_every_field() {
-        let config = PoolConfig::parse(
-            r#"{
-                "backend_kind": "dynamo",
-                "features": ["stateful_responses", "kv_aware_selection", "from_the_future"],
-                "routing_key": "team-a",
-                "models": [
-                    {"name": "model-a", "metadata": {"z": "1", "a": "2"}},
-                    {"name": "model-b"}
-                ],
-                "desired_state": "draining",
-                "drain_started_unix_ms": 1000,
-                "weight": 40
-            }"#,
-        )
-        .unwrap();
-        assert_eq!(config.backend_kind, BackendKind::Dynamo);
-        assert_eq!(
-            config.features,
-            [Feature::KvAwareSelection, Feature::StatefulResponses]
-        );
-        assert_eq!(config.unknown_features, ["from_the_future"]);
-        assert_eq!(config.routing_key.as_deref(), Some("team-a"));
-        assert_eq!(config.models.len(), 2);
-        assert_eq!(
-            config.models[0].metadata,
-            [
-                ("a".to_owned(), "2".to_owned()),
-                ("z".to_owned(), "1".to_owned())
-            ]
-        );
-        assert_eq!(config.desired_state, DesiredState::Draining);
-        assert_eq!(config.drain_deadline_unix_ms, Some(1000 + 300_000));
-        assert_eq!(config.weight, Some(40));
-
-        let minimal = PoolConfig::parse(POOL).unwrap();
-        assert_eq!(minimal.backend_kind, BackendKind::Dynamo);
-        assert_eq!(minimal.desired_state, DesiredState::Active);
-        assert_eq!(minimal.drain_deadline_unix_ms, None);
-        assert!(minimal.features.is_empty());
-    }
-
-    #[test]
-    fn pool_config_rejects_each_broken_rule() {
-        for (json, expected) in [
-            (r#"{"models": []}"#, "at least one model"),
-            (r#"{"models": [{"name": ""}]}"#, "must not be empty"),
-            (
-                r#"{"models": [{"name": "a"}, {"name": "a"}]}"#,
-                "declared twice",
-            ),
-            (
-                r#"{"backend_kind": "openai_http", "models": [{"name": "a"}]}"#,
-                "expected dynamo",
-            ),
-            (
-                r#"{"backend_kind": "triton", "models": [{"name": "a"}]}"#,
-                "unknown backend kind",
-            ),
-            (
-                r#"{"routing_key": "", "models": [{"name": "a"}]}"#,
-                "routing_key",
-            ),
-            (
-                r#"{"desired_state": "draining", "models": [{"name": "a"}]}"#,
-                "draining pool needs",
-            ),
-            (
-                r#"{"drain_deadline_unix_ms": 5, "models": [{"name": "a"}]}"#,
-                "need desired_state draining",
-            ),
-            (r#"{"weight": 101, "models": [{"name": "a"}]}"#, "weight"),
-            (
-                r#"{"models": [{"name": "a"}], "extra": 1}"#,
-                "unknown field",
-            ),
-            (
-                r#"{"models": [{"name": "a", "metadata": {"k": 1}}]}"#,
-                "invalid type",
-            ),
-        ] {
-            let error = PoolConfig::parse(json).unwrap_err();
-            assert!(error.contains(expected), "{json}: {error}");
-        }
-    }
-
-    // D-PRL-01 (SRD PRL-01), D-API-05 (SRD PRL-01): a declaration that cannot be announced
-    // fails at startup.
-    #[test]
-    fn oversize_declaration_fails_the_announcement_check() {
-        let small = PoolConfig::parse(POOL).unwrap();
-        small.check_announcement_size("pod-uid-1").unwrap();
-
-        // 1024 models with 64 metadata entries each: under the file cap, over the frame cap.
-        let metadata: serde_json::Map<String, serde_json::Value> = (0..64)
-            .map(|index| (format!("k{index:02}"), "v".into()))
-            .collect();
+    fn oversize_declaration_fails_startup() {
+        // Under the 256 KiB file cap, but its poolHello with room for the connected Stargate IDs
+        // is not.
         let models: Vec<_> = (0..1024)
-            .map(|index| json!({"name": format!("m{index:04}"), "metadata": metadata}))
+            .map(|index| json!({"name": format!("model-{index:04}-{}", "n".repeat(190))}))
             .collect();
-        let json = json!({ "models": models }).to_string();
-        assert!(json.len() < MAX_POOL_CONFIG_BYTES as usize);
-        let large = PoolConfig::parse(&json).unwrap();
-        let error = large.check_announcement_size("pod-uid-1").unwrap_err();
-        assert!(error.contains("does not fit one poolHello"), "{error}");
-
-        // The same failure through `resolve`, with the file's path.
-        let file = pool_file(&json);
+        let file = pool_file(&json!({ "models": models }).to_string());
         let settings = L2Settings::from_lookup(lookup(&[
             (DYN_L2_SEED, "127.0.0.1:4433"),
             (DYN_L2_POOL_CONFIG, file.path().to_str().unwrap()),
@@ -886,6 +542,28 @@ mod tests {
         let error = settings.resolve(lookup(&[])).unwrap_err().to_string();
         assert!(error.contains(file.path().to_str().unwrap()), "{error}");
         assert!(error.contains("does not fit one poolHello"), "{error}");
+    }
+
+    // D-PRL-06 (SRD DSC-11): the file is read by pool-link's parser with this proxy's kind.
+    #[test]
+    fn declaration_errors_fail_startup() {
+        for (contents, expected) in [
+            ("{", "invalid L2 pool declaration"),
+            (
+                r#"{"backend_kind": "openai_http", "models": [{"name": "a"}]}"#,
+                "expected dynamo",
+            ),
+        ] {
+            let file = pool_file(contents);
+            let settings = L2Settings::from_lookup(lookup(&[
+                (DYN_L2_SEED, "127.0.0.1:4433"),
+                (DYN_L2_POOL_CONFIG, file.path().to_str().unwrap()),
+                (DYN_L2_TLS_INSECURE, "1"),
+                (DYN_L2_REPLICA_ID, "pod-1"),
+            ]));
+            let error = settings.resolve(lookup(&[])).unwrap_err().to_string();
+            assert!(error.contains(expected), "{error}");
+        }
     }
 
     // Non-UTF-8 paths survive normalization unchanged (no lossy round trip).
@@ -904,14 +582,5 @@ mod tests {
         assert_eq!(settings.pool_config, Some(raw));
         assert_eq!(settings.token_file, Some(PathBuf::from("/token")));
         assert_eq!(settings.tls_ca_path, None);
-    }
-
-    #[test]
-    fn pool_config_file_errors_name_the_path() {
-        let missing = PoolConfig::load(Path::new("/nonexistent/l2/pool.json")).unwrap_err();
-        assert!(matches!(missing, L2ConfigError::Read { .. }));
-        let bad = pool_file("{");
-        let error = PoolConfig::load(bad.path()).unwrap_err().to_string();
-        assert!(error.contains(bad.path().to_str().unwrap()), "{error}");
     }
 }
