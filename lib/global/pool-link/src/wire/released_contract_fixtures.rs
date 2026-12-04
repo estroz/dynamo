@@ -26,9 +26,10 @@ use crate::wire::protocol::{HandshakeAck, HandshakeRequest, QuicHeader, QuicMess
 use crate::wire::tunnel_contract::REQUIRED_REQUEST_HEADERS;
 
 /// The v0.19.2 `quic.capnp`, compiled verbatim: the reader and writer code of released peers.
+/// Checked in under `src/wire/generated/` like `crate::wire::pool_link_capnp`.
 #[allow(dead_code, clippy::all)]
 pub(crate) mod v0_19_2_quic_capnp {
-    include!(concat!(env!("OUT_DIR"), "/v0_19_2_quic_capnp.rs"));
+    include!("generated/v0_19_2_quic_capnp.rs");
 }
 
 const V0_19_2_HANDSHAKE_TOKEN: &str = concat!(

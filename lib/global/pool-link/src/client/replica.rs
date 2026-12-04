@@ -94,8 +94,11 @@ impl<H: TunnelHandler> ReplicaTunnel<H> {
     /// Backoff (SRD RES-07): after the `n`-th consecutive failure (from 0) the delay is drawn
     /// uniformly from `[max(initial, hi / 2), hi]` with `hi = min(max, initial * 2^(n + 1))`, so
     /// with the defaults the delays are 1-2 s, 2-4 s, 4-8 s, 8-16 s, then 15-30 s. A rejected
-    /// handshake counts as a failure. A connection that stayed up for
-    /// [`BackoffConfig::reset_after`], or that the control hook drained, resets the schedule.
+    /// handshake counts as a failure, and so does every connection that ended, closed or drained,
+    /// before it stayed up for [`BackoffConfig::reset_after`]; one that stayed up that long
+    /// resets the schedule. So a connection that Stargate keeps ending early (a refused
+    /// announcement, a replica going away, an unresponsive control stream) is redialed at a
+    /// growing interval, never in a fast loop.
     pub async fn run(self, shutdown: CancellationToken) {
         let config = self.client.config.clone();
         let mut backoff = Backoff::new(config.backoff.clone());
@@ -155,14 +158,14 @@ impl<H: TunnelHandler> ReplicaTunnel<H> {
 }
 
 // D-PXY-01 (SRD RES-07): which ends of a connection start the schedule over.
-/// Whether a connection that ended with `end` after `lived` resets the backoff: a drain (the
-/// replica asked for it, so reconnecting is not a failure) or a connection that stayed up at
-/// least `reset_after`. A shutdown ends the loop and resets nothing.
+/// Whether a connection that ended with `end` after `lived` resets the backoff: only one that
+/// stayed up at least `reset_after`, whether it closed or drained. A short-lived drain (after
+/// `goAway`, an unresponsive or refused control stream) keeps backing off. A shutdown ends the
+/// loop and resets nothing.
 pub(crate) fn resets_backoff(end: &ConnectionEnd, lived: Duration, reset_after: Duration) -> bool {
     match end {
         ConnectionEnd::Shutdown(_) => false,
-        ConnectionEnd::Drained(_) => true,
-        ConnectionEnd::Closed(_) => lived >= reset_after,
+        ConnectionEnd::Drained(_) | ConnectionEnd::Closed(_) => lived >= reset_after,
     }
 }
 
@@ -213,7 +216,7 @@ pub(crate) fn jittered_delay(config: &BackoffConfig, failures: u32, unit: f64) -
 
 /// A uniform value in `[0, 1)`. Jitter needs spread, not unpredictability: `RandomState` is seeded
 /// per process from the OS and each new one differs, so an empty hash of it is a fresh value.
-fn random_unit() -> f64 {
+pub(crate) fn random_unit() -> f64 {
     let bits = RandomState::new().build_hasher().finish() >> 11;
     bits as f64 / (1u64 << 53) as f64
 }
@@ -261,10 +264,10 @@ mod tests {
         assert!(secs(1.0) <= first && first <= secs(2.0));
     }
 
-    // D-PXY-01 (SRD RES-07): a drained connection, or one that lived `reset_after`, starts the
+    // D-PXY-01 (SRD RES-07): a connection that lived `reset_after`, closed or drained, starts the
     // schedule over; a short-lived one keeps backing off.
     #[test]
-    fn backoff_resets_after_a_drain_or_a_long_connection() {
+    fn backoff_resets_only_after_a_long_connection() {
         use crate::client::DrainReport;
         let reset_after = Duration::from_secs(60);
         let closed = || ConnectionEnd::Closed(quinn::ConnectionError::TimedOut);
@@ -278,9 +281,17 @@ mod tests {
             Duration::from_secs(60),
             reset_after
         ));
+        assert!(
+            !resets_backoff(
+                &ConnectionEnd::Drained(DrainReport::default()),
+                Duration::from_secs(5),
+                reset_after
+            ),
+            "a short-lived drain keeps backing off"
+        );
         assert!(resets_backoff(
             &ConnectionEnd::Drained(DrainReport::default()),
-            Duration::ZERO,
+            Duration::from_secs(60),
             reset_after
         ));
         assert!(!resets_backoff(

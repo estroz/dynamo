@@ -28,13 +28,17 @@
 //!   bounded: request heads by the 1 MiB cap and a head timeout, unread request data by the QUIC
 //!   receive windows ([`QuicTransportSettings::receive_window`], 64 MiB per tunnel), streams by
 //!   the 16,384 limit.
-//! - SDD 3.8, D-API-05 (SRD PRL-01, PRL-03): only the seam for the control stream,
-//!   [`ControlStreamHook`]; its behaviour is the control slice's (D-PRL-01..03).
+//! - SDD 3.8, D-API-05 (SRD PRL-01, PRL-03): the hook that runs the control stream,
+//!   [`ControlStreamHook`]; the relay role (`crate::control::RelayRole`, D-PRL-01..06) implements
+//!   it. The client tells the hook when to finish the stream ([`ControlContext::closing`]) and
+//!   waits for it before it closes the connection.
+//! - SDD 3.7, D-DSC-05 (SRD DSC-05, OBS-11): every served connection adds its Stargate ID to the
+//!   client's [`ConnectedStargates`] for as long as it serves; the relay role announces the set.
 //! - SDD 4.7, D-SEC-02 (SRD SEC-L2-02, PSA-01): Stargate's certificate is verified against the
 //!   configured trust anchors and the replica's name ([`TlsTrust`]).
 //! - SDD 4.7, D-SEC-03 (SRD PSA-02, PSA-06): the pool token is read from its provider
-//!   (`crate::auth`) for every handshake. In-band renewal (`tokenRefresh`) is the control slice's;
-//!   see the design note below.
+//!   (`crate::auth`) for every handshake, and the session records the presented token's expiry
+//!   ([`TunnelSession::token_expires_at`]) for the relay role's `tokenRefresh`.
 //! - SDD 4.7, D-SEC-10 (SRD SEC-L2-06, OBS-06): neither the token nor any body is logged; logs
 //!   carry stream IDs, request IDs, addresses and error messages only.
 //! - SDD 3.5, D-PXY-13 (SRD PXY-12, PRC-03): inert unless used. Constructing a [`TunnelClient`],
@@ -111,9 +115,9 @@
 //!
 //! # Deviations and design notes
 //!
-//! - D-PXY-01 says the client "opens the control stream" after the handshake. This slice leaves
-//!   the seam only ([`ControlStreamHook`]); a v2 tunnel without a hook carries request streams
-//!   only.
+//! - D-PXY-01 says the client "opens the control stream" after the handshake. The client runs
+//!   whatever [`ControlStreamHook`] it is given (the relay role opens the stream); a v2 tunnel
+//!   without a hook carries request streams only.
 //! - Design note (RES-07, D-PXY-01): "backoff with jitter from 1 s to 30 s" does not fix the
 //!   jitter. Each delay is uniform over the upper half of a doubling window, clamped to
 //!   `[1 s, 30 s]` (see [`ReplicaTunnel::run`]), so no delay is below 1 s and synchronized
@@ -138,14 +142,12 @@
 //!   `http_proxy/retry.rs`), although a pool-side reset before the head means the engine never
 //!   saw the request. The SDD's D-SG-04 should say Stargate changes that classification; until
 //!   then pool proxies must refuse with a response, never with a reset.
-//! - Design note (D-SEC-03, PSA-06): a connection presents its pool token only in the handshake.
-//!   Until the control stream sends `tokenRefresh`, Stargate's close of a connection whose token
-//!   expired (when idle, or after its grace of up to 5 min) cuts streams that outlive the grace;
-//!   the replica tunnel then reconnects with the current token. The SDD's interim "reconnect
-//!   make-before-break when the token file rotates" is not implemented: today's Stargate NACKs a
-//!   second tunnel for the same replica as `duplicate connection`, so it needs a Stargate change
-//!   that `tokenRefresh` makes unnecessary. `PoolToken::refresh_at` schedules the refresh for the
-//!   control slice.
+//! - Design note (D-SEC-03, PSA-06): a connection presents its pool token in the handshake and
+//!   renews it in band only through the relay role's `tokenRefresh`. Without the relay role (or
+//!   against a v1 Stargate), Stargate's close of a connection whose token expired (when idle, or
+//!   after its grace of up to 5 min) cuts streams that outlive the grace; the replica tunnel then
+//!   reconnects with the current token. Make-before-break reconnection is not used: today's
+//!   Stargate NACKs a second tunnel for the same replica as `duplicate connection`.
 //! - Design note (D-API-04, D-SG-17): the 1 MiB head cap applies to request heads the client
 //!   reads. The same cap would suit response heads that Stargate reads
 //!   (`wire::RecvStream::recv_header_with_limit`); Stargate still reads them with the released
@@ -155,11 +157,12 @@ mod config;
 mod connect;
 mod error;
 mod handler;
+mod registry;
 mod replica;
 mod serve;
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 pub use config::{
     BackoffConfig, DEFAULT_CLOSE_LINGER, DEFAULT_CONNECT_TIMEOUT, DEFAULT_DRAIN_TIMEOUT,
@@ -174,7 +177,9 @@ pub use handler::{
     HEADER_METHOD, HEADER_PATH, HEADER_STATUS, HandlerError, RequestBody, RequestHead,
     TunnelHandler, TunnelRequest, TunnelResponse,
 };
+pub use registry::{ConnectedGuard, ConnectedStargates, ConnectedStargatesWatch};
 pub use replica::{ReplicaStatus, ReplicaTunnel};
+pub(crate) use replica::{jittered_delay, random_unit};
 pub use serve::{
     ConnectionEnd, ControlContext, ControlStreamHook, DRAINING_RETRY_AFTER_MS, DrainReport,
     MAX_DISCARD_BYTES, MAX_DISCARD_DURATION, TunnelConnection, draining_refusal,

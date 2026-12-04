@@ -5,6 +5,9 @@
 //! with a test certificate that speaks Stargate's side of the handshake and of raw QUIC request
 //! streams (nvcf `stargate/src/tunnel/reverse/handshake.rs`, `raw_quic.rs`, `body.rs`).
 //!
+//! The harness (`TestStargate`, `Peer`, `connect`, `serve`, `Echo`, ...) is shared with the relay
+//! role's tests (`crate::control`).
+//!
 //! The compatibility test reads the client's handshake with the generated reader of the released
 //! v0.19.2 `quic.capnp` and answers with its writer, as a released Stargate does.
 
@@ -26,26 +29,26 @@ use crate::auth::TokenProvider;
 use crate::wire::released_contract_fixtures::v0_19_2_quic_capnp as released;
 use crate::wire::{self, HandshakeAck, HandshakeRequest, PROTOCOL_VERSION, RecvBodyFrame};
 
-const SERVER_NAME: &str = "stargate-0.us-east.l2.test";
-const REPLICA_ID: &str = "pod-uid-1";
-const TOKEN: &str = "pool-token";
-const INCARNATION: u64 = (1_765_000_000_000 << 16) | 0x2a;
-const WAIT: Duration = Duration::from_secs(10);
+pub(crate) const SERVER_NAME: &str = "stargate-0.us-east.l2.test";
+pub(crate) const REPLICA_ID: &str = "pod-uid-1";
+pub(crate) const TOKEN: &str = "pool-token";
+pub(crate) const INCARNATION: u64 = (1_765_000_000_000 << 16) | 0x2a;
+pub(crate) const WAIT: Duration = Duration::from_secs(10);
 
-async fn within<T>(future: impl Future<Output = T>) -> T {
+pub(crate) async fn within<T>(future: impl Future<Output = T>) -> T {
     tokio::time::timeout(WAIT, future)
         .await
         .expect("test step timed out")
 }
 
 /// A Stargate replica's QUIC listener, with a certificate for [`SERVER_NAME`].
-struct TestStargate {
-    endpoint: Endpoint,
+pub(crate) struct TestStargate {
+    pub(crate) endpoint: Endpoint,
     cert: CertificateDer<'static>,
 }
 
 impl TestStargate {
-    fn start() -> Self {
+    pub(crate) fn start() -> Self {
         let certified = rcgen::generate_simple_self_signed(vec![SERVER_NAME.to_owned()]).unwrap();
         let cert = certified.cert.der().clone();
         let key =
@@ -70,15 +73,15 @@ impl TestStargate {
         Self { endpoint, cert }
     }
 
-    fn addr(&self) -> SocketAddr {
+    pub(crate) fn addr(&self) -> SocketAddr {
         self.endpoint.local_addr().unwrap()
     }
 
-    fn target(&self) -> ReplicaTarget {
+    pub(crate) fn target(&self) -> ReplicaTarget {
         ReplicaTarget::new(self.addr().to_string(), SERVER_NAME)
     }
 
-    fn config(&self) -> TunnelClientConfig {
+    pub(crate) fn config(&self) -> TunnelClientConfig {
         let mut config =
             TunnelClientConfig::new(REPLICA_ID, TlsTrust::Roots(vec![self.cert.clone()]));
         config.token = Some(TokenProvider::Static(TOKEN.to_owned()));
@@ -96,7 +99,7 @@ impl TestStargate {
         config
     }
 
-    async fn accept(&self) -> Peer {
+    pub(crate) async fn accept(&self) -> Peer {
         let incoming = within(self.endpoint.accept()).await.unwrap();
         Peer {
             connection: within(incoming.into_future()).await.unwrap(),
@@ -105,12 +108,12 @@ impl TestStargate {
 }
 
 /// Stargate's side of one tunnel connection.
-struct Peer {
-    connection: quinn::Connection,
+pub(crate) struct Peer {
+    pub(crate) connection: quinn::Connection,
 }
 
 impl Peer {
-    fn server_name(&self) -> Option<String> {
+    pub(crate) fn server_name(&self) -> Option<String> {
         self.connection
             .handshake_data()?
             .downcast::<quinn::crypto::rustls::HandshakeData>()
@@ -120,7 +123,7 @@ impl Peer {
 
     /// Reads the handshake and answers `ack`, as Stargate's acceptor does (a NACK waits for
     /// delivery before the connection may go).
-    async fn answer(&self, ack: HandshakeAck) -> HandshakeRequest {
+    pub(crate) async fn answer(&self, ack: HandshakeAck) -> HandshakeRequest {
         let (mut send, mut recv) = within(self.connection.accept_bi()).await.unwrap();
         let request = wire::read_handshake(&mut recv).await.unwrap();
         wire::write_handshake_ack(&mut send, &ack).await.unwrap();
@@ -132,7 +135,7 @@ impl Peer {
     }
 }
 
-fn v2_ack() -> HandshakeAck {
+pub(crate) fn v2_ack() -> HandshakeAck {
     HandshakeAck {
         accepted: true,
         reason: String::new(),
@@ -143,7 +146,7 @@ fn v2_ack() -> HandshakeAck {
     }
 }
 
-fn headers(entries: &[(&str, &str)]) -> HeaderMap {
+pub(crate) fn headers(entries: &[(&str, &str)]) -> HeaderMap {
     entries
         .iter()
         .map(|(name, value)| {
@@ -156,7 +159,7 @@ fn headers(entries: &[(&str, &str)]) -> HeaderMap {
 }
 
 /// Opens a request stream as Stargate's raw QUIC path does and sends its head.
-async fn open_request(
+pub(crate) async fn open_request(
     connection: &quinn::Connection,
     path: &str,
     extra: &[(&str, &str)],
@@ -169,13 +172,13 @@ async fn open_request(
     (send, wire::RecvStream::new(recv))
 }
 
-struct TestResponse {
-    status: u16,
-    headers: HeaderMap,
-    body: Vec<u8>,
+pub(crate) struct TestResponse {
+    pub(crate) status: u16,
+    pub(crate) headers: HeaderMap,
+    pub(crate) body: Vec<u8>,
 }
 
-async fn read_response(recv: &mut wire::RecvStream) -> TestResponse {
+pub(crate) async fn read_response(recv: &mut wire::RecvStream) -> TestResponse {
     let mut headers = within(recv.recv_header()).await.unwrap();
     let status = headers
         .remove("x-status")
@@ -277,7 +280,11 @@ fn assert_draining_refusal(response: &TestResponse, request_id: &str) {
 }
 
 /// One whole request: head, body chunks, end of stream; then the whole response.
-async fn request(connection: &quinn::Connection, path: &str, body: &[&str]) -> TestResponse {
+pub(crate) async fn request(
+    connection: &quinn::Connection,
+    path: &str,
+    body: &[&str],
+) -> TestResponse {
     let (mut send, mut recv) = open_request(connection, path, &[("x-request-id", "req-1")]).await;
     for chunk in body {
         send.send_body(Bytes::copy_from_slice(chunk.as_bytes()))
@@ -290,7 +297,7 @@ async fn request(connection: &quinn::Connection, path: &str, body: &[&str]) -> T
 
 /// Echoes the request: status 201, the request line in headers, each body chunk as it arrives.
 /// `/fail-before-head` and `/fail-after-head` return an error; `/no-head` returns without a head.
-struct Echo;
+pub(crate) struct Echo;
 
 impl TunnelHandler for Echo {
     async fn handle(
@@ -394,7 +401,7 @@ fn gate() -> GateControl {
 }
 
 /// Connects `client` to `stargate`, which answers with `ack`.
-async fn connect<H: TunnelHandler>(
+pub(crate) async fn connect<H: TunnelHandler>(
     stargate: &TestStargate,
     client: &TunnelClient<H>,
     ack: HandshakeAck,
@@ -410,7 +417,7 @@ async fn connect<H: TunnelHandler>(
     (connected.unwrap(), peer, request)
 }
 
-fn serve<H: TunnelHandler>(
+pub(crate) fn serve<H: TunnelHandler>(
     connection: TunnelConnection<H>,
 ) -> (CancellationToken, tokio::task::JoinHandle<ConnectionEnd>) {
     let shutdown = CancellationToken::new();
