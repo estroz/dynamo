@@ -122,8 +122,8 @@
 //! sampling parameters, `stream`, `model`, `metadata`, `store`, ... Tools are excluded because
 //! they change across turns without changing the conversation, and a tools change invalidates
 //! every pool's prefix anyway (D-SG-11). `previous_response_id` and `conversation` get no special
-//! treatment: Stargate detects stateful requests separately, over the whole body, before it
-//! places a request (D-SG-06).
+//! treatment: Stargate detects stateful requests separately, by scanning the top-level members
+//! within the same 256 KiB window, before it places a request (D-SG-06).
 //!
 //! ## No key
 //!
