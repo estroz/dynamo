@@ -48,11 +48,21 @@ pub(crate) struct TestStargate {
 }
 
 impl TestStargate {
+    /// A listener with the shared test certificate: one trust root verifies every
+    /// `TestStargate` (the discovery tests dial several from one client).
     pub(crate) fn start() -> Self {
-        let certified = rcgen::generate_simple_self_signed(vec![SERVER_NAME.to_owned()]).unwrap();
-        let cert = certified.cert.der().clone();
-        let key =
-            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(certified.key_pair.serialize_der()));
+        static CERTIFICATE: std::sync::OnceLock<(CertificateDer<'static>, Vec<u8>)> =
+            std::sync::OnceLock::new();
+        let (cert, key) = CERTIFICATE.get_or_init(|| {
+            let certified =
+                rcgen::generate_simple_self_signed(vec![SERVER_NAME.to_owned()]).unwrap();
+            (
+                certified.cert.der().clone(),
+                certified.key_pair.serialize_der(),
+            )
+        });
+        let cert = cert.clone();
+        let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.clone()));
         let tls = rustls::ServerConfig::builder_with_provider(Arc::new(
             rustls::crypto::ring::default_provider(),
         ))
