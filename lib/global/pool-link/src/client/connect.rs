@@ -85,7 +85,9 @@ impl<H: TunnelHandler> TunnelClient<H> {
     ///
     /// The QUIC client configuration is built again for every connection attempt, so it uses the
     /// rustls crypto provider installed when the attempt starts (Pylon installs aws-lc-rs after
-    /// building its tunnel configuration); without one, ring.
+    /// building its tunnel configuration); without one, ring. Rebuilding also discards rustls's
+    /// session cache, so a reconnect never resumes a TLS session; at reconnect rates (one attempt
+    /// per backoff step) a full handshake costs nothing that matters.
     pub fn new(config: TunnelClientConfig, handler: H) -> Result<Self, TunnelError> {
         config.validate()?;
         build_quic_client_config(&config.tls, &config.transport)?;

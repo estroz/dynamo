@@ -216,7 +216,7 @@ const TRANSPORT_ALLOWED: [(&str, &str); 3] = [
     ("client/serve", "handlers.spawn(dispatch_stream("),
     (
         "client/serve",
-        "refusals.spawn(refuse_stream(send, recv, config.clone()));",
+        "refusals.spawn(refuse_stream(send, recv, streams.clone()));",
     ),
     (
         "client/serve",

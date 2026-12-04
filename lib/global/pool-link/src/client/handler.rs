@@ -28,8 +28,8 @@
 //! [`HEADER_METHOD`] and [`HEADER_PATH`] carry the request line, then body frames, then the end of
 //! the stream; the response is a headers frame with [`HEADER_STATUS`], body frames, and the end
 //! of the stream. Responses carry no trailers (Pylon sends none, and Stargate ends the body at a
-//! trailers frame). As in Pylon, a request stream's receiving half stays open until its response
-//! is delivered, even when the handler drops the body unread (see [`RequestBody`]).
+//! trailers frame). A request body the handler drops unread is read and discarded by the client
+//! until Stargate ends its upload, never stopped early (see [`RequestBody`]).
 //!
 //! One rule is stricter than Pylon's: an empty `x-path` is refused ([`RequestHead::from_tunnel_headers`]).
 //! Pylon accepted it; released Stargates always send a path, so nothing they send is refused.
@@ -78,6 +78,10 @@ pub type HandlerError = Box<dyn std::error::Error + Send + Sync + 'static>;
 ///   classifies a transport failure as an ambiguous delivery and answers 502 (nvcf
 ///   `http_proxy/retry.rs`). To refuse a request so that Stargate retries it, send a refusal
 ///   response built with `crate::refusal` instead (D-API-10, D-PXY-03).
+/// - Read the request body to its end before finishing a success response: today's Stargate
+///   keeps uploading after a 2xx head and fails the response at its end if the upload failed
+///   (nvcf `tunnel/body.rs`). The client discards a body the handler drops unread, so this holds
+///   either way, but reading it is the handler's job.
 /// - Stop the request's work when [`TunnelResponse::stopped`] completes or a write fails: Stargate
 ///   cancelled the request (D-SG-05) or the connection is gone (BKD-02). On shutdown past the drain
 ///   deadline, and when the connection is lost, the handler's future is dropped.
@@ -147,12 +151,18 @@ impl RequestHead {
 /// stream's flow-control window
 /// ([`crate::client::QuicTransportSettings::stream_receive_window`]).
 ///
-/// Dropping the body before its end does not stop Stargate's upload at once: the client keeps the
-/// stream's receiving half open until the response is delivered, as released Pylon did. Today's
-/// Stargate reads a response head only if its body upload has not failed first (nvcf
-/// `tunnel/body/upload.rs`, a race biased to the upload), so stopping the upload early could
-/// turn a refusal sent before the body was read into a failed attempt. Stargate stops uploading
-/// on its own once it sees a non-success head.
+/// Dropping the body before its end never stops Stargate's upload. The client takes the stream
+/// back at once and reads and drops the rest, beside the handler, until Stargate finishes or
+/// resets the upload; only after [`crate::client::MAX_DISCARD_BYTES`] or
+/// [`crate::client::MAX_DISCARD_DURATION`] does it stop the stream. Two reasons:
+///
+/// - Today's Stargate polls its body upload before the response head and drops the head if the
+///   upload failed first (nvcf `tunnel/body/upload.rs`, `ResponseHeadRaceBias::SendFirst`). An
+///   early STOP_SENDING, even one sent after the response was acknowledged, can therefore turn a
+///   refusal into a failed attempt that is not retried. Stargate resets the upload itself once
+///   it has read a non-success head.
+/// - Unread bytes would hold flow-control credit: a few streams with unread bodies could fill
+///   the connection window and freeze the whole tunnel.
 pub struct RequestBody {
     recv: Option<RecvStream>,
     ended: bool,
@@ -180,8 +190,8 @@ impl std::fmt::Debug for RequestBody {
 }
 
 impl RequestBody {
-    /// A body read from `recv`. When dropped before its end, it hands `recv` to `keeper`, which
-    /// holds the stream open until the response is delivered.
+    /// A body read from `recv`. When dropped before its end, it hands `recv` to `keeper`; the
+    /// dispatcher then discards the rest until Stargate ends the upload.
     pub(crate) fn new(recv: RecvStream, keeper: oneshot::Sender<RecvStream>) -> Self {
         Self {
             recv: Some(recv),

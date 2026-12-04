@@ -93,11 +93,14 @@
 //!
 //! - Request streams use the released framing unchanged (`wire::stream`): pseudo headers
 //!   `x-method` and `x-path` on requests, `x-status` on responses, body frames, end of stream;
-//!   a failed stream is reset with code 0, as released Pylon does; a request stream stays open
-//!   until its response is delivered, as in Pylon, because today's Stargate reads a response head
-//!   only if its body upload has not failed first.
+//!   a failed stream is reset with code 0, as released Pylon does. A request upload the client
+//!   will not read (a refusal, or a body the handler dropped) is read and dropped until Stargate
+//!   ends it, never stopped early: today's Stargate reads a response head only if its body upload
+//!   has not failed first.
 //! - The draining refusal uses the released refusal headers (`x-stargate-retryable: true` and a
-//!   reason, 503), which today's Stargate retries on another pool whatever the reason string.
+//!   reason, 503). Today's Stargate retries it on another cluster, skipping the draining
+//!   replica's whole cluster; it will retry a same-cluster sibling instead once Stargate maps
+//!   `draining` that way (see `crate::refusal::RETRY_REASON_DRAINING`).
 //! - Raw QUIC offers no ALPN, as released Stargates require.
 //! - Handshake v2 against a released (v1) Stargate: the v2 fields use new ordinals, so a v1
 //!   reader (the generated code of the released `quic.capnp`) reads `inferenceServerId` and
@@ -127,7 +130,9 @@
 //!   the migration window, not of the wire format.
 //! - Design note (D-PXY-06, D-SG-04): until the control stream reports draining, nothing tells
 //!   Stargate that a replica drains, so it keeps opening streams on the tunnel. Each gets the
-//!   `draining` refusal and is retried elsewhere at the cost of one round trip. A stream that
+//!   `draining` refusal and is retried elsewhere at the cost of one round trip (today on another
+//!   cluster, which fails the request when only one cluster serves; this changes on the Stargate
+//!   side). A stream that
 //!   failed instead (a reset, or a connection closed under it) would not be retried by today's
 //!   Stargate once it sent the body: it treats the failure as an ambiguous delivery (nvcf
 //!   `http_proxy/retry.rs`), although a pool-side reset before the head means the engine never
@@ -160,8 +165,8 @@ pub use config::{
     BackoffConfig, DEFAULT_CLOSE_LINGER, DEFAULT_CONNECT_TIMEOUT, DEFAULT_DRAIN_TIMEOUT,
     DEFAULT_KEEP_ALIVE_INTERVAL, DEFAULT_MAX_IDLE_TIMEOUT, DEFAULT_RECEIVE_WINDOW,
     DEFAULT_REQUEST_HEAD_TIMEOUT, DEFAULT_RESPONSE_DELIVERY_TIMEOUT, DEFAULT_STREAM_RECEIVE_WINDOW,
-    FALLBACK_SERVER_NAME, MAX_CONCURRENT_TUNNEL_STREAMS, QuicTransportSettings, ReplicaTarget,
-    TlsTrust, TunnelClientConfig, build_quic_client_config,
+    FALLBACK_SERVER_NAME, MAX_CONCURRENT_HEAD_READS, MAX_CONCURRENT_TUNNEL_STREAMS,
+    QuicTransportSettings, ReplicaTarget, TlsTrust, TunnelClientConfig, build_quic_client_config,
 };
 pub use connect::{TunnelClient, TunnelSession, ordered_dial_candidates};
 pub use error::{StreamError, TunnelError};
@@ -172,5 +177,5 @@ pub use handler::{
 pub use replica::{ReplicaStatus, ReplicaTunnel};
 pub use serve::{
     ConnectionEnd, ControlContext, ControlStreamHook, DRAINING_RETRY_AFTER_MS, DrainReport,
-    TunnelConnection, draining_refusal,
+    MAX_DISCARD_BYTES, MAX_DISCARD_DURATION, TunnelConnection, draining_refusal,
 };

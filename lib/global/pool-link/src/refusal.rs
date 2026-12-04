@@ -27,9 +27,11 @@
 //!   for one compatibility window. [`ErrorCode::for_bare_status`] reproduces
 //!   `bare_status_error_code` exactly.
 //! - Retry reasons are the `RETRY_REASON_*` strings of nvcf `tunnel_contract.rs`, plus
-//!   `queue_deadline` (D-API-10) and `draining` (D-PXY-06). Both are new wire values; today's
-//!   Stargate records any reason string as given and retries on `x-stargate-retryable: true`
-//!   whatever the reason (nvcf `http_proxy/retry.rs` `decide_upstream_response_retry`).
+//!   `queue_deadline` (D-API-10) and `draining` (D-PXY-06). Both are new wire values. Today's
+//!   Stargate records any reason string as given and retries every `x-stargate-retryable: true`
+//!   refusal on another cluster, excluding the refusing replica's whole cluster, except
+//!   `queue_estimate_mismatch`, which it retries on another backend of the same cluster (nvcf
+//!   `http_proxy/retry.rs` `decide_upstream_response_retry`, `http_proxy/run.rs`).
 //! - Header names and retry reasons are re-exported from [`crate::wire::tunnel_contract`] (nvcf
 //!   `tunnel_contract.rs`). `x-stargate-retryable` is written `true`/`false`. [`RefusalSignal`]
 //!   reads each header exactly as Stargate does today: `x-stargate-retryable`,
@@ -110,8 +112,15 @@ pub const EVICTION_TTL: std::time::Duration = std::time::Duration::from_secs(30)
 
 // D-PXY-06 (SRD PXY-09, MDL-08): the reason a draining pool proxy replica refuses new requests.
 /// `draining`: the pool proxy replica is draining and refuses new requests on its tunnels before
-/// any response byte, so Stargate retries them on another pool (D-SG-04). New in L2
+/// any response byte, so Stargate retries them elsewhere (D-SG-04). New in L2
 /// ([`RetryReason::Draining`]).
+///
+/// Design note (D-PXY-06, D-SG-04): today's Stargate retries it on another cluster and skips the
+/// draining replica's whole cluster, although its sibling replicas can serve; with one serving
+/// cluster the request then ends as `no_ready_backends`. This changes: Stargate will map
+/// `draining` to a retry on a sibling replica of the same cluster (the Stargate side of the
+/// Pylon adoption slice). `queue_estimate_mismatch` would retry the same cluster today, but it
+/// is not used instead, because Stargate would count every drain as a capacity rejection.
 pub const RETRY_REASON_DRAINING: &str = "draining";
 
 /// The reason Stargate records for a retryable response without a reason
@@ -344,8 +353,9 @@ pub enum RetryReason {
     QueueDeadline,
     /// The pool proxy replica is draining (SIGTERM or a pool drain, D-PXY-06) and takes no new
     /// requests; sent with 503, scope `transient` and a short retry-after, before any response
-    /// byte, so Stargate retries the request on another pool. The tunnel client answers every
-    /// stream Stargate opens during a drain this way. New in L2.
+    /// byte, so Stargate retries the request elsewhere: today on another cluster, later on a
+    /// sibling replica ([`RETRY_REASON_DRAINING`]). The tunnel client answers every stream
+    /// Stargate opens during a drain this way. New in L2.
     Draining,
 }
 

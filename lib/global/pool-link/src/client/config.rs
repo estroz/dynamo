@@ -68,6 +68,14 @@ pub const FALLBACK_SERVER_NAME: &str = "stargate";
 /// peer.
 pub const DEFAULT_REQUEST_HEAD_TIMEOUT: Duration = Duration::from_secs(10);
 
+// D-SG-17 (SRD SEC-L2-08): decoded heads live outside the flow-control window, so their number is
+// bounded per connection.
+/// Request heads one tunnel decodes at once (64). With the 1 MiB head cap
+/// (`wire::protocol::MAX_REQUEST_HEAD_BYTES`) at most 64 MiB of heads are being decoded per
+/// tunnel; further streams wait unread, their bytes held by the receive window. A real head is a
+/// few KiB, so the limit only matters against a faulty peer.
+pub const MAX_CONCURRENT_HEAD_READS: usize = 64;
+
 // D-SG-17 (SRD SEC-L2-08): flow-control windows bound what Stargate can make a pool proxy buffer.
 /// Connection receive window: request bytes (heads and bodies, all streams together) Stargate
 /// may have sent on one tunnel that handlers have not read yet (64 MiB). quinn's default is

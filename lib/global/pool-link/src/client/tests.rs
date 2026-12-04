@@ -91,6 +91,8 @@ impl TestStargate {
         config.drain_timeout = Duration::from_secs(2);
         config.response_delivery_timeout = Duration::from_secs(2);
         config.close_linger = Duration::from_millis(50);
+        // Headroom for loaded CI machines; every test step is bounded by `WAIT` anyway.
+        config.connect_timeout = Duration::from_secs(8);
         config
     }
 
@@ -213,12 +215,22 @@ async fn assert_reset(recv: &mut wire::RecvStream) {
     }
 }
 
+/// Where today's Stargate retries a request after a pool's response head.
+#[derive(Debug, PartialEq, Eq)]
+enum StargateRetry {
+    /// `UpstreamRetry::AlternateCluster`: another cluster; the refusing replica's whole cluster is
+    /// excluded (`http_proxy/run.rs`).
+    AlternateCluster(String),
+    /// `UpstreamRetry::AlternateBackend`: another backend of the same cluster.
+    AlternateBackend(String),
+}
+
 /// Today's Stargate decision on a pool's response head, with retry budget left and a replayable
 /// body: nvcf `stargate/src/http_proxy/retry.rs` `decide_upstream_response_retry` and
 /// `should_retry_upstream_response` under the default `require_pylon_retry_signal`, with
-/// `header_str` and `retry_reason_from_headers` read as there. `Some(reason)` when Stargate
-/// retries the request on another pool (`AlternateCluster`), `None` when it does not.
-fn stargate_retries_on_another_pool(status: u16, headers: &HeaderMap) -> Option<String> {
+/// `header_str` and `retry_reason_from_headers` read as there. `None` when Stargate does not
+/// retry.
+fn stargate_retry(status: u16, headers: &HeaderMap) -> Option<StargateRetry> {
     let header_str = |name: &str| {
         let mut values = headers.get_all(name).iter();
         let value = values.next()?.to_str().ok()?;
@@ -232,12 +244,15 @@ fn stargate_retries_on_another_pool(status: u16, headers: &HeaderMap) -> Option<
         .map(str::trim)
         .filter(|reason| !reason.is_empty())
         .unwrap_or("retryable_upstream_response");
-    // `queue_estimate_mismatch` retries another backend of the same cluster instead.
-    (reason != "queue_estimate_mismatch").then(|| reason.to_owned())
+    Some(if reason == "queue_estimate_mismatch" {
+        StargateRetry::AlternateBackend(reason.to_owned())
+    } else {
+        StargateRetry::AlternateCluster(reason.to_owned())
+    })
 }
 
-/// Asserts that `response` is the draining refusal and that today's Stargate retries it on
-/// another pool.
+/// Asserts that `response` is the draining refusal and that today's Stargate retries it, on another
+/// cluster (this becomes a same-cluster sibling retry once Stargate maps `draining` that way).
 fn assert_draining_refusal(response: &TestResponse, request_id: &str) {
     assert_eq!(response.status, 503);
     let headers = &response.headers;
@@ -248,8 +263,8 @@ fn assert_draining_refusal(response: &TestResponse, request_id: &str) {
     assert_eq!(headers["x-stargate-error-code"], "draining");
     assert_eq!(headers["x-request-id"], request_id);
     assert_eq!(
-        stargate_retries_on_another_pool(response.status, headers).as_deref(),
-        Some("draining")
+        stargate_retry(response.status, headers),
+        Some(StargateRetry::AlternateCluster("draining".to_owned()))
     );
     let signal = crate::refusal::RefusalSignal::parse(StatusCode::SERVICE_UNAVAILABLE, headers);
     assert!(signal.retryable);
@@ -464,16 +479,20 @@ async fn nack_is_an_error_and_the_replica_retries() {
     let (replica, mut status) = client.replica(stargate.target()).unwrap();
     let shutdown = CancellationToken::new();
     let run = tokio::spawn(replica.run(shutdown.clone()));
-    let _first = {
+    // Watched while the NACK is answered: the answer waits for delivery, which can outlast the
+    // backoff, after which the status has moved on to the next attempt.
+    let first = async {
         let peer = stargate.accept().await;
         peer.answer(nack.clone()).await;
         peer
     };
-    let retrying =
+    let first_retry = async {
         within(status.wait_for(|status| matches!(status, ReplicaStatus::Retrying { .. })))
             .await
             .unwrap()
-            .clone();
+            .clone()
+    };
+    let (_first, retrying) = tokio::join!(first, first_retry);
     let ReplicaStatus::Retrying {
         error, retry_in, ..
     } = retrying
@@ -1037,7 +1056,8 @@ async fn dial_moves_past_a_silent_candidate() {
     let started = Instant::now();
     let dialed = within(async {
         tokio::select! {
-            dialed = super::connect::dial(&candidates, SERVER_NAME, &quic, Duration::from_millis(600)) => dialed,
+            // 2 s per candidate: room for lost handshake packets on a loaded machine.
+            dialed = super::connect::dial(&candidates, SERVER_NAME, &quic, Duration::from_secs(4)) => dialed,
             () = accept => unreachable!("the server side ends only when the client closes"),
         }
     })
@@ -1045,7 +1065,7 @@ async fn dial_moves_past_a_silent_candidate() {
     let (_endpoint, connection) = dialed.unwrap();
     assert_eq!(connection.remote_address(), stargate.addr());
     assert!(
-        started.elapsed() >= Duration::from_millis(300),
+        started.elapsed() >= Duration::from_secs(2),
         "the first candidate had its share"
     );
 
@@ -1173,54 +1193,314 @@ impl TunnelHandler for Refuser {
     }
 }
 
-// D-PXY-03 (SRD PXY-04, OVL-03), D-SG-17 (SRD SEC-L2-08): a refusal sent before the body was read
-// reaches today's Stargate. Its raw QUIC path polls the body upload before the response head
-// (nvcf `tunnel/body/upload.rs`, `ResponseHeadRaceBias::SendFirst`) and drops the head if the
-// upload failed first, so the client keeps the request stream open until the refusal is
-// delivered. The 4 MiB upload cannot complete: the unread body is held to the stream window.
+/// What today's Stargate sees first in its raw QUIC upload/head race.
+#[derive(Debug)]
+enum RaceWinner {
+    /// The response head: Stargate acts on the refusal.
+    Head,
+    /// The upload ended without error; Stargate then reads the head and acts on the refusal.
+    UploadCompleted,
+    /// The upload failed (for example STOP_SENDING from the pool): Stargate fails the attempt
+    /// without reading the head and does not retry it (`AmbiguousDelivery`).
+    UploadFailed(String),
+}
+
+static UPLOAD_CHUNK: [u8; 64 * 1024] = [b'x'; 64 * 1024];
+
+/// Emulates today's Stargate sending one request whose `chunks` x 64 KiB body is still uploading,
+/// and polling its upload/head race only after `poll_delay` (nvcf `tunnel/body/upload.rs`,
+/// `ResponseHeadRaceBias::SendFirst`: the upload is polled first). A non-success head then
+/// aborts the upload, as `request_body_send_task_if_success` does. Returns the race outcome and
+/// the response head.
+async fn stargate_request_polled_late(
+    connection: &quinn::Connection,
+    chunks: usize,
+    poll_delay: Duration,
+) -> (RaceWinner, HeaderMap) {
+    let (send, mut recv) = open_request(
+        connection,
+        "/v1/chat/completions",
+        &[("x-request-id", "req-race")],
+    )
+    .await;
+    let mut upload = tokio::spawn(async move {
+        let mut send = send;
+        for _ in 0..chunks {
+            send.send_body(Bytes::from_static(&UPLOAD_CHUNK)).await?;
+        }
+        send.finish()
+    });
+    tokio::time::sleep(poll_delay).await;
+    let head_read = recv.recv_header();
+    tokio::pin!(head_read);
+    let (outcome, head) = within(async {
+        tokio::select! {
+            biased;
+            uploaded = &mut upload => {
+                let outcome = match uploaded.unwrap() {
+                    Ok(()) => RaceWinner::UploadCompleted,
+                    Err(error) => RaceWinner::UploadFailed(error.to_string()),
+                };
+                (outcome, None)
+            }
+            head = &mut head_read => (RaceWinner::Head, Some(head)),
+        }
+    })
+    .await;
+    let head = match head {
+        Some(head) => head,
+        None => within(&mut head_read).await,
+    };
+    upload.abort();
+    (outcome, head.expect("a response head"))
+}
+
+/// Body of the late-poll requests: 36 x 64 KiB = 2.25 MiB, over the 2 MiB stream window, so the
+/// upload is still running when the refusal is sent.
+const LATE_POLL_BODY_CHUNKS: usize = 36;
+
+/// Poll delays of the emulated Stargate: from an idle runtime to a busy one.
+const POLL_DELAYS_MS: [u64; 8] = [0, 1, 5, 10, 30, 60, 100, 300];
+
+/// Asserts that Stargate saw the refusal: the head came first or the upload ended cleanly.
+fn assert_refusal_reached(outcome: &RaceWinner, delay_ms: u64) {
+    if let RaceWinner::UploadFailed(error) = outcome {
+        panic!(
+            "poll delay {delay_ms} ms: Stargate's upload failed before it read the head: {error}"
+        );
+    }
+}
+
+// D-SG-04 (SRD ING-08, SEL-08), D-PXY-03 (SRD PXY-04, OVL-03): a refusal sent before the body was
+// read reaches today's Stargate however late it polls its race (0 to 300 ms). The client discards
+// the unread body (over the stream window, so still uploading) until Stargate ends the upload and
+// never stops it early; an early STOP_SENDING, even one sent after the refusal was acknowledged,
+// would make the upload fail first.
 #[tokio::test]
-async fn refusal_before_the_body_is_read_reaches_stargate() {
+async fn in_flight_refusal_reaches_stargate_that_polls_late() {
     let stargate = TestStargate::start();
     let client = TunnelClient::new(stargate.config(), Refuser).unwrap();
     let (connection, peer, _) = connect(&stargate, &client, v2_ack()).await;
     let (shutdown, serving) = serve(connection);
 
-    let (send, mut recv) =
-        open_request(&peer.connection, "/big", &[("x-request-id", "req-9")]).await;
-    let mut upload = tokio::spawn(async move {
-        let mut send = send;
-        for _ in 0..64 {
-            send.send_body(Bytes::from(vec![b'x'; 64 * 1024])).await?;
-        }
-        send.finish()
-    });
-    let head = recv.recv_header();
-    tokio::pin!(head);
-    let first = within(async {
-        tokio::select! {
-            biased;
-            uploaded = &mut upload => Err(uploaded),
-            head = &mut head => Ok(head),
-        }
-    })
-    .await;
-    let mut head = first
-        .expect("Stargate reads the refusal head before its upload ends")
-        .unwrap();
-    let status: u16 = head
-        .remove("x-status")
-        .unwrap()
-        .to_str()
-        .unwrap()
-        .parse()
-        .unwrap();
+    for delay_ms in POLL_DELAYS_MS {
+        let (outcome, mut head) = stargate_request_polled_late(
+            &peer.connection,
+            LATE_POLL_BODY_CHUNKS,
+            Duration::from_millis(delay_ms),
+        )
+        .await;
+        assert_refusal_reached(&outcome, delay_ms);
+        let status: u16 = head
+            .remove("x-status")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert_eq!(
+            stargate_retry(status, &head),
+            Some(StargateRetry::AlternateCluster(
+                "upstream_admission_rejected".to_owned()
+            ))
+        );
+    }
+
+    shutdown.cancel();
+    within(serving).await.unwrap();
+}
+
+// D-PXY-06 (SRD PXY-09, MDL-08), D-SG-04 (SRD ING-08, SEL-08): the draining refusal reaches
+// today's Stargate however late it polls its race, and the connection closes only after.
+#[tokio::test]
+async fn draining_refusal_reaches_stargate_that_polls_late() {
+    let stargate = TestStargate::start();
+    let control = gate();
+    let client = TunnelClient::new(stargate.config(), control.gate.clone()).unwrap();
+    let (connection, peer, _) = connect(&stargate, &client, v2_ack()).await;
+    let (shutdown, serving) = serve(connection);
+
+    // An in-flight request keeps the drain open while the refusals are tested.
+    let (mut send, mut in_flight) = open_request(&peer.connection, "/slow", &[]).await;
+    send.finish().unwrap();
+    let mut started = control.started;
+    within(started.recv()).await.unwrap();
+    shutdown.cancel();
+
+    for delay_ms in POLL_DELAYS_MS {
+        let (outcome, mut head) = stargate_request_polled_late(
+            &peer.connection,
+            LATE_POLL_BODY_CHUNKS,
+            Duration::from_millis(delay_ms),
+        )
+        .await;
+        assert_refusal_reached(&outcome, delay_ms);
+        let status: u16 = head
+            .remove("x-status")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert_eq!(status, 503);
+        assert_eq!(
+            stargate_retry(status, &head),
+            Some(StargateRetry::AlternateCluster("draining".to_owned()))
+        );
+    }
+
+    control.release.send(true).unwrap();
+    within(in_flight.recv_header()).await.unwrap();
+    let end = within(serving).await.unwrap();
+    assert!(
+        matches!(
+            end,
+            ConnectionEnd::Shutdown(DrainReport {
+                aborted_streams: 0,
+                refused_streams: 8,
+                connection_lost: false,
+            })
+        ),
+        "{end:?}"
+    );
+}
+
+/// Answers 200 without reading the body, then holds the response open until released.
+#[derive(Clone)]
+struct UnreadOk {
+    started: mpsc::UnboundedSender<()>,
+    release: watch::Receiver<bool>,
+}
+
+impl TunnelHandler for UnreadOk {
+    async fn handle(
+        &self,
+        request: TunnelRequest,
+        response: &mut TunnelResponse,
+    ) -> Result<(), HandlerError> {
+        drop(request);
+        response.send_head(StatusCode::OK, HeaderMap::new()).await?;
+        self.started.send(()).unwrap();
+        self.release.clone().wait_for(|released| *released).await?;
+        response.send_body(Bytes::from_static(b"ok")).await?;
+        Ok(())
+    }
+}
+
+// D-SG-17 (SRD SEC-L2-08), D-PXY-02 (SRD PXY-02): bodies that handlers drop unread hold no
+// flow-control credit. 34 streams each upload 1.5 stream windows while their 2xx responses stay
+// open; without the discard each would pin its whole stream window and together they would fill
+// the connection window (34 x 256 KiB > 8 MiB here, scaled down from 2 MiB and 64 MiB to keep
+// the test light), freezing every stream of the tunnel. Here every upload completes, and a new
+// request still gets through.
+#[tokio::test]
+async fn unread_bodies_do_not_freeze_the_tunnel() {
+    const STREAMS: usize = 34;
+    let stargate = TestStargate::start();
+    let (started, mut started_rx) = mpsc::unbounded_channel();
+    let (release, release_rx) = watch::channel(false);
+    let handler = UnreadOk {
+        started,
+        release: release_rx,
+    };
+    let mut config = stargate.config();
+    config.transport.stream_receive_window = 256 * 1024;
+    config.transport.receive_window = 8 * 1024 * 1024;
+    let client = TunnelClient::new(config, handler).unwrap();
+    let (connection, peer, _) = connect(&stargate, &client, v2_ack()).await;
+    let (shutdown, serving) = serve(connection);
+
+    let mut uploads = tokio::task::JoinSet::new();
+    let mut responses = Vec::new();
+    for _ in 0..STREAMS {
+        let (send, recv) = open_request(&peer.connection, "/v1/embeddings", &[]).await;
+        responses.push(recv);
+        uploads.spawn(async move {
+            let mut send = send;
+            for _ in 0..6 {
+                send.send_body(Bytes::from_static(&UPLOAD_CHUNK)).await?;
+            }
+            send.finish()
+        });
+    }
+    for result in within(uploads.join_all()).await {
+        result.expect("every 384 KiB upload completes while its response is open");
+    }
+    for _ in 0..STREAMS {
+        within(started_rx.recv()).await.unwrap();
+    }
+
+    let (mut send, mut fresh) = open_request(&peer.connection, "/v1/models", &[]).await;
+    send.finish().unwrap();
     assert_eq!(
-        stargate_retries_on_another_pool(status, &head).as_deref(),
-        Some("upstream_admission_rejected")
+        within(fresh.recv_header()).await.unwrap()["x-status"],
+        "200"
+    );
+
+    release.send(true).unwrap();
+    for mut recv in responses {
+        let response = read_response(&mut recv).await;
+        assert_eq!((response.status, response.body), (200, b"ok".to_vec()));
+    }
+    assert_eq!(
+        within(fresh.recv_body()).await.unwrap(),
+        RecvBodyFrame::Body(Bytes::from_static(b"ok"))
+    );
+    shutdown.cancel();
+    within(serving).await.unwrap();
+}
+
+/// Opens `count` streams whose heads stall after the segment table (4 words declared, none
+/// sent). Keep the returned streams: dropping them resets the stalls.
+async fn stalled_heads(connection: &quinn::Connection, count: usize) -> Vec<quinn::SendStream> {
+    let mut stalled = Vec::new();
+    for _ in 0..count {
+        let (mut send, _recv) = within(connection.open_bi()).await.unwrap();
+        send_segment_table(&mut send, 4).await;
+        stalled.push(send);
+    }
+    stalled
+}
+
+// D-SG-17 (SRD SEC-L2-08): at most MAX_CONCURRENT_HEAD_READS heads are decoded at once per
+// connection. With one permit left a valid request is answered at once; with every permit held
+// by a stalled head it waits, unread, until a stalled head times out.
+#[tokio::test]
+async fn head_reads_are_limited_per_connection() {
+    let stargate = TestStargate::start();
+    let mut config = stargate.config();
+    config.request_head_timeout = Duration::from_secs(1);
+    let client = TunnelClient::new(config, Echo).unwrap();
+    let (connection, peer, _) = connect(&stargate, &client, v2_ack()).await;
+    let (shutdown, serving) = serve(connection);
+
+    let stalled = stalled_heads(&peer.connection, MAX_CONCURRENT_HEAD_READS - 1).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let started = Instant::now();
+    assert_eq!(
+        request(&peer.connection, "/one-left", &["a"]).await.status,
+        201
     );
     assert!(
-        within(upload).await.unwrap().is_err(),
-        "the unread 4 MiB body never completes; the stream is stopped after delivery"
+        started.elapsed() < Duration::from_millis(500),
+        "{:?}",
+        started.elapsed()
+    );
+    for send in stalled {
+        within(send.stopped()).await.unwrap();
+    }
+
+    let _stalled = stalled_heads(&peer.connection, MAX_CONCURRENT_HEAD_READS).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let started = Instant::now();
+    assert_eq!(
+        request(&peer.connection, "/none-left", &["b"]).await.status,
+        201
+    );
+    assert!(
+        started.elapsed() >= Duration::from_millis(700),
+        "waited for a permit: {:?}",
+        started.elapsed()
     );
 
     shutdown.cancel();
