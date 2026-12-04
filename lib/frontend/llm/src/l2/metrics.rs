@@ -8,7 +8,7 @@
 //! Registered into the HTTP service's registry when the L2 tunnels start, so a frontend without
 //! L2 exposes none of them (D-PXY-13); the discovery series only with a discovery seed. Labels
 //! are bounded: `event` takes the eleven `RelayStats` fields, the `state` of
-//! `l2_stargate_replicas` the four `MemberState` kinds, the `state` of `l2_tunnels` the eight
+//! `l2_stargate_replicas` the four `MemberState` kinds, the `state` of `l2_tunnels` the ten
 //! tunnel states, `status` the six `DiscoveryStatus` kinds; no series carries a Stargate ID, a
 //! region or a model.
 //!
@@ -51,8 +51,9 @@ pub const RELAY_EVENTS: [&str; 11] = [
 pub const MEMBER_STATES: [&str; 4] = ["joining", "member", "not_member", "unresponsive"];
 
 /// The `state` label values of the tunnels: the `ReplicaStatus` kinds of a running tunnel, then
-/// the other `TunnelState` kinds.
-pub const TUNNEL_STATES: [&str; 8] = [
+/// the other `TunnelState` kinds, then `other` for a state a later pool-link adds
+/// (`TunnelState` is non-exhaustive), so the label set stays bounded.
+pub const TUNNEL_STATES: [&str; 10] = [
     "idle",
     "connecting",
     "connected",
@@ -61,6 +62,8 @@ pub const TUNNEL_STATES: [&str; 8] = [
     "stopping",
     "gone_away",
     "not_dialed",
+    "restarting",
+    "other",
 ];
 
 /// The `status` label values, one per `DiscoveryStatus` kind.
@@ -108,6 +111,8 @@ fn tunnel_label(state: &TunnelState) -> &'static str {
         TunnelState::Stopping => "stopping",
         TunnelState::GoneAway => "gone_away",
         TunnelState::NotDialed { .. } => "not_dialed",
+        TunnelState::Restarting { .. } => "restarting",
+        _ => "other",
     }
 }
 
@@ -291,5 +296,52 @@ impl Collector for RelayMetrics {
             families.extend(discovery.listed.collect());
         }
         families
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    // Every state the pool-link of this build names has its own label, within the bounded set.
+    #[test]
+    fn tunnel_states_map_into_the_bounded_label_set() {
+        let states = [
+            (TunnelState::Running(ReplicaStatus::Idle), "idle"),
+            (
+                TunnelState::Running(ReplicaStatus::Connecting { attempt: 1 }),
+                "connecting",
+            ),
+            (
+                TunnelState::Running(ReplicaStatus::Retrying {
+                    attempt: 1,
+                    retry_in: Duration::from_secs(1),
+                    error: "refused".to_owned(),
+                }),
+                "retrying",
+            ),
+            (TunnelState::Running(ReplicaStatus::Stopped), "stopped"),
+            (TunnelState::Stopping, "stopping"),
+            (TunnelState::GoneAway, "gone_away"),
+            (
+                TunnelState::NotDialed {
+                    reason: "draining".to_owned(),
+                },
+                "not_dialed",
+            ),
+            (
+                TunnelState::Restarting {
+                    restart_in: Duration::from_secs(1),
+                    reason: "panicked".to_owned(),
+                },
+                "restarting",
+            ),
+        ];
+        for (state, label) in states {
+            assert_eq!(tunnel_label(&state), label);
+            assert!(TUNNEL_STATES.contains(&label));
+        }
     }
 }

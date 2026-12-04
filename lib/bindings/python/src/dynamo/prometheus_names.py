@@ -417,7 +417,8 @@ class labels:
     # `member`, `not_member` or `unresponsive`.
     L2_MEMBER_STATE = "state"
     # Label for what an L2 pool proxy does about one Stargate replica's tunnel: `idle`,
-    # `connecting`, `connected`, `retrying`, `stopped`, `stopping`, `gone_away` or `not_dialed`.
+    # `connecting`, `connected`, `retrying`, `stopped`, `stopping`, `gone_away`, `not_dialed`,
+    # `restarting` or `other`.
     L2_TUNNEL_STATE = "state"
     # Label for where an L2 pool proxy's replica-list follower stands: `idle`, `connecting`,
     # `live`, `unavailable`, `refused` or `stopped`.

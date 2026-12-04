@@ -506,13 +506,9 @@ class FrontendConfig(RouterConfigBase, KvRouterConfigBase, AisPerfConfigBase):
                 "L2 needs --l2-pool-config with --l2-discovery-seed or --l2-seed"
             )
         if discovery and single:
-            raise ValueError(
-                "--l2-discovery-seed and --l2-seed are mutually exclusive"
-            )
+            raise ValueError("--l2-discovery-seed and --l2-seed are mutually exclusive")
         if not (discovery or single):
-            raise ValueError(
-                "--l2-pool-config needs --l2-discovery-seed or --l2-seed"
-            )
+            raise ValueError("--l2-pool-config needs --l2-discovery-seed or --l2-seed")
         if discovery and self._l2_set(self.l2_tls_server_name):
             raise ValueError(
                 "--l2-tls-server-name applies to --l2-seed only: each replica of "
