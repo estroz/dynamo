@@ -139,6 +139,8 @@ struct AcceptorState {
     answered: usize,
     /// The most frames that were ever read and not answered yet.
     max_unanswered: usize,
+    /// When the last answer was written.
+    last_answered_at: Option<Instant>,
     /// Until then, frames are held unanswered, as by a Stargate too busy to process them.
     stalled_until: Option<Instant>,
     /// How the stream ended: `Some(true)` finished by the relay, `Some(false)` failed (for
@@ -364,6 +366,7 @@ impl Acceptor {
                         if write_control_frame(&mut send, &ack).await.is_err() {
                             return;
                         }
+                        shared.lock().unwrap().last_answered_at = Some(Instant::now());
                         let received = Received {
                             frame,
                             arrived,
@@ -1295,18 +1298,22 @@ async fn a_stargate_that_stops_answering_is_left() {
     opening(&mut acceptor).await;
 
     let arrived_before = acceptor.stall(Duration::from_secs(60));
-    let stalled_at = Instant::now();
     let end = within(serving).await.unwrap();
     assert!(
         matches!(end, ConnectionEnd::Drained(DrainReport { .. })),
         "{end:?}"
     );
+    // The relay counts from its last ack (or the first frame sent after it), so from no earlier
+    // than the acceptor's last answer; frames it held may have been sent before the stall.
+    let state = acceptor.state();
+    let silent = state.last_answered_at.unwrap().elapsed();
     assert!(
-        stalled_at.elapsed() >= Duration::from_millis(500),
-        "not before the bound: {:?}",
-        stalled_at.elapsed()
+        silent >= Duration::from_millis(500),
+        "not before the bound: {silent:?}"
     );
-    assert!(acceptor.state().arrived - arrived_before <= MAX_UNANSWERED_FRAMES);
+    assert!(state.arrived - arrived_before <= MAX_UNANSWERED_FRAMES);
+    assert!(state.max_unanswered <= MAX_UNANSWERED_FRAMES);
+    drop(state);
     assert_eq!(harness.role.stats().unresponsive, 1);
     assert_eq!(
         harness.role.status(),
@@ -1428,13 +1435,23 @@ async fn a_permanent_hello_refusal_stops_announcing_and_keeps_the_tunnel() {
             break;
         }
     }
+    // Updates and heartbeats sent while the hello was on its way may still come, refused; the
+    // relay's counters show that nothing is sent once the refusal is known.
+    let sent = |stats: RelayStats| (stats.hellos, stats.state_updates, stats.heartbeats);
+    let known = sent(harness.role.stats());
     harness.load.set(MODEL_A, 5, 5);
     harness.role.load_changed();
+    let late = acceptor.collect_for(Duration::from_millis(1_000)).await;
     assert!(
-        acceptor
-            .collect_for(Duration::from_millis(1_000))
-            .await
-            .is_empty(),
+        late.iter().all(|received| {
+            matches!(received.frame, ControlFrame::StateUpdate(_))
+                && received.rejected.as_deref() == Some("not a member: send poolHello first")
+        }),
+        "only state sent before the refusal: {late:?}"
+    );
+    assert_eq!(
+        sent(harness.role.stats()),
+        known,
         "no hello, update or heartbeat after a permanent refusal"
     );
     let response = crate::client::tests::request(&acceptor.peer.connection, "/x", &["x"]).await;

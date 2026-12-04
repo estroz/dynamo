@@ -434,10 +434,6 @@ impl Session {
                     }
                     return End::Closing;
                 }
-                () = sleep_until_or_pending(unresponsive_at) => {
-                    self.set_state(MemberState::Unresponsive);
-                    return End::Unresponsive(self.liveness);
-                }
                 (frame, recv) = &mut read => match frame {
                     Ok(Some(frame)) => {
                         read = read_frame(recv);
@@ -449,6 +445,11 @@ impl Session {
                     Ok(None) => return End::StreamEnded,
                     Err(error) => return End::Failed(format!("reading a control frame: {error}")),
                 },
+                // After the read: an ack already received counts, however late it is handled.
+                () = sleep_until_or_pending(unresponsive_at) => {
+                    self.set_state(MemberState::Unresponsive);
+                    return End::Unresponsive(self.liveness);
+                }
                 Ok(()) = phase.changed() => {
                     phase.mark_unchanged();
                     self.on_phase();
