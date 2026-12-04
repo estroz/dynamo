@@ -59,7 +59,8 @@
 //!   unready while no Stargate counts it a member. Other rejections are counted
 //!   ([`RelayStats`]) and logged, the first few per stream at `warn`.
 //! - SDD 3.3, D-SG-21 (SRD RES-08, DSC-03, SVC-03): on `goAway` the tunnel drains (the client's
-//!   drain: new streams refused, in-flight ones finish) and the stream sends nothing more.
+//!   drain: new streams refused, in-flight ones finish), the stream sends nothing more, and the
+//!   connection's `go_away` signal tells a replica tunnel that follows the list not to redial.
 //! - SDD 3.5, D-PXY-13 (SRD PXY-12, PRC-03): building a role starts nothing; each stream runs in
 //!   the task the client starts for it, and no other task is spawned. No `dynamo` feature is
 //!   needed, so Pylon links it (PXY-12).
@@ -72,7 +73,8 @@
 //! every ack read, re-announce after `not a member`; hello on any change; `tokenRefresh` before
 //! expiry; the replica shutdown sequence; `withdraw` only for a deleted declaration.
 //! Items 1, 2 and 11 are the tunnel client's (dial, handshake v2, incarnation per process), and
-//! item 10 (dial the other replicas after `goAway`) is discovery's (D-DSC-03, a later slice).
+//! item 10 (dial the other replicas after `goAway`) is discovery's (D-DSC-03,
+//! `crate::discovery::TunnelSet`, feature `discovery`).
 //!
 //! # Source in nvcf
 //!
@@ -132,7 +134,7 @@ mod role;
 mod session;
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 pub use declaration::{
     ANNOUNCEMENT_STARGATE_ID_BYTES, DEFAULT_POOL_DRAIN, DeclarationFileError,

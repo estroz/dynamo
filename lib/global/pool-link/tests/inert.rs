@@ -15,11 +15,12 @@
 //! asks (D-PXY-13's flag gating, tested in the frontend, D-TST-02). The policy modules use
 //! `wire`'s plain data types and frame codec only.
 //!
-//! For `client`, `auth` and `control` this file checks the "only when the caller asks" half:
-//! building a `TunnelClient`, a `ReplicaTunnel`, a `TokenProvider` or a `RelayRole` works with no
-//! async runtime at all (so it cannot spawn a task or bind a socket), and their source starts
-//! tasks only at the three sites inside `TunnelConnection::serve` and holds no process-wide lazy
-//! state.
+//! For `client`, `auth`, `control` and `discovery` this file checks the "only when the caller
+//! asks" half: building a `TunnelClient`, a `ReplicaTunnel`, a `TokenProvider`, a `RelayRole`, a
+//! `Discovery` or a `TunnelSet` works with no async runtime at all (so it cannot spawn a task or
+//! bind a socket), and their source starts tasks only at the three sites inside
+//! `TunnelConnection::serve` and the two inside `Discovery::run` and `TunnelSet::run`, and holds
+//! no process-wide lazy state.
 //!
 //! This is a source lint, not a proof: it catches the usual forms (`tokio::spawn`, `std::fs`,
 //! `.await`, `SystemTime::now`, grouped `std::{..}` imports, lazily initialized statics), after
@@ -185,7 +186,7 @@ fn policy_modules_spawn_no_tasks_and_do_no_io() {
 
 /// The tunnel client and token provider: they do I/O, but only from `connect`, `run`, `serve` and
 /// `token`.
-const TRANSPORT_MODULES: [(&str, &str); 13] = [
+const TRANSPORT_MODULES: [(&str, &str); 18] = [
     ("auth", include_str!("../src/auth.rs")),
     ("client", include_str!("../src/client.rs")),
     ("client/config", include_str!("../src/client/config.rs")),
@@ -203,6 +204,21 @@ const TRANSPORT_MODULES: [(&str, &str); 13] = [
     ),
     ("control/role", include_str!("../src/control/role.rs")),
     ("control/session", include_str!("../src/control/session.rs")),
+    // The replica-list follower (feature `discovery`) and its generated client stub.
+    ("discovery", include_str!("../src/discovery.rs")),
+    (
+        "discovery/follow",
+        include_str!("../src/discovery/follow.rs"),
+    ),
+    ("discovery/list", include_str!("../src/discovery/list.rs")),
+    (
+        "discovery/tunnels",
+        include_str!("../src/discovery/tunnels.rs"),
+    ),
+    (
+        "discovery/pb/stargate",
+        include_str!("../src/discovery/pb/stargate.rs"),
+    ),
 ];
 
 /// Tokens that would start work at import or construction time, keep process-wide state, or
@@ -219,10 +235,11 @@ const TRANSPORT_FORBIDDEN: [&str; 9] = [
     "install_default",
 ];
 
-/// The only places the transport modules start tasks, all inside `TunnelConnection::serve`: one
-/// per accepted request stream, one per stream refused during a drain, and one for the
-/// control-stream hook.
-const TRANSPORT_ALLOWED: [(&str, &str); 3] = [
+/// The only places the transport modules start tasks: inside `TunnelConnection::serve`, one per
+/// accepted request stream, one per stream refused during a drain, and one for the control-stream
+/// hook; inside `Discovery::run`, one per followed source (the seed, and the URLs a v1 server
+/// hands out); inside `TunnelSet::run`, one per listed replica's tunnel.
+const TRANSPORT_ALLOWED: [(&str, &str); 5] = [
     ("client/serve", "handlers.spawn(dispatch_stream("),
     (
         "client/serve",
@@ -232,9 +249,15 @@ const TRANSPORT_ALLOWED: [(&str, &str); 3] = [
         "client/serve",
         "Some(tokio::spawn(hook.run(ControlContext {",
     ),
+    ("discovery/follow", "followers.spawn(source);"),
+    (
+        "discovery/tunnels",
+        "let task = tunnels.set.spawn(tunnel.run(run_until));",
+    ),
 ];
 
-// D-PXY-13 (SRD PXY-12, PRC-03): the tunnel client starts tasks only while serving a connection.
+// D-PXY-13 (SRD PXY-12, PRC-03): the tunnel client starts tasks only while serving a connection,
+// and the replica-list follower only while it runs.
 #[test]
 fn transport_modules_spawn_only_while_serving() {
     let mut violations = Vec::new();
@@ -262,7 +285,7 @@ fn transport_modules_spawn_only_while_serving() {
     }
     assert!(
         violations.is_empty(),
-        "the tunnel client may start tasks only in TunnelConnection::serve (D-PXY-13):\n{}",
+        "the transport modules may start tasks only while serving or running (D-PXY-13):\n{}",
         violations.join("\n")
     );
 }
@@ -341,5 +364,29 @@ mod construction {
         assert_eq!(role.phase(), RolePhase::Serving);
         assert_eq!(role.stats().sessions, 0);
         assert!(connected.ids().is_empty());
+    }
+
+    // D-PXY-13 (SRD PXY-12, PRC-03): building the replica-list follower and the tunnel set it
+    // drives opens and starts nothing: no stream to the seed, no tunnel.
+    #[cfg(feature = "discovery")]
+    #[test]
+    fn discovery_construction_needs_no_runtime() {
+        use dynamo_pool_link::discovery::{Discovery, DiscoveryConfig, DiscoveryStatus, TunnelSet};
+
+        assert!(tokio::runtime::Handle::try_current().is_err());
+        let mut config = DiscoveryConfig::new("https://stargate.l2.example:443");
+        config.token = Some(TokenProvider::File("/nonexistent/pool-token".into()));
+        let discovery = Discovery::new(config).unwrap();
+        let client = TunnelClient::new(
+            TunnelClientConfig::new("pod-uid", TlsTrust::InsecureSkipVerify),
+            NoResponse,
+        )
+        .unwrap();
+        let tunnels = TunnelSet::new(client, discovery.subscribe());
+        assert_eq!(discovery.status(), DiscoveryStatus::Idle);
+        assert!(discovery.list().is_empty());
+        assert!(tunnels.status().is_empty());
+        drop(tunnels);
+        drop(discovery);
     }
 }

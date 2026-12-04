@@ -1,0 +1,463 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+//! One tunnel per listed Stargate replica (SDD 3.7, D-DSC-03, D-DSC-04; SDD 3.3, D-SG-21; SDD
+//! 3.5, D-PXY-01).
+//!
+//! New: Pylon registered over gRPC with each Stargate its watch listed and followed the tunnel
+//! target the registration ack named (`pylon-lib/src/registration/discovery.rs`,
+//! `reverse_tunnel.rs`); an L2 pool proxy dials every listed replica directly, at its
+//! `ingress_address` with SNI `sni_name`.
+
+use std::collections::{BTreeMap, HashMap};
+use std::fmt;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
+
+use tokio::sync::watch;
+use tokio::task::JoinSet;
+use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
+use tracing::{info, warn};
+
+use crate::client::{ReplicaEnd, ReplicaStatus, ReplicaTarget, TunnelClient, TunnelHandler};
+use crate::discovery::follow::ReplicaListWatch;
+use crate::discovery::list::{Replica, ReplicaKey, ReplicaList, ReplicaState};
+
+/// Default time a replica that sent `goAway` is not redialed while the list still shows it
+/// serving (see [`TunnelSet::with_go_away_hold`]).
+pub const DEFAULT_GO_AWAY_HOLD: Duration = Duration::from_secs(30);
+
+/// What the [`TunnelSet`] does about one listed replica.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TunnelState {
+    /// A tunnel runs; its own status (connected, or retrying with backoff).
+    Running(ReplicaStatus),
+    /// The tunnel drains: the replica left the list, turned `DRAINING`, or its address
+    /// changed (then it is dialed again at the new address once the drain is done).
+    Stopping,
+    /// Stargate sent `goAway` (D-SG-21): the replica is not dialed again until the list shows it
+    /// draining and then serving again, or leaves and comes back, or the hold passes with the
+    /// list still showing it serving.
+    GoneAway,
+    /// Listed but not dialed: `DRAINING`, or no address to dial.
+    NotDialed {
+        /// Why.
+        reason: String,
+    },
+}
+
+#[derive(Debug)]
+enum Phase {
+    /// Nothing runs; the next reconciliation decides.
+    Idle,
+    NotDialed(String),
+    Running {
+        generation: u64,
+        target: ReplicaTarget,
+        stop: CancellationToken,
+        status: watch::Receiver<ReplicaStatus>,
+    },
+    Stopping {
+        generation: u64,
+    },
+    GoneAway {
+        until: Instant,
+        seen_draining: bool,
+    },
+}
+
+/// The running tunnels' tasks, with the replica and generation each one serves.
+#[derive(Default)]
+struct Tunnels {
+    set: JoinSet<ReplicaEnd>,
+    running: HashMap<tokio::task::Id, (ReplicaKey, u64)>,
+}
+
+impl Tunnels {
+    fn is_empty(&self) -> bool {
+        self.set.is_empty()
+    }
+
+    /// The next tunnel whose `run` returned. One that panicked counts as stopped.
+    async fn join_next(&mut self) -> Option<(ReplicaKey, u64, ReplicaEnd)> {
+        loop {
+            let (id, end) = match self.set.join_next_with_id().await? {
+                Ok((id, end)) => (id, end),
+                Err(error) => {
+                    warn!(%error, "a replica tunnel task failed");
+                    (error.id(), ReplicaEnd::Shutdown)
+                }
+            };
+            if let Some((key, generation)) = self.running.remove(&id) {
+                return Some((key, generation, end));
+            }
+        }
+    }
+}
+
+/// What a reconciliation does with one slot.
+enum Action {
+    Keep,
+    Stopped(u64),
+    SeenDraining,
+    Decide,
+}
+
+#[derive(Debug)]
+struct Slot {
+    replica: Replica,
+    phase: Phase,
+}
+
+// D-DSC-03 (SRD PRL-05, RES-07): dial every listed replica, drop removed ones.
+/// One [`crate::client::ReplicaTunnel`] per listed replica that is not `DRAINING`, kept in step
+/// with a [`crate::discovery::Discovery`] list.
+///
+/// Every tunnel comes from one [`TunnelClient`], so all of them share its token provider, its
+/// control-stream hook (the relay role) and its `ConnectedStargates` registry: each control
+/// stream announces every Stargate replica the proxy is connected to (D-DSC-05).
+///
+/// Building it starts nothing (D-PXY-13); [`Self::run`] does the work. Cheap to clone; clones
+/// share the status.
+pub struct TunnelSet<H> {
+    client: TunnelClient<H>,
+    list: ReplicaListWatch,
+    go_away_hold: Duration,
+    slots: Arc<Mutex<BTreeMap<ReplicaKey, Slot>>>,
+}
+
+impl<H> Clone for TunnelSet<H> {
+    fn clone(&self) -> Self {
+        Self {
+            client: self.client.clone(),
+            list: self.list.clone(),
+            go_away_hold: self.go_away_hold,
+            slots: self.slots.clone(),
+        }
+    }
+}
+
+impl<H> fmt::Debug for TunnelSet<H> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TunnelSet")
+            .field("go_away_hold", &self.go_away_hold)
+            .field("replicas", &self.lock().len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl<H> TunnelSet<H> {
+    fn lock(&self) -> MutexGuard<'_, BTreeMap<ReplicaKey, Slot>> {
+        self.slots
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// What is done about each listed replica, and about replicas that left the list and are
+    /// still draining.
+    pub fn status(&self) -> BTreeMap<ReplicaKey, TunnelState> {
+        self.lock()
+            .iter()
+            .filter_map(|(key, slot)| {
+                let state = match &slot.phase {
+                    Phase::Idle => return None,
+                    Phase::NotDialed(reason) => TunnelState::NotDialed {
+                        reason: reason.clone(),
+                    },
+                    Phase::Running { status, .. } => TunnelState::Running(status.borrow().clone()),
+                    Phase::Stopping { .. } => TunnelState::Stopping,
+                    Phase::GoneAway { .. } => TunnelState::GoneAway,
+                };
+                Some((key.clone(), state))
+            })
+            .collect()
+    }
+}
+
+impl<H: TunnelHandler> TunnelSet<H> {
+    /// Tunnels from `client` to the replicas `list` holds.
+    pub fn new(client: TunnelClient<H>, list: ReplicaListWatch) -> Self {
+        Self {
+            client,
+            list,
+            go_away_hold: DEFAULT_GO_AWAY_HOLD,
+            slots: Arc::new(Mutex::new(BTreeMap::new())),
+        }
+    }
+
+    // D-SG-21 (SRD RES-08, DSC-03): after goAway the list decides, within a bound.
+    /// How long a replica that sent `goAway` stays undialed while the list still shows it
+    /// serving (default 30 s). Stargate marks itself `DRAINING` in the list before it sends
+    /// `goAway`, but the list reaches the pool through the seed later than `goAway` does; the
+    /// hold covers that gap and is cut short by what the list shows.
+    pub fn with_go_away_hold(mut self, hold: Duration) -> Self {
+        self.go_away_hold = hold;
+        self
+    }
+
+    // D-DSC-03 (SRD PRL-05, RES-07), D-DSC-04 (SRD DSC-09, RES-03): follow the list until
+    // shutdown; a list that stops changing changes nothing.
+    /// Keeps one tunnel per dialable listed replica until `shutdown` is cancelled, then drains
+    /// every tunnel and returns once all have ended.
+    ///
+    /// - A replica that appears in the list (in any state but `DRAINING`, `WARMING` included)
+    ///   is dialed at once, at its `ingress_address` with SNI `sni_name`; an unreachable one is
+    ///   retried with the client's jittered backoff (D-PXY-01).
+    /// - A replica that leaves the list, or turns `DRAINING`, has its tunnel drained: no new
+    ///   request streams, in-flight ones finish, then the control stream ends.
+    /// - A replica whose address changes is drained, then dialed at the new address.
+    /// - After `goAway` the tunnel is not redialed: see [`TunnelState::GoneAway`].
+    /// - The list's outages change nothing: tunnels follow its contents only (D-DSC-04).
+    ///
+    /// When a replica's tunnel ends for good, the control hook forgets it
+    /// ([`crate::client::ControlStreamHook::forget`]), so the relay's status keeps no entry for a
+    /// replica that is gone.
+    pub async fn run(&self, shutdown: CancellationToken) {
+        let mut list = self.list.clone();
+        list.mark_changed();
+        let mut tunnels = Tunnels::default();
+        let mut generation = 0u64;
+        let mut list_open = true;
+        let mut current = ReplicaList::default();
+        loop {
+            if list_open {
+                current = list.borrow_and_update();
+            }
+            let next_release = self.reconcile(&current, &mut tunnels, &mut generation, &shutdown);
+            tokio::select! {
+                biased;
+                () = shutdown.cancelled() => break,
+                Some((key, ended, end)) = tunnels.join_next(), if !tunnels.is_empty() => {
+                    self.on_end(&key, ended, end, &current);
+                }
+                changed = list.changed(), if list_open => {
+                    if changed.is_none() {
+                        // The follower is gone: keep the tunnels as they are (D-DSC-04).
+                        list_open = false;
+                    }
+                }
+                () = sleep_until_or_pending(next_release) => {}
+            }
+        }
+        // Every tunnel's stop token is a child of `shutdown`: they all drain now.
+        while let Some((key, ended_generation, end)) = tunnels.join_next().await {
+            self.on_end(&key, ended_generation, end, &ReplicaList::default());
+        }
+        self.lock().clear();
+    }
+
+    /// Brings the tunnels in line with `list`; returns when the next `goAway` hold ends.
+    fn reconcile(
+        &self,
+        list: &ReplicaList,
+        tunnels: &mut Tunnels,
+        generation: &mut u64,
+        shutdown: &CancellationToken,
+    ) -> Option<Instant> {
+        let now = Instant::now();
+        let mut slots = self.lock();
+        // D-DSC-01 (SRD DSC-01): one tunnel per replica ID; a replica already served keeps it.
+        let mut owners: BTreeMap<String, ReplicaKey> = BTreeMap::new();
+        for (key, slot) in slots.iter() {
+            if matches!(
+                slot.phase,
+                Phase::Running { .. } | Phase::Stopping { .. } | Phase::GoneAway { .. }
+            ) {
+                owners.entry(key.id.clone()).or_insert_with(|| key.clone());
+            }
+        }
+        for replica in list.replicas() {
+            let slot = slots.entry(replica.key.clone()).or_insert_with(|| Slot {
+                replica: replica.clone(),
+                phase: Phase::Idle,
+            });
+            slot.replica = replica.clone();
+            let wanted = replica.state.accepts_tunnels();
+            let target = replica.target();
+            let action = match &slot.phase {
+                Phase::Idle | Phase::NotDialed(_) => Action::Decide,
+                Phase::Running {
+                    target: running,
+                    stop,
+                    generation,
+                    ..
+                } => {
+                    if wanted && target.as_ref() == Some(running) {
+                        Action::Keep
+                    } else {
+                        stop.cancel();
+                        Action::Stopped(*generation)
+                    }
+                }
+                Phase::Stopping { .. } => Action::Keep,
+                Phase::GoneAway {
+                    until,
+                    seen_draining,
+                } => {
+                    if !wanted {
+                        Action::SeenDraining
+                    } else if !*seen_draining && now < *until {
+                        Action::Keep
+                    } else {
+                        Action::Decide
+                    }
+                }
+            };
+            match action {
+                Action::Keep => continue,
+                Action::Stopped(generation) => {
+                    info!(
+                        replica = %replica.key,
+                        state = ?replica.state,
+                        "draining the tunnel to a Stargate replica that is draining or moved"
+                    );
+                    slot.phase = Phase::Stopping { generation };
+                    continue;
+                }
+                Action::SeenDraining => {
+                    if let Phase::GoneAway { seen_draining, .. } = &mut slot.phase {
+                        *seen_draining = true;
+                    }
+                    continue;
+                }
+                Action::Decide => {}
+            }
+            let owner = owners
+                .get(&replica.key.id)
+                .filter(|owner| **owner != replica.key);
+            slot.phase = match (wanted, target, owner) {
+                (false, _, _) => Phase::NotDialed("the replica is draining".to_owned()),
+                (true, None, _) => {
+                    Phase::NotDialed("the list gives no ingress address for it".to_owned())
+                }
+                (true, Some(_), Some(owner)) => {
+                    let reason = format!(
+                        "its ID is also listed for region {:?}, whose replica is dialed; replica \
+                         IDs must be unique across the environment",
+                        owner.region
+                    );
+                    if !matches!(&slot.phase, Phase::NotDialed(was) if *was == reason) {
+                        warn!(
+                            replica = %replica.key,
+                            %reason,
+                            "not dialing a listed Stargate replica"
+                        );
+                    }
+                    Phase::NotDialed(reason)
+                }
+                (true, Some(target), None) => {
+                    owners.insert(replica.key.id.clone(), replica.key.clone());
+                    self.start(replica, target, tunnels, generation, shutdown)
+                }
+            };
+        }
+        slots.retain(|key, slot| {
+            if list.get(key).is_some() {
+                return true;
+            }
+            match &slot.phase {
+                Phase::Running {
+                    stop, generation, ..
+                } => {
+                    info!(
+                        replica = %key,
+                        "draining the tunnel to a Stargate replica that left the list"
+                    );
+                    stop.cancel();
+                    slot.phase = Phase::Stopping {
+                        generation: *generation,
+                    };
+                    true
+                }
+                Phase::Stopping { .. } => true,
+                Phase::Idle | Phase::NotDialed(_) | Phase::GoneAway { .. } => false,
+            }
+        });
+        slots
+            .values()
+            .filter_map(|slot| match slot.phase {
+                Phase::GoneAway {
+                    until,
+                    seen_draining: false,
+                } => Some(until),
+                _ => None,
+            })
+            .min()
+    }
+
+    fn start(
+        &self,
+        replica: &Replica,
+        target: ReplicaTarget,
+        tunnels: &mut Tunnels,
+        generation: &mut u64,
+        shutdown: &CancellationToken,
+    ) -> Phase {
+        let (tunnel, status) = match self.client.replica(target.clone()) {
+            Ok(created) => created,
+            Err(error) => {
+                warn!(replica = %replica.key, %error, "cannot dial a listed Stargate replica");
+                return Phase::NotDialed(error.to_string());
+            }
+        };
+        *generation += 1;
+        let key = replica.key.clone();
+        let this_generation = *generation;
+        let stop = shutdown.child_token();
+        let tunnel = tunnel.stop_after_go_away();
+        let run_until = stop.clone();
+        info!(
+            replica = %key,
+            state = ?replica.state,
+            dial_addr = %target.dial_addr,
+            server_name = %target.server_name,
+            "dialing a listed Stargate replica"
+        );
+        let task = tunnels.set.spawn(tunnel.run(run_until));
+        tunnels.running.insert(task.id(), (key, this_generation));
+        Phase::Running {
+            generation: this_generation,
+            target,
+            stop,
+            status,
+        }
+    }
+
+    /// A tunnel's `run` returned.
+    fn on_end(&self, key: &ReplicaKey, ended: u64, end: ReplicaEnd, list: &ReplicaList) {
+        let mut slots = self.lock();
+        let Some(slot) = slots.get_mut(key) else {
+            return;
+        };
+        let current = match slot.phase {
+            Phase::Running { generation, .. } | Phase::Stopping { generation } => generation,
+            _ => return,
+        };
+        if current != ended {
+            return;
+        }
+        let gone_away = end == ReplicaEnd::GoneAway && matches!(slot.phase, Phase::Running { .. });
+        slot.phase = if gone_away {
+            info!(
+                replica = %key,
+                "Stargate replica went away; the replica list decides when to dial it again"
+            );
+            Phase::GoneAway {
+                until: Instant::now() + self.go_away_hold,
+                seen_draining: list
+                    .get(key)
+                    .is_some_and(|replica| replica.state == ReplicaState::Draining),
+            }
+        } else {
+            Phase::Idle
+        };
+    }
+}
+
+async fn sleep_until_or_pending(at: Option<Instant>) {
+    match at {
+        Some(at) => tokio::time::sleep_until(at).await,
+        None => std::future::pending().await,
+    }
+}

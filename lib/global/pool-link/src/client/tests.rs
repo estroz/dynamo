@@ -48,11 +48,21 @@ pub(crate) struct TestStargate {
 }
 
 impl TestStargate {
+    /// A listener with the shared test certificate: one trust root verifies every
+    /// `TestStargate` (the discovery tests dial several from one client).
     pub(crate) fn start() -> Self {
-        let certified = rcgen::generate_simple_self_signed(vec![SERVER_NAME.to_owned()]).unwrap();
-        let cert = certified.cert.der().clone();
-        let key =
-            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(certified.key_pair.serialize_der()));
+        static CERTIFICATE: std::sync::OnceLock<(CertificateDer<'static>, Vec<u8>)> =
+            std::sync::OnceLock::new();
+        let (cert, key) = CERTIFICATE.get_or_init(|| {
+            let certified =
+                rcgen::generate_simple_self_signed(vec![SERVER_NAME.to_owned()]).unwrap();
+            (
+                certified.cert.der().clone(),
+                certified.key_pair.serialize_der(),
+            )
+        });
+        let cert = cert.clone();
+        let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.clone()));
         let tls = rustls::ServerConfig::builder_with_provider(Arc::new(
             rustls::crypto::ring::default_provider(),
         ))
@@ -218,18 +228,20 @@ async fn assert_reset(recv: &mut wire::RecvStream) {
     }
 }
 
-/// Where today's Stargate retries a request after a pool's response head.
+/// Where Stargate retries a request after a pool's response head.
 #[derive(Debug, PartialEq, Eq)]
 enum StargateRetry {
-    /// `UpstreamRetry::AlternateCluster`: another cluster; the refusing replica's whole cluster is
-    /// excluded (`http_proxy/run.rs`).
+    /// `UpstreamRetry::AlternateCluster`: another cluster (pool); the refusing one is excluded
+    /// (`http_proxy/run.rs`).
     AlternateCluster(String),
-    /// `UpstreamRetry::AlternateBackend`: another backend of the same cluster.
+    /// `UpstreamRetry::AlternateBackend`: a sibling backend (replica) of the same cluster (pool)
+    /// first; another cluster only when none is left.
     AlternateBackend(String),
 }
 
-/// Today's Stargate decision on a pool's response head, with retry budget left and a replayable
-/// body: nvcf `stargate/src/http_proxy/retry.rs` `decide_upstream_response_retry` and
+/// Stargate's decision on a pool's response head, with retry budget left and a replayable
+/// body: nvcf `stargate/src/http_proxy/retry.rs` `decide_upstream_response_retry` (with
+/// `retries_same_pool_first`) and
 /// `should_retry_upstream_response` under the default `require_pylon_retry_signal`, with
 /// `header_str` and `retry_reason_from_headers` read as there. `None` when Stargate does not
 /// retry.
@@ -247,15 +259,17 @@ fn stargate_retry(status: u16, headers: &HeaderMap) -> Option<StargateRetry> {
         .map(str::trim)
         .filter(|reason| !reason.is_empty())
         .unwrap_or("retryable_upstream_response");
-    Some(if reason == "queue_estimate_mismatch" {
-        StargateRetry::AlternateBackend(reason.to_owned())
-    } else {
-        StargateRetry::AlternateCluster(reason.to_owned())
-    })
+    Some(
+        if matches!(reason, "queue_estimate_mismatch" | "draining") {
+            StargateRetry::AlternateBackend(reason.to_owned())
+        } else {
+            StargateRetry::AlternateCluster(reason.to_owned())
+        },
+    )
 }
 
-/// Asserts that `response` is the draining refusal and that today's Stargate retries it, on another
-/// cluster (this becomes a same-cluster sibling retry once Stargate maps `draining` that way).
+/// Asserts that `response` is the draining refusal and that Stargate retries it on a sibling
+/// replica of the same pool first.
 fn assert_draining_refusal(response: &TestResponse, request_id: &str) {
     assert_eq!(response.status, 503);
     let headers = &response.headers;
@@ -267,7 +281,7 @@ fn assert_draining_refusal(response: &TestResponse, request_id: &str) {
     assert_eq!(headers["x-request-id"], request_id);
     assert_eq!(
         stargate_retry(response.status, headers),
-        Some(StargateRetry::AlternateCluster("draining".to_owned()))
+        Some(StargateRetry::AlternateBackend("draining".to_owned()))
     );
     let signal = crate::refusal::RefusalSignal::parse(StatusCode::SERVICE_UNAVAILABLE, headers);
     assert!(signal.retryable);
@@ -676,7 +690,7 @@ async fn reconnects_after_stargate_drops_the_connection() {
 
 // D-PXY-06 (SRD PXY-09, MDL-08), D-SG-04 (SRD ING-08, SEL-08): on shutdown the in-flight request
 // finishes; a stream opened meanwhile is answered at once with the retryable `draining` refusal,
-// which today's Stargate retries on another pool; then the connection closes.
+// which Stargate retries on a sibling replica of the same pool first; then the connection closes.
 #[tokio::test]
 async fn shutdown_refuses_new_streams_and_finishes_in_flight_ones() {
     let stargate = TestStargate::start();
@@ -1318,7 +1332,7 @@ async fn in_flight_refusal_reaches_stargate_that_polls_late() {
 }
 
 // D-PXY-06 (SRD PXY-09, MDL-08), D-SG-04 (SRD ING-08, SEL-08): the draining refusal reaches
-// today's Stargate however late it polls its race, and the connection closes only after.
+// Stargate however late it polls its race, and the connection closes only after.
 #[tokio::test]
 async fn draining_refusal_reaches_stargate_that_polls_late() {
     let stargate = TestStargate::start();
@@ -1352,7 +1366,7 @@ async fn draining_refusal_reaches_stargate_that_polls_late() {
         assert_eq!(status, 503);
         assert_eq!(
             stargate_retry(status, &head),
-            Some(StargateRetry::AlternateCluster("draining".to_owned()))
+            Some(StargateRetry::AlternateBackend("draining".to_owned()))
         );
     }
 

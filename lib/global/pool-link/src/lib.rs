@@ -22,6 +22,7 @@
 //! | [`refusal`] | D-API-10 | Error codes, refusal headers and the OpenAI error body |
 //! | [`state`] | D-PRL-08 | `PoolShare`, the one pool state type, and its conversions |
 //! | [`conversation_key`] | D-SG-11, D-SG-31 | Conversation key spec `ck1`, reference implementation, golden vectors |
+//! | `discovery` (feature `discovery`) | D-DSC-02..06, D-DEP-07 | WatchStargates v2 follower and one tunnel per listed Stargate replica |
 //!
 //! The relay role ([`control::RelayRole`]) plugs into the tunnel client as its control-stream
 //! hook ([`client::ControlStreamHook`]).
@@ -34,6 +35,8 @@ pub mod auth;
 pub mod client;
 pub mod control;
 pub mod conversation_key;
+#[cfg(feature = "discovery")]
+pub mod discovery;
 pub mod headers;
 pub mod names;
 pub mod refusal;
