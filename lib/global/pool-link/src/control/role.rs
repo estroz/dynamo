@@ -299,6 +299,18 @@ impl Shared {
         });
     }
 
+    /// Removes `stargate_id`'s entry unless a control stream that is still running owns it (a
+    /// newer tunnel to the same replica).
+    pub(crate) fn forget_status(&self, stargate_id: &str) {
+        let sessions = self.sessions.borrow();
+        self.status.send_if_modified(|status| {
+            let running = status
+                .get(stargate_id)
+                .is_some_and(|(owner, _)| sessions.contains_key(owner));
+            !running && status.remove(stargate_id).is_some()
+        });
+    }
+
     /// Updates `stargate_id`'s state only if session `id` still owns the entry (a newer session to
     /// the same Stargate replica may have taken it over); `None` removes it.
     pub(crate) fn end_status(&self, id: u64, stargate_id: &str, state: Option<MemberState>) {
@@ -480,11 +492,15 @@ impl RelayRole {
     /// What each Stargate replica this replica has a control stream with makes of it, keyed by
     /// Stargate ID (the handshake ack's `stargateId`, else the replica's server name). An entry
     /// appears when a stream opens, follows its acks, and goes when the stream ends gracefully.
-    /// It stays, until a new stream to that replica opens, after an abnormal end (`NotMember`
-    /// with the reason, or `Unresponsive`) and after a permanent refusal (`NotMember` with
-    /// Stargate's reason, even when Stargate then closed the tunnel for want of an accepted
-    /// hello). A replica that is a `Member` of no Stargate replica receives no requests: keep it
-    /// unready.
+    /// It stays after an abnormal end (`NotMember` with the reason, or `Unresponsive`) and
+    /// after a permanent refusal (`NotMember` with Stargate's reason, even when Stargate then
+    /// closed the tunnel for want of an accepted hello), until a new stream to that replica
+    /// opens or the tunnel to it ends for good (its `ReplicaTunnel::run` returns, for example
+    /// when discovery drops the replica; [`ControlStreamHook::forget`]).
+    ///
+    /// Readiness rule (D-PXY-05): ready while at least one entry is `Member`. A replica that is a
+    /// `Member` of no Stargate replica receives no requests. Do not require every entry to be
+    /// `Member`: Stargate replicas restart, drain and refuse independently.
     pub fn status(&self) -> BTreeMap<String, MemberState> {
         status_view(&self.shared.status.borrow())
     }
@@ -583,5 +599,10 @@ impl RelayStatusWatch {
 impl ControlStreamHook for RelayRole {
     fn run(&self, control: ControlContext) -> Pin<Box<dyn Future<Output = ()> + Send + 'static>> {
         Box::pin(run_session(self.shared.clone(), control))
+    }
+
+    // D-PXY-05 (SRD PXY-08): a status entry lives no longer than the tunnel to its replica.
+    fn forget(&self, stargate_id: &str) {
+        self.shared.forget_status(stargate_id);
     }
 }

@@ -141,8 +141,9 @@ impl<H: TunnelHandler> TunnelClient<H> {
     /// [`ReplicaTunnel::run`] is called, plus a receiver of its [`ReplicaStatus`] (initially
     /// [`ReplicaStatus::Idle`]). Does nothing until `run`.
     ///
-    /// Following the full discovered set of replicas (dialing new ones, dropping removed ones) is
-    /// D-DSC-03, a later slice; it would hold one `ReplicaTunnel` per listed replica.
+    /// Following the full discovered set of replicas (dialing new ones, dropping removed ones,
+    /// D-DSC-03) is `crate::discovery::TunnelSet` (feature `discovery`), which holds one
+    /// `ReplicaTunnel` per listed replica.
     ///
     /// Fails when `target` is malformed ([`ReplicaTarget::validate`]), so a configuration error
     /// is reported here instead of being retried forever.

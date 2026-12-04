@@ -178,7 +178,9 @@ pub use handler::{
     TunnelHandler, TunnelRequest, TunnelResponse,
 };
 pub use registry::{ConnectedGuard, ConnectedStargates, ConnectedStargatesWatch};
-pub use replica::{ReplicaStatus, ReplicaTunnel};
+#[cfg(feature = "discovery")]
+pub(crate) use replica::Backoff;
+pub use replica::{ReplicaEnd, ReplicaStatus, ReplicaTunnel};
 pub(crate) use replica::{jittered_delay, random_unit};
 pub use serve::{
     ConnectionEnd, ControlContext, ControlStreamHook, DRAINING_RETRY_AFTER_MS, DrainReport,

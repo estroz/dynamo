@@ -724,6 +724,7 @@ impl Session {
                     report.draining_reported = true;
                     report.withdraw_reported = true;
                 });
+                self.ctx.go_away.cancel();
                 self.ctx.drain.cancel();
             }
             other => {
