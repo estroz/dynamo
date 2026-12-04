@@ -20,7 +20,9 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
-use crate::client::{ReplicaEnd, ReplicaStatus, ReplicaTarget, TunnelClient, TunnelHandler};
+use crate::client::{
+    Backoff, ReplicaEnd, ReplicaStatus, ReplicaTarget, TunnelClient, TunnelHandler,
+};
 use crate::discovery::follow::ReplicaListWatch;
 use crate::discovery::list::{Replica, ReplicaKey, ReplicaList, ReplicaState};
 
@@ -29,7 +31,10 @@ use crate::discovery::list::{Replica, ReplicaKey, ReplicaList, ReplicaState};
 pub const DEFAULT_GO_AWAY_HOLD: Duration = Duration::from_secs(30);
 
 /// What the [`TunnelSet`] does about one listed replica.
+///
+/// Non-exhaustive: later states are additive.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum TunnelState {
     /// A tunnel runs; its own status (connected, or retrying with backoff).
     Running(ReplicaStatus),
@@ -45,6 +50,14 @@ pub enum TunnelState {
         /// Why.
         reason: String,
     },
+    /// The replica's tunnel ended abnormally (its task panicked, or it returned while the
+    /// replica was still wanted); it is started again after a backoff.
+    Restarting {
+        /// Time left before the restart.
+        restart_in: Duration,
+        /// Why the tunnel ended (the panic message, for a panic).
+        reason: String,
+    },
 }
 
 #[derive(Debug)]
@@ -57,6 +70,8 @@ enum Phase {
         target: ReplicaTarget,
         stop: CancellationToken,
         status: watch::Receiver<ReplicaStatus>,
+        /// When the tunnel task started, for the restart backoff's reset.
+        started: Instant,
     },
     Stopping {
         generation: u64,
@@ -65,6 +80,19 @@ enum Phase {
         until: Instant,
         seen_draining: bool,
     },
+    Restarting {
+        until: Instant,
+        reason: String,
+    },
+}
+
+/// How a tunnel task ended.
+#[derive(Debug)]
+enum TunnelEnd {
+    /// `ReplicaTunnel::run` returned.
+    Returned(ReplicaEnd),
+    /// The task panicked, with the panic message.
+    Panicked(String),
 }
 
 /// The running tunnels' tasks, with the replica and generation each one serves.
@@ -79,14 +107,19 @@ impl Tunnels {
         self.set.is_empty()
     }
 
-    /// The next tunnel whose `run` returned. One that panicked counts as stopped.
-    async fn join_next(&mut self) -> Option<(ReplicaKey, u64, ReplicaEnd)> {
+    /// The next tunnel task that ended, and how.
+    async fn join_next(&mut self) -> Option<(ReplicaKey, u64, TunnelEnd)> {
         loop {
             let (id, end) = match self.set.join_next_with_id().await? {
-                Ok((id, end)) => (id, end),
+                Ok((id, end)) => (id, TunnelEnd::Returned(end)),
                 Err(error) => {
-                    warn!(%error, "a replica tunnel task failed");
-                    (error.id(), ReplicaEnd::Shutdown)
+                    let id = error.id();
+                    let end = match error.try_into_panic() {
+                        Ok(payload) => TunnelEnd::Panicked(panic_message(payload.as_ref())),
+                        // Cancelled: only when the set itself is dropped.
+                        Err(_) => TunnelEnd::Returned(ReplicaEnd::Shutdown),
+                    };
+                    (id, end)
                 }
             };
             if let Some((key, generation)) = self.running.remove(&id) {
@@ -94,6 +127,15 @@ impl Tunnels {
             }
         }
     }
+}
+
+/// The message of a panic payload (`panic!` with a literal or a formatted message).
+fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
+    payload
+        .downcast_ref::<&str>()
+        .map(|message| (*message).to_owned())
+        .or_else(|| payload.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "a panic without a message".to_owned())
 }
 
 /// What a reconciliation does with one slot.
@@ -108,6 +150,8 @@ enum Action {
 struct Slot {
     replica: Replica,
     phase: Phase,
+    /// Restarts after abnormal ends: the client's backoff schedule, per replica.
+    restarts: Backoff,
 }
 
 // D-DSC-03 (SRD PRL-05, RES-07): dial every listed replica, drop removed ones.
@@ -168,6 +212,10 @@ impl<H> TunnelSet<H> {
                     Phase::Running { status, .. } => TunnelState::Running(status.borrow().clone()),
                     Phase::Stopping { .. } => TunnelState::Stopping,
                     Phase::GoneAway { .. } => TunnelState::GoneAway,
+                    Phase::Restarting { until, reason } => TunnelState::Restarting {
+                        restart_in: until.saturating_duration_since(Instant::now()),
+                        reason: reason.clone(),
+                    },
                 };
                 Some((key.clone(), state))
             })
@@ -208,6 +256,12 @@ impl<H: TunnelHandler> TunnelSet<H> {
     ///   request streams, in-flight ones finish, then the control stream ends.
     /// - A replica whose address changes is drained, then dialed at the new address.
     /// - After `goAway` the tunnel is not redialed: see [`TunnelState::GoneAway`].
+    /// - A tunnel that ends abnormally while its replica is still wanted (its task panicked, or
+    ///   its `run` returned without being stopped) is started again after a per-replica backoff
+    ///   ([`TunnelState::Restarting`]): the client's [`crate::client::BackoffConfig`], jittered,
+    ///   from `initial` (1 s) doubling to `max` (30 s), reset once a tunnel ran for
+    ///   `reset_after` (60 s). So a fault that ends every tunnel at once is not redialed in a
+    ///   tight loop. Each restart is logged once at `warn` with the reason (the panic message).
     /// - The list's outages change nothing: tunnels follow its contents only (D-DSC-04).
     ///
     /// When a replica's tunnel ends for good, the control hook forgets it
@@ -229,7 +283,7 @@ impl<H: TunnelHandler> TunnelSet<H> {
                 biased;
                 () = shutdown.cancelled() => break,
                 Some((key, ended, end)) = tunnels.join_next(), if !tunnels.is_empty() => {
-                    self.on_end(&key, ended, end, &current);
+                    self.on_end(&key, ended, end, &current, shutdown.is_cancelled());
                 }
                 changed = list.changed(), if list_open => {
                     if changed.is_none() {
@@ -242,12 +296,13 @@ impl<H: TunnelHandler> TunnelSet<H> {
         }
         // Every tunnel's stop token is a child of `shutdown`: they all drain now.
         while let Some((key, ended_generation, end)) = tunnels.join_next().await {
-            self.on_end(&key, ended_generation, end, &ReplicaList::default());
+            self.on_end(&key, ended_generation, end, &ReplicaList::default(), true);
         }
         self.lock().clear();
     }
 
-    /// Brings the tunnels in line with `list`; returns when the next `goAway` hold ends.
+    /// Brings the tunnels in line with `list`; returns when the next `goAway` hold or restart
+    /// backoff ends.
     fn reconcile(
         &self,
         list: &ReplicaList,
@@ -262,7 +317,10 @@ impl<H: TunnelHandler> TunnelSet<H> {
         for (key, slot) in slots.iter() {
             if matches!(
                 slot.phase,
-                Phase::Running { .. } | Phase::Stopping { .. } | Phase::GoneAway { .. }
+                Phase::Running { .. }
+                    | Phase::Stopping { .. }
+                    | Phase::GoneAway { .. }
+                    | Phase::Restarting { .. }
             ) {
                 owners.entry(key.id.clone()).or_insert_with(|| key.clone());
             }
@@ -271,6 +329,7 @@ impl<H: TunnelHandler> TunnelSet<H> {
             let slot = slots.entry(replica.key.clone()).or_insert_with(|| Slot {
                 replica: replica.clone(),
                 phase: Phase::Idle,
+                restarts: Backoff::new(self.client.config().backoff.clone()),
             });
             slot.replica = replica.clone();
             let wanted = replica.state.accepts_tunnels();
@@ -298,6 +357,14 @@ impl<H: TunnelHandler> TunnelSet<H> {
                     if !wanted {
                         Action::SeenDraining
                     } else if !*seen_draining && now < *until {
+                        Action::Keep
+                    } else {
+                        Action::Decide
+                    }
+                }
+                // D-DSC-03 (SRD RES-07): an abnormal end is restarted after its backoff.
+                Phase::Restarting { until, .. } => {
+                    if wanted && now < *until {
                         Action::Keep
                     } else {
                         Action::Decide
@@ -371,7 +438,10 @@ impl<H: TunnelHandler> TunnelSet<H> {
                     true
                 }
                 Phase::Stopping { .. } => true,
-                Phase::Idle | Phase::NotDialed(_) | Phase::GoneAway { .. } => false,
+                Phase::Idle
+                | Phase::NotDialed(_)
+                | Phase::GoneAway { .. }
+                | Phase::Restarting { .. } => false,
             }
         });
         slots
@@ -380,7 +450,8 @@ impl<H: TunnelHandler> TunnelSet<H> {
                 Phase::GoneAway {
                     until,
                     seen_draining: false,
-                } => Some(until),
+                }
+                | Phase::Restarting { until, .. } => Some(until),
                 _ => None,
             })
             .min()
@@ -421,36 +492,79 @@ impl<H: TunnelHandler> TunnelSet<H> {
             target,
             stop,
             status,
+            started: Instant::now(),
         }
     }
 
-    /// A tunnel's `run` returned.
-    fn on_end(&self, key: &ReplicaKey, ended: u64, end: ReplicaEnd, list: &ReplicaList) {
+    /// A tunnel task ended. `shutting_down`: the whole set stops, so nothing restarts.
+    fn on_end(
+        &self,
+        key: &ReplicaKey,
+        ended: u64,
+        end: TunnelEnd,
+        list: &ReplicaList,
+        shutting_down: bool,
+    ) {
         let mut slots = self.lock();
         let Some(slot) = slots.get_mut(key) else {
             return;
         };
-        let current = match slot.phase {
-            Phase::Running { generation, .. } | Phase::Stopping { generation } => generation,
+        let (current, started) = match slot.phase {
+            Phase::Running {
+                generation,
+                started,
+                ..
+            } => (generation, Some(started)),
+            Phase::Stopping { generation } => (generation, None),
             _ => return,
         };
         if current != ended {
             return;
         }
-        let gone_away = end == ReplicaEnd::GoneAway && matches!(slot.phase, Phase::Running { .. });
-        slot.phase = if gone_away {
-            info!(
-                replica = %key,
-                "Stargate replica went away; the replica list decides when to dial it again"
-            );
-            Phase::GoneAway {
-                until: Instant::now() + self.go_away_hold,
-                seen_draining: list
-                    .get(key)
-                    .is_some_and(|replica| replica.state == ReplicaState::Draining),
+        slot.phase = match (started, end) {
+            (Some(_), TunnelEnd::Returned(ReplicaEnd::GoneAway)) => {
+                info!(
+                    replica = %key,
+                    "Stargate replica went away; the replica list decides when to dial it again"
+                );
+                Phase::GoneAway {
+                    until: Instant::now() + self.go_away_hold,
+                    seen_draining: list
+                        .get(key)
+                        .is_some_and(|replica| replica.state == ReplicaState::Draining),
+                }
             }
-        } else {
-            Phase::Idle
+            // D-DSC-03 (SRD PRL-05, RES-07), D-PXY-01 (SRD RES-07): a tunnel that ended while
+            // still wanted is restarted after a backoff, never in a tight loop.
+            (Some(started), end) if !shutting_down => {
+                let reason = match end {
+                    TunnelEnd::Panicked(message) => format!("the tunnel task panicked: {message}"),
+                    TunnelEnd::Returned(_) => {
+                        "the tunnel task returned while the replica was still wanted".to_owned()
+                    }
+                };
+                if started.elapsed() >= self.client.config().backoff.reset_after {
+                    slot.restarts.reset();
+                }
+                let attempt = slot.restarts.failures() + 1;
+                let delay = slot.restarts.next_delay();
+                warn!(
+                    replica = %key,
+                    %reason,
+                    attempt,
+                    restart_in_ms = delay.as_millis() as u64,
+                    "a replica tunnel ended abnormally; restarting it after a backoff"
+                );
+                Phase::Restarting {
+                    until: Instant::now() + delay,
+                    reason,
+                }
+            }
+            (_, TunnelEnd::Panicked(message)) => {
+                warn!(replica = %key, panic = %message, "a stopping replica tunnel task panicked");
+                Phase::Idle
+            }
+            (_, TunnelEnd::Returned(_)) => Phase::Idle,
         };
     }
 }
