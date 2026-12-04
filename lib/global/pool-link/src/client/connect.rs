@@ -34,6 +34,7 @@ use quinn::{Connection, Endpoint, VarInt};
 use tokio::sync::watch;
 use tracing::{debug, warn};
 
+use crate::client::registry::ConnectedStargates;
 use crate::client::replica::{ReplicaStatus, ReplicaTunnel};
 use crate::client::serve::{ControlStreamHook, TunnelConnection};
 use crate::client::{
@@ -54,6 +55,7 @@ pub struct TunnelClient<H> {
     pub(crate) config: Arc<TunnelClientConfig>,
     pub(crate) handler: Arc<H>,
     pub(crate) control: Option<Arc<dyn ControlStreamHook>>,
+    pub(crate) connected: ConnectedStargates,
     /// Set once the insecure-trust warning was logged, so it is logged once per client.
     insecure_warned: Arc<AtomicBool>,
 }
@@ -64,6 +66,7 @@ impl<H> Clone for TunnelClient<H> {
             config: self.config.clone(),
             handler: self.handler.clone(),
             control: self.control.clone(),
+            connected: self.connected.clone(),
             insecure_warned: self.insecure_warned.clone(),
         }
     }
@@ -95,6 +98,7 @@ impl<H: TunnelHandler> TunnelClient<H> {
             config: Arc::new(config),
             handler: Arc::new(handler),
             control: None,
+            connected: ConnectedStargates::new(),
             insecure_warned: Arc::default(),
         })
     }
@@ -105,6 +109,21 @@ impl<H: TunnelHandler> TunnelClient<H> {
     pub fn with_control_hook(mut self, hook: Arc<dyn ControlStreamHook>) -> Self {
         self.control = Some(hook);
         self
+    }
+
+    // D-DSC-05 (SRD DSC-05, OBS-11): the registry the relay role announces.
+    /// Shares `registry` as this client's set of connected Stargate replicas: every connection it
+    /// serves adds its Stargate ID for as long as it serves. Give the same registry to the relay
+    /// role (`crate::control::RelayRole`). Without this call the client keeps a registry of its
+    /// own ([`Self::connected_stargates`]).
+    pub fn with_connected_stargates(mut self, registry: ConnectedStargates) -> Self {
+        self.connected = registry;
+        self
+    }
+
+    /// The set of Stargate replicas this client's connections serve.
+    pub fn connected_stargates(&self) -> &ConnectedStargates {
+        &self.connected
     }
 
     /// The configuration this client was built with.
@@ -318,7 +337,7 @@ async fn dial_candidate(
 }
 
 // D-API-04 (SRD PXY-01, SVC-04): handshake v2. D-SEC-03 (SRD PSA-02, PSA-06): presents the
-// current token on every handshake; renewing it in band is the control slice's `tokenRefresh`.
+// current token on every handshake; renewing it in band is the relay role's `tokenRefresh`.
 async fn handshake(
     connection: &Connection,
     config: &TunnelClientConfig,
@@ -328,6 +347,7 @@ async fn handshake(
         Some(provider) => Some(provider.token().await?),
         None => None,
     };
+    let token_expires_at = token.as_ref().and_then(|token| token.expires_at());
     if let Some(expires_at) = token.as_ref().and_then(|token| token.expires_at())
         && expires_at <= SystemTime::now()
     {
@@ -366,19 +386,30 @@ async fn handshake(
     session_from_ack(
         ack,
         request.protocol_version,
-        target.clone(),
-        connection.remote_address(),
-        config.incarnation,
+        Presented {
+            target: target.clone(),
+            remote_address: connection.remote_address(),
+            replica_id: config.replica_id.clone(),
+            incarnation: config.incarnation,
+            token_expires_at,
+        },
     )
+}
+
+/// What the client presented in the handshake, carried into the [`TunnelSession`].
+pub(crate) struct Presented {
+    pub(crate) target: ReplicaTarget,
+    pub(crate) remote_address: SocketAddr,
+    pub(crate) replica_id: String,
+    pub(crate) incarnation: u64,
+    pub(crate) token_expires_at: Option<SystemTime>,
 }
 
 // D-API-04 (SRD PXY-01, SVC-04): ack handling, including NACKs and legacy v1 acks.
 pub(crate) fn session_from_ack(
     ack: HandshakeAck,
     offered: u16,
-    target: ReplicaTarget,
-    remote_address: SocketAddr,
-    incarnation: u64,
+    presented: Presented,
 ) -> Result<TunnelSession, TunnelError> {
     if !ack.accepted {
         return Err(TunnelError::Rejected { reason: ack.reason });
@@ -390,13 +421,15 @@ pub(crate) fn session_from_ack(
     }
     let millis = |value: u32| (value > 0).then(|| Duration::from_millis(value.into()));
     Ok(TunnelSession {
-        target,
-        remote_address,
+        target: presented.target,
+        remote_address: presented.remote_address,
         protocol_version: selected,
         stargate_id: ack.stargate_id,
         lease: millis(ack.lease_ms),
         heartbeat: millis(ack.heartbeat_ms),
-        incarnation,
+        replica_id: presented.replica_id,
+        incarnation: presented.incarnation,
+        token_expires_at: presented.token_expires_at,
     })
 }
 
@@ -419,8 +452,14 @@ pub struct TunnelSession {
     /// Interval of `stateUpdate` heartbeats on the control stream; `None` when Stargate did not
     /// send one (use the proxy's default, D-PRL-03).
     pub heartbeat: Option<Duration>,
+    /// The replica ID this client presented (`replicaId`, also `inferenceServerId`).
+    pub replica_id: String,
     /// The incarnation this client presented.
     pub incarnation: u64,
+    /// Expiry of the pool token presented in the handshake (its JWT `exp`); `None` without a
+    /// token or without a known expiry. The relay role schedules `tokenRefresh` from it
+    /// (D-SEC-03).
+    pub token_expires_at: Option<SystemTime>,
 }
 
 impl TunnelSession {
@@ -517,9 +556,13 @@ mod tests {
         session_from_ack(
             ack,
             PROTOCOL_VERSION,
-            ReplicaTarget::new("127.0.0.1:1", "stargate-0"),
-            addr("127.0.0.1:1"),
-            7,
+            Presented {
+                target: ReplicaTarget::new("127.0.0.1:1", "stargate-0"),
+                remote_address: addr("127.0.0.1:1"),
+                replica_id: "pod-uid-1".to_owned(),
+                incarnation: 7,
+                token_expires_at: None,
+            },
         )
     }
 

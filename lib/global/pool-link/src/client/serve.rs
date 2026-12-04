@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Serving an established tunnel: one task per request stream, dispatched to the
-//! [`TunnelHandler`], graceful drain with refusals, and the control-stream seam (SDD 3.5,
+//! [`TunnelHandler`], graceful drain with refusals, and the control-stream hook (SDD 3.5,
 //! D-PXY-01, D-PXY-02, D-PXY-06; SDD 3.8, D-API-04, D-API-05).
 //!
 //! Ported from nvcf `pylon-lib/src/quic_http_tunnel/core.rs` `serve_bidi_streams`, `raw_quic.rs`
@@ -33,7 +33,8 @@
 //!   ([`crate::client::TunnelClientConfig::request_head_timeout`]) and at most
 //!   [`MAX_CONCURRENT_HEAD_READS`] at once per connection; Pylon read them with the 1 GB
 //!   request-stream limit and no other bound.
-//! - The control-stream seam ([`ControlStreamHook`]) is new.
+//! - The control-stream hook ([`ControlStreamHook`]) is new, and so is the registry of connected
+//!   Stargate replicas it reads (`crate::client::ConnectedStargates`).
 
 use std::future::Future;
 use std::pin::Pin;
@@ -60,9 +61,9 @@ use crate::wire::{RecvStream, SendStream, StreamStopCode};
 
 // D-SG-04 (SRD ING-08, SEL-08): bounds on letting Stargate end an upload the pool will not read.
 /// Most bytes of one request body the client reads and drops after a refusal, or after the
-/// handler dropped the body unread, before it stops the stream (64 MiB, Stargate's replay
-/// buffer).
-pub const MAX_DISCARD_BYTES: u64 = 64 * 1024 * 1024;
+/// handler dropped the body unread, before it stops the stream: 65 MiB, Stargate's 64 MiB replay
+/// buffer plus 1 MiB for the framing around it (each body frame adds a few dozen bytes).
+pub const MAX_DISCARD_BYTES: u64 = 65 * 1024 * 1024;
 /// Longest time the client reads and drops one request body before it stops the stream (30 s).
 pub const MAX_DISCARD_DURATION: Duration = Duration::from_secs(30);
 
@@ -86,21 +87,21 @@ pub fn draining_refusal() -> Refusal {
         .with_retry_after_ms(Some(DRAINING_RETRY_AFTER_MS))
 }
 
-// D-API-05 (SRD PRL-01, PRL-03, DSC-07): the seam where the control slice (D-PRL-01..03) plugs in.
+// D-API-05 (SRD PRL-01, PRL-03, DSC-07): where the relay role (D-PRL-01..06) plugs in.
 /// Runs the control stream of one tunnel connection.
 ///
-/// This is a seam only: this slice implements no control-stream behaviour, and without a hook a
-/// tunnel carries request streams only, as a v1 tunnel does. The relay role (`control`,
-/// D-PRL-01..03) implements it: open the control stream with `open_bi` on
-/// [`ControlContext::connection`] (it is the first stream this client opens after the
-/// handshake), send `poolHello`, publish `stateUpdate`s at the session's heartbeat, send
-/// `tokenRefresh` before the token expires (D-SEC-03), and cancel [`ControlContext::drain`] on
-/// `goAway` (D-SG-21).
+/// Without a hook a tunnel carries request streams only, as a v1 tunnel does. The relay role
+/// (`crate::control::RelayRole`) implements it: it opens the control stream with `open_bi` on
+/// [`ControlContext::connection`] (the first stream this client opens after the handshake),
+/// sends `poolHello` and state, `tokenRefresh` before the token expires (D-SEC-03), cancels
+/// [`ControlContext::drain`] on `goAway` (D-SG-21), and finishes the stream when
+/// [`ControlContext::closing`] is cancelled.
 ///
 /// [`TunnelConnection::serve`] calls [`Self::run`] once, after the handshake and before it
 /// accepts the first request stream, only when the session negotiated protocol version 2 or
 /// later ([`TunnelSession::control_stream_negotiated`]). The future runs in its own task beside
-/// the request streams and is cancelled when the connection's serving ends.
+/// the request streams; when serving ends the client cancels `closing`, waits up to the close
+/// linger for the future, then cancels it.
 pub trait ControlStreamHook: Send + Sync + 'static {
     /// Runs the control stream for one connection until the connection ends.
     fn run(&self, control: ControlContext) -> Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
@@ -117,6 +118,13 @@ pub struct ControlContext {
     /// ones (bounded by the drain timeout) and closes; a [`crate::client::ReplicaTunnel`] then
     /// reconnects. Cancelled too when the client shuts down.
     pub drain: CancellationToken,
+    /// Cancelled when the connection is about to end: during a drain as soon as the in-flight
+    /// requests are done (before the close linger, so Stargate can drop the member and close
+    /// first), and when the connection was lost. Finish the control stream and return; the client
+    /// waits up to [`crate::client::TunnelClientConfig::close_linger`] for the hook before it
+    /// closes the connection, so a graceful end reaches Stargate as a finished control stream
+    /// (D-PRL-02).
+    pub closing: CancellationToken,
 }
 
 /// What a drain did, reported by [`ConnectionEnd::Shutdown`] and [`ConnectionEnd::Drained`].
@@ -191,15 +199,24 @@ impl<H: TunnelHandler> TunnelConnection<H> {
     /// once with [`draining_refusal`], before any response byte, so Stargate retries it elsewhere
     /// (D-SG-04; today on another cluster). Its body is read and dropped until Stargate ends the
     /// upload. In-flight requests run on until they finish or the drain timeout passes; then they
-    /// are cancelled. Refusing continues for the close linger, which gives Stargate the chance to
-    /// close first; the refusals then get until the drain deadline (or one more close linger) to
-    /// complete, and the client closes the connection with code 0. If the connection is lost during the drain, the drain ends at once
-    /// and in-flight requests are cancelled. On connection loss while serving, in-flight requests
-    /// are cancelled at once.
+    /// are cancelled. Then the control stream (if any) is finished ([`ControlContext::closing`])
+    /// and refusing continues for the close linger, which gives Stargate the chance to close
+    /// first; the refusals then get until the drain deadline (or one more close linger) to
+    /// complete, and the client closes the connection with code 0. If the connection is lost
+    /// during the drain, the drain ends at once and in-flight requests are cancelled. On
+    /// connection loss while serving, in-flight requests are cancelled at once.
     pub async fn serve(self, shutdown: &CancellationToken) -> ConnectionEnd {
         let config = self.client.config.clone();
         let drain = shutdown.child_token();
-        let control = self.start_control(&drain);
+        let closing = CancellationToken::new();
+        // D-DSC-05 (SRD DSC-05, OBS-11): this Stargate counts as connected while the connection
+        // serves; registered before the control stream starts, so its first poolHello lists it.
+        let _connected = self
+            .session
+            .stargate_id
+            .as_ref()
+            .map(|stargate_id| self.client.connected.connect(stargate_id.clone()));
+        let control = self.start_control(&drain, &closing);
 
         let streams = Arc::new(StreamLimits {
             config: config.clone(),
@@ -235,7 +252,7 @@ impl<H: TunnelHandler> TunnelConnection<H> {
                 ConnectionEnd::Closed(error)
             }
             None => {
-                let report = self.drain(&mut handlers, &streams).await;
+                let report = self.drain(&mut handlers, &streams, &closing).await;
                 if shutdown.is_cancelled() {
                     ConnectionEnd::Shutdown(report)
                 } else {
@@ -243,7 +260,14 @@ impl<H: TunnelHandler> TunnelConnection<H> {
                 }
             }
         };
-        if let Some(control) = control {
+        // D-PRL-02 (SRD PRL-02, DSC-07): the control stream ends after the in-flight work, and
+        // before the connection closes.
+        closing.cancel();
+        if let Some(mut control) = control
+            && tokio::time::timeout(config.close_linger, &mut control)
+                .await
+                .is_err()
+        {
             control.abort();
         }
         self.connection.close(
@@ -256,7 +280,12 @@ impl<H: TunnelHandler> TunnelConnection<H> {
 
     // D-PXY-06 (SRD PXY-09, MDL-08): drain without losing requests: refuse new streams, let
     // in-flight ones finish within the deadline.
-    async fn drain(&self, handlers: &mut JoinSet<()>, streams: &Arc<StreamLimits>) -> DrainReport {
+    async fn drain(
+        &self,
+        handlers: &mut JoinSet<()>,
+        streams: &Arc<StreamLimits>,
+        closing: &CancellationToken,
+    ) -> DrainReport {
         let config = &streams.config;
         let deadline = Instant::now() + config.drain_timeout;
         let mut refusals = JoinSet::new();
@@ -269,6 +298,9 @@ impl<H: TunnelHandler> TunnelConnection<H> {
             reap(&mut refusals);
             if linger_until.is_none() && handlers.is_empty() {
                 linger_until = Some(Instant::now() + config.close_linger);
+                // D-PRL-02 (SRD PRL-02, DSC-07): in-flight work is done; the control stream ends
+                // now, so Stargate drops this member and can close the tunnel within the linger.
+                closing.cancel();
             }
             let phase_end = linger_until.unwrap_or(deadline);
             tokio::select! {
@@ -308,13 +340,24 @@ impl<H: TunnelHandler> TunnelConnection<H> {
         // D-SG-04 (SRD ING-08, SEL-08): close only after Stargate has seen the refusals and ended
         // their uploads; closing earlier would fail those requests. The wait lasts until the drain
         // deadline, or one more close linger once it has passed; each refusal is bounded on its own.
+        // New streams arriving meanwhile are still refused, not left to fail at the close.
         let refusals_until = deadline.max(Instant::now() + config.close_linger);
-        let _ = tokio::time::timeout_at(refusals_until, async {
-            while let Some(joined) = refusals.join_next().await {
-                log_join(joined);
+        loop {
+            reap(&mut refusals);
+            if refusals.is_empty() {
+                break;
             }
-        })
-        .await;
+            tokio::select! {
+                biased;
+                _ = self.connection.closed() => break,
+                () = tokio::time::sleep_until(refusals_until) => break,
+                Ok((send, recv)) = self.connection.accept_bi() => {
+                    report.refused_streams += 1;
+                    refusals.spawn(refuse_stream(send, recv, streams.clone()));
+                }
+                Some(joined) = refusals.join_next() => log_join(joined),
+            }
+        }
         cancel_all(&mut refusals).await;
         if report.refused_streams > 0 {
             debug!(
@@ -326,7 +369,11 @@ impl<H: TunnelHandler> TunnelConnection<H> {
     }
 
     // D-API-05 (SRD PRL-01, PRL-03): the control stream exists only on v2 sessions.
-    fn start_control(&self, drain: &CancellationToken) -> Option<JoinHandle<()>> {
+    fn start_control(
+        &self,
+        drain: &CancellationToken,
+        closing: &CancellationToken,
+    ) -> Option<JoinHandle<()>> {
         let hook = self.client.control.as_ref()?;
         if !self.session.control_stream_negotiated() {
             return None;
@@ -335,6 +382,7 @@ impl<H: TunnelHandler> TunnelConnection<H> {
             session: self.session.clone(),
             connection: self.connection.clone(),
             drain: drain.clone(),
+            closing: closing.clone(),
         })))
     }
 }

@@ -1,0 +1,454 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+//! [`RelayRole`]: the relay role's handle, its inputs and its lifecycle calls (SDD 3.6, D-PRL-01
+//! to D-PRL-06; SDD 4.7, D-SEC-03; SDD 3.7, D-DSC-05).
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime};
+
+use tokio::sync::watch;
+
+use crate::auth::TokenProvider;
+use crate::client::{ConnectedStargates, ControlContext, ControlStreamHook};
+use crate::control::session::run_session;
+use crate::control::{PoolDeclaration, RelayError};
+use crate::state::PoolShare;
+
+// D-PRL-05 (SRD PRL-07, PRL-09): the proxy's own accounting is the load every kind reports.
+/// Where the relay role reads this replica's load: its own accounting (D-PXY-04), plus engine
+/// metrics when the proxy has them, as one [`PoolShare`] per model (D-PRL-08).
+///
+/// Implementations read in-process counters and return at once (SRD PRL-10): the role calls
+/// [`Self::shares`] on every control stream after each coalescing window and heartbeat. Each
+/// share should fill `stats.queue_size`, `stats.queued_input_size` and
+/// `stats.num_running_queries`: Stargate does not offer a model without them. Values the proxy
+/// does not know stay `None` (SRD SEL-04). A declared model without a share is published with
+/// every value unknown. Shares for models the pool does not declare are not sent.
+///
+/// Call [`RelayRole::load_changed`] when the accounting changes, for change-driven publication;
+/// without it the role still publishes changes at every heartbeat.
+pub trait LoadSource: Send + Sync + 'static {
+    /// This replica's current share of each model it serves.
+    fn shares(&self) -> Vec<PoolShare>;
+}
+
+/// The wall clock the role reads to schedule `tokenRefresh`. Tests replace it to control when a
+/// token is due; [`SystemClock`] is the default.
+pub trait WallClock: Send + Sync + 'static {
+    /// The current wall-clock time.
+    fn now(&self) -> SystemTime;
+}
+
+/// [`WallClock`] reading [`SystemTime::now`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SystemClock;
+
+impl WallClock for SystemClock {
+    fn now(&self) -> SystemTime {
+        SystemTime::now()
+    }
+}
+
+// D-PRL-03 (SRD PRL-03, PRL-06, PRL-10): change-driven, coalesced, with a heartbeat.
+/// Timing of the relay role.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RelayTiming {
+    /// Least time between `stateUpdate`s triggered by load changes (D-PRL-03: 10 ms, Pylon's
+    /// `--stats-update-coalesce-ms` default). The first change after a quiet period is sent at
+    /// once; changes within the window after an update are sent together when it ends.
+    pub coalesce: Duration,
+    /// Heartbeat interval when the handshake ack names none (D-PRL-03: 1 s). The ack's
+    /// `heartbeatMs` wins when present.
+    pub default_heartbeat: Duration,
+    /// When the token is due for refresh but the provider still returns the presented token
+    /// (not rotated yet), how long to wait before reading it again.
+    pub token_retry: Duration,
+    /// Bound on writing one control frame; a write that takes longer ends the control stream
+    /// and drains its tunnel.
+    pub write_timeout: Duration,
+}
+
+impl Default for RelayTiming {
+    fn default() -> Self {
+        Self {
+            coalesce: Duration::from_millis(10),
+            default_heartbeat: Duration::from_secs(1),
+            token_retry: Duration::from_secs(5),
+            write_timeout: Duration::from_secs(10),
+        }
+    }
+}
+
+impl RelayTiming {
+    fn validate(&self) -> Result<(), RelayError> {
+        if self.coalesce.is_zero()
+            || self.default_heartbeat.is_zero()
+            || self.token_retry.is_zero()
+            || self.write_timeout.is_zero()
+        {
+            return Err(RelayError::InvalidTiming(
+                "every relay timing must be non-zero".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+// D-PRL-02 (SRD PRL-02, DSC-07): the role's lifecycle; each step is one-way.
+/// Where the relay role is in its life. Each step is final: a replica that drains does not
+/// return to serving, and a withdrawn pool is not announced again by this process.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RolePhase {
+    /// Announcing the pool and publishing state.
+    Serving,
+    /// This replica is shutting down: every model is reported as draining
+    /// ([`RelayRole::report_replica_draining`]). The pool's desired state is unchanged.
+    ReplicaDraining,
+    /// The pool's declaration was deleted: `withdraw` was sent ([`RelayRole::withdraw`]) and
+    /// nothing more is announced.
+    Withdrawn {
+        /// The reason sent in `withdraw`.
+        reason: String,
+    },
+}
+
+/// What one control stream has confirmed, for the lifecycle calls that wait on every stream.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct SessionReport {
+    /// Stargate answered the update that first reported every model as draining.
+    pub(crate) draining_reported: bool,
+    /// Stargate answered the `withdraw`.
+    pub(crate) withdraw_reported: bool,
+}
+
+/// Counters of the relay role across all control streams, for metrics and logs.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RelayStats {
+    /// Control streams opened.
+    pub sessions: u64,
+    /// `poolHello` frames sent.
+    pub hellos: u64,
+    /// `stateUpdate` frames sent with at least one model.
+    pub state_updates: u64,
+    /// `stateUpdate` frames sent with no model (heartbeats).
+    pub heartbeats: u64,
+    /// `tokenRefresh` frames sent.
+    pub token_refreshes: u64,
+    /// `withdraw` frames sent.
+    pub withdraws: u64,
+    /// Rejected frames, except "not a member" rejections the stream answered by announcing
+    /// again (and those of frames sent before that announcement).
+    pub rejections: u64,
+    /// Times a stream re-announced after a "not a member" rejection.
+    pub reannouncements: u64,
+    /// `goAway` frames received.
+    pub go_aways: u64,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct Counters {
+    pub(crate) sessions: AtomicU64,
+    pub(crate) hellos: AtomicU64,
+    pub(crate) state_updates: AtomicU64,
+    pub(crate) heartbeats: AtomicU64,
+    pub(crate) token_refreshes: AtomicU64,
+    pub(crate) withdraws: AtomicU64,
+    pub(crate) rejections: AtomicU64,
+    pub(crate) reannouncements: AtomicU64,
+    pub(crate) go_aways: AtomicU64,
+}
+
+impl Counters {
+    pub(crate) fn bump(counter: &AtomicU64) {
+        counter.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn snapshot(&self) -> RelayStats {
+        let read = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
+        RelayStats {
+            sessions: read(&self.sessions),
+            hellos: read(&self.hellos),
+            state_updates: read(&self.state_updates),
+            heartbeats: read(&self.heartbeats),
+            token_refreshes: read(&self.token_refreshes),
+            withdraws: read(&self.withdraws),
+            rejections: read(&self.rejections),
+            reannouncements: read(&self.reannouncements),
+            go_aways: read(&self.go_aways),
+        }
+    }
+}
+
+/// State shared by the role handle and every control stream it runs.
+pub(crate) struct Shared {
+    pub(crate) timing: RelayTiming,
+    pub(crate) declaration: watch::Sender<PoolDeclaration>,
+    pub(crate) load: Arc<dyn LoadSource>,
+    /// Bumped by [`RelayRole::load_changed`].
+    pub(crate) load_version: watch::Sender<u64>,
+    pub(crate) token: Option<TokenProvider>,
+    pub(crate) connected: ConnectedStargates,
+    pub(crate) clock: Arc<dyn WallClock>,
+    /// The last revision handed out. Every frame that changes state takes a new one, so
+    /// revisions increase within the incarnation across all streams (D-SG-08).
+    revision: AtomicU64,
+    pub(crate) phase: watch::Sender<RolePhase>,
+    pub(crate) sessions: watch::Sender<BTreeMap<u64, SessionReport>>,
+    next_session: AtomicU64,
+    pub(crate) counters: Counters,
+}
+
+impl Shared {
+    /// A revision greater than every revision handed out before.
+    pub(crate) fn next_revision(&self) -> u64 {
+        self.revision.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    pub(crate) fn register_session(&self) -> u64 {
+        let id = self.next_session.fetch_add(1, Ordering::Relaxed);
+        self.sessions.send_modify(|sessions| {
+            sessions.insert(id, SessionReport::default());
+        });
+        Counters::bump(&self.counters.sessions);
+        id
+    }
+
+    pub(crate) fn update_session(&self, id: u64, update: impl FnOnce(&mut SessionReport)) {
+        self.sessions.send_modify(|sessions| {
+            if let Some(report) = sessions.get_mut(&id) {
+                update(report);
+            }
+        });
+    }
+
+    pub(crate) fn unregister_session(&self, id: u64) {
+        self.sessions.send_modify(|sessions| {
+            sessions.remove(&id);
+        });
+    }
+}
+
+// D-PRL-01 (SRD PRL-01, DSC-04, MDL-09): the relay role, one per pool proxy replica.
+/// The relay role of one pool proxy replica: the [`ControlStreamHook`] that runs the control
+/// stream of every tunnel connection the replica holds.
+///
+/// Build it with [`Self::builder`], register it on the tunnel client with
+/// `TunnelClient::with_control_hook(role.hook())`, and give both the same
+/// [`ConnectedStargates`]. Cheap to clone; clones share everything. Building it starts nothing
+/// (D-PXY-13): each control stream runs inside the task the client starts for it.
+#[derive(Clone)]
+pub struct RelayRole {
+    pub(crate) shared: Arc<Shared>,
+}
+
+impl fmt::Debug for RelayRole {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RelayRole")
+            .field("declaration", &*self.shared.declaration.borrow())
+            .field("phase", &*self.shared.phase.borrow())
+            .field("timing", &self.shared.timing)
+            .field("token", &self.shared.token)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Builds a [`RelayRole`].
+pub struct RelayRoleBuilder {
+    declaration: PoolDeclaration,
+    load: Arc<dyn LoadSource>,
+    connected: ConnectedStargates,
+    token: Option<TokenProvider>,
+    timing: RelayTiming,
+    clock: Arc<dyn WallClock>,
+}
+
+impl fmt::Debug for RelayRoleBuilder {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RelayRoleBuilder")
+            .field("declaration", &self.declaration)
+            .field("token", &self.token)
+            .field("timing", &self.timing)
+            .finish_non_exhaustive()
+    }
+}
+
+impl RelayRoleBuilder {
+    // D-SEC-03 (SRD PSA-02, PSA-06): the provider `tokenRefresh` reads from.
+    /// The pool token provider; the same one the tunnel client presents in its handshakes.
+    /// Without it no `tokenRefresh` is sent.
+    pub fn token(mut self, provider: TokenProvider) -> Self {
+        self.token = Some(provider);
+        self
+    }
+
+    /// Timing; the default is [`RelayTiming::default`].
+    pub fn timing(mut self, timing: RelayTiming) -> Self {
+        self.timing = timing;
+        self
+    }
+
+    /// The wall clock for token scheduling; the default is [`SystemClock`].
+    pub fn clock(mut self, clock: Arc<dyn WallClock>) -> Self {
+        self.clock = clock;
+        self
+    }
+
+    /// The role, after checking the declaration ([`PoolDeclaration::validate`]) and the timing.
+    pub fn build(self) -> Result<RelayRole, RelayError> {
+        self.declaration.validate()?;
+        self.timing.validate()?;
+        Ok(RelayRole {
+            shared: Arc::new(Shared {
+                timing: self.timing,
+                declaration: watch::Sender::new(self.declaration),
+                load: self.load,
+                load_version: watch::Sender::new(0),
+                token: self.token,
+                connected: self.connected,
+                clock: self.clock,
+                revision: AtomicU64::new(0),
+                phase: watch::Sender::new(RolePhase::Serving),
+                sessions: watch::Sender::new(BTreeMap::new()),
+                next_session: AtomicU64::new(0),
+                counters: Counters::default(),
+            }),
+        })
+    }
+}
+
+impl RelayRole {
+    /// A builder for the role of a replica of the pool `declaration`, reading its load from
+    /// `load` and its connected Stargate replicas from `connected` (the tunnel client's
+    /// registry).
+    pub fn builder(
+        declaration: PoolDeclaration,
+        load: Arc<dyn LoadSource>,
+        connected: ConnectedStargates,
+    ) -> RelayRoleBuilder {
+        RelayRoleBuilder {
+            declaration,
+            load,
+            connected,
+            token: None,
+            timing: RelayTiming::default(),
+            clock: Arc::new(SystemClock),
+        }
+    }
+
+    /// This role as the tunnel client's control-stream hook.
+    pub fn hook(&self) -> Arc<dyn ControlStreamHook> {
+        Arc::new(self.clone())
+    }
+
+    /// The current declaration.
+    pub fn declaration(&self) -> PoolDeclaration {
+        self.shared.declaration.borrow().clone()
+    }
+
+    // D-PRL-06 (SRD DSC-11): the declaration changed; announced again on every stream.
+    /// Replaces the declaration (for example when the mounted declaration file changed). Every
+    /// control stream sends `poolHello` again if anything differs, then the state of models it
+    /// had not published yet. Fails, keeping the old declaration, when the new one is invalid.
+    pub fn set_declaration(&self, declaration: PoolDeclaration) -> Result<(), RelayError> {
+        declaration.validate()?;
+        self.shared.declaration.send_if_modified(|current| {
+            if *current == declaration {
+                return false;
+            }
+            *current = declaration;
+            true
+        });
+        Ok(())
+    }
+
+    // D-PRL-03 (SRD PRL-03, PRL-06): change-driven publication.
+    /// Tells every control stream that the load changed. Changes within the coalescing window
+    /// are published together; only models whose state differs are sent. Cheap; call it from
+    /// the accounting whenever a counter moves.
+    pub fn load_changed(&self) {
+        self.shared.load_version.send_modify(|version| {
+            *version = version.wrapping_add(1);
+        });
+    }
+
+    /// The role's lifecycle phase.
+    pub fn phase(&self) -> RolePhase {
+        self.shared.phase.borrow().clone()
+    }
+
+    /// Counters across all control streams.
+    pub fn stats(&self) -> RelayStats {
+        self.shared.counters.snapshot()
+    }
+
+    // D-PRL-02 (SRD PRL-02, DSC-07), D-PXY-06 (SRD PXY-09, MDL-08): a replica's own shutdown.
+    /// Starts this replica's shutdown: every control stream sends a `stateUpdate` reporting
+    /// every declared model as `draining`, and keeps reporting them so. Stargate then sends this
+    /// replica no new requests; the pool's other replicas take them. Neither `withdraw` nor a
+    /// draining desired state is sent: both act on the whole pool.
+    ///
+    /// Waits, up to `timeout`, until Stargate answered that update on every open control stream;
+    /// returns whether it did. Then cancel the tunnel client's shutdown token: its tunnels refuse
+    /// new request streams with `draining`, finish the in-flight ones, finish their control
+    /// streams and close. Has no effect after [`Self::withdraw`].
+    pub async fn report_replica_draining(&self, timeout: Duration) -> bool {
+        self.shared.phase.send_if_modified(|phase| {
+            if *phase != RolePhase::Serving {
+                return false;
+            }
+            *phase = RolePhase::ReplicaDraining;
+            true
+        });
+        self.wait_for_sessions(timeout, |report| report.draining_reported)
+            .await
+    }
+
+    // D-PRL-02 (SRD PRL-02, DSC-07): the pool's declaration was deleted.
+    /// The pool's declaration was deleted: every control stream sends `withdraw` with `reason`,
+    /// and from then on this process announces nothing (Stargate drops the whole pool at once,
+    /// every replica included, and every replica reads the same deletion). Call it only for a
+    /// deleted declaration, never for one replica's shutdown
+    /// ([`Self::report_replica_draining`]).
+    ///
+    /// Waits, up to `timeout`, until Stargate answered on every open control stream; returns
+    /// whether it did. Afterwards shut the tunnel client down: Stargate closes a stream that
+    /// announces nothing.
+    pub async fn withdraw(&self, reason: impl Into<String>, timeout: Duration) -> bool {
+        let reason = reason.into();
+        self.shared.phase.send_if_modified(|phase| {
+            if matches!(phase, RolePhase::Withdrawn { .. }) {
+                return false;
+            }
+            *phase = RolePhase::Withdrawn { reason };
+            true
+        });
+        self.wait_for_sessions(timeout, |report| report.withdraw_reported)
+            .await
+    }
+
+    async fn wait_for_sessions(
+        &self,
+        timeout: Duration,
+        done: impl Fn(&SessionReport) -> bool,
+    ) -> bool {
+        let mut sessions = self.shared.sessions.subscribe();
+        tokio::time::timeout(
+            timeout,
+            sessions.wait_for(|sessions| sessions.values().all(&done)),
+        )
+        .await
+        .is_ok_and(|result| result.is_ok())
+    }
+}
+
+impl ControlStreamHook for RelayRole {
+    fn run(&self, control: ControlContext) -> Pin<Box<dyn Future<Output = ()> + Send + 'static>> {
+        Box::pin(run_session(self.shared.clone(), control))
+    }
+}

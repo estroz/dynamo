@@ -15,10 +15,11 @@
 //! asks (D-PXY-13's flag gating, tested in the frontend, D-TST-02). The policy modules use
 //! `wire`'s plain data types and frame codec only.
 //!
-//! For `client` and `auth` this file checks the "only when the caller asks" half: building a
-//! `TunnelClient`, a `ReplicaTunnel` or a `TokenProvider` works with no async runtime at all (so
-//! it cannot spawn a task or bind a socket), and their source starts tasks only at the three sites
-//! inside `TunnelConnection::serve` and holds no process-wide lazy state.
+//! For `client`, `auth` and `control` this file checks the "only when the caller asks" half:
+//! building a `TunnelClient`, a `ReplicaTunnel`, a `TokenProvider` or a `RelayRole` works with no
+//! async runtime at all (so it cannot spawn a task or bind a socket), and their source starts
+//! tasks only at the three sites inside `TunnelConnection::serve` and holds no process-wide lazy
+//! state.
 //!
 //! This is a source lint, not a proof: it catches the usual forms (`tokio::spawn`, `std::fs`,
 //! `.await`, `SystemTime::now`, grouped `std::{..}` imports, lazily initialized statics), after
@@ -184,15 +185,24 @@ fn policy_modules_spawn_no_tasks_and_do_no_io() {
 
 /// The tunnel client and token provider: they do I/O, but only from `connect`, `run`, `serve` and
 /// `token`.
-const TRANSPORT_MODULES: [(&str, &str); 8] = [
+const TRANSPORT_MODULES: [(&str, &str); 13] = [
     ("auth", include_str!("../src/auth.rs")),
     ("client", include_str!("../src/client.rs")),
     ("client/config", include_str!("../src/client/config.rs")),
     ("client/connect", include_str!("../src/client/connect.rs")),
     ("client/error", include_str!("../src/client/error.rs")),
     ("client/handler", include_str!("../src/client/handler.rs")),
+    ("client/registry", include_str!("../src/client/registry.rs")),
     ("client/replica", include_str!("../src/client/replica.rs")),
     ("client/serve", include_str!("../src/client/serve.rs")),
+    // The relay role spawns nothing: each control stream runs in the task the client starts.
+    ("control", include_str!("../src/control.rs")),
+    (
+        "control/declaration",
+        include_str!("../src/control/declaration.rs"),
+    ),
+    ("control/role", include_str!("../src/control/role.rs")),
+    ("control/session", include_str!("../src/control/session.rs")),
 ];
 
 /// Tokens that would start work at import or construction time, keep process-wide state, or
@@ -258,11 +268,24 @@ fn transport_modules_spawn_only_while_serving() {
 }
 
 mod construction {
+    use std::sync::Arc;
+
     use dynamo_pool_link::auth::TokenProvider;
     use dynamo_pool_link::client::{
-        HandlerError, ReplicaStatus, ReplicaTarget, TlsTrust, TunnelClient, TunnelClientConfig,
-        TunnelHandler, TunnelRequest, TunnelResponse,
+        ConnectedStargates, HandlerError, ReplicaStatus, ReplicaTarget, TlsTrust, TunnelClient,
+        TunnelClientConfig, TunnelHandler, TunnelRequest, TunnelResponse,
     };
+    use dynamo_pool_link::control::{LoadSource, PoolDeclaration, RelayRole, RolePhase};
+    use dynamo_pool_link::names::BackendKind;
+    use dynamo_pool_link::state::PoolShare;
+
+    struct NoLoad;
+
+    impl LoadSource for NoLoad {
+        fn shares(&self) -> Vec<PoolShare> {
+            Vec::new()
+        }
+    }
 
     struct NoResponse;
 
@@ -292,5 +315,31 @@ mod construction {
         drop(replica);
         drop(client);
         assert_eq!(*status.borrow(), ReplicaStatus::Idle);
+    }
+
+    // D-PXY-13 (SRD PXY-12, PRC-03): building the relay role and wiring it into the client opens
+    // and starts nothing; its control streams run only inside a served connection.
+    #[test]
+    fn relay_role_construction_needs_no_runtime() {
+        assert!(tokio::runtime::Handle::try_current().is_err());
+        let connected = ConnectedStargates::new();
+        let role = RelayRole::builder(
+            PoolDeclaration::new(BackendKind::OpenAiHttp, ["model-a"]),
+            Arc::new(NoLoad),
+            connected.clone(),
+        )
+        .token(TokenProvider::File("/nonexistent/pool-token".into()))
+        .build()
+        .unwrap();
+        role.load_changed();
+        let config = TunnelClientConfig::new("pod-uid", TlsTrust::InsecureSkipVerify);
+        let client = TunnelClient::new(config, NoResponse)
+            .unwrap()
+            .with_connected_stargates(connected.clone())
+            .with_control_hook(role.hook());
+        drop(client);
+        assert_eq!(role.phase(), RolePhase::Serving);
+        assert_eq!(role.stats().sessions, 0);
+        assert!(connected.ids().is_empty());
     }
 }
