@@ -76,15 +76,32 @@
 //!
 //! Readiness (D-PXY-05): ready while at least one entry of `RelayRole::status` is `Member`.
 //!
+//! TLS provider: the seed's channel uses the process's default rustls provider when one is
+//! installed, else ring (tonic's `tls-ring`, as this crate's QUIC client). In Pylon, whose tonic
+//! is built with `tls-aws-lc`, enabling `discovery` adds `tls-ring` to the same tonic by feature
+//! unification, and tonic then uses ring for any of Pylon's gRPC channels that connects before a
+//! default is installed. Pylon should install aws-lc-rs as the process default at startup, before
+//! `Discovery::run` or any other gRPC channel connects.
+//!
 //! # Design notes
 //!
-//! - Design note (D-DSC-04): the rule keeps a region's entries while the answer gives it no
-//!   live source, including a region the answer no longer mentions at all. A region removed
-//!   from the environment therefore stays in a running proxy's list (its tunnels retry with
-//!   backoff) until the proxy restarts. The rule is applied as written; dropping unmentioned
-//!   regions would need the server to say a region was removed.
+//! - Design note (D-DSC-04): a region the seed stops mentioning keeps its replicas until the
+//!   proxy restarts; its tunnels retry with backoff, at most every 30 s per replica. This is the
+//!   SDD's decision, written in SDD 3.7, D-DSC-04 ("A region the list stops mentioning entirely
+//!   keeps its last entries at the proxy until restart"): decommissioning a region is rare, and
+//!   expiring it safely needs an explicit signal from Stargate, since pods behind one router can
+//!   carry different region sets during a rollout.
 //! - Design note (D-DSC-04): a source state the reader does not know (`UNSPECIFIED`) counts as
-//!   not live: it never removes a replica.
+//!   not live: it never removes a replica. Neither does a live source whose region was listed
+//!   with more than [`DiscoveryConfig::max_replicas`] entries (1024, Stargate's bound per
+//!   source, applied per region): the entries over the bound are ignored, and the ones taken
+//!   are added.
+//! - Design note (D-DSC-01): replica IDs are unique across the environment, and the relay's
+//!   status, `ConnectedStargates` and Stargate's coverage are keyed by ID alone. An ID listed for
+//!   two regions (a misconfiguration Stargate keeps and warns about) stays in the list under both
+//!   keys, but [`TunnelSet`] dials only one of them, the one it already serves or else the first
+//!   by region, and reports the other as [`TunnelState::NotDialed`], so the ID-keyed maps never
+//!   mix two replicas.
 //! - Design note (D-DSC-06): a v1 list names no ingress address or SNI name. A v1 replica is
 //!   named by its advertised host and dialed at [`DiscoveryConfig::v1_ingress_address`] (the
 //!   regional stargate-k8s-router routes by SNI); without one it is listed but not dialed.

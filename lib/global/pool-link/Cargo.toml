@@ -55,6 +55,9 @@ tokio = { version = "1.52", features = ["fs", "io-util", "macros", "net", "rt", 
 tokio-util = "0.7.18"
 # Only with `discovery`: the gRPC client channel. TLS through rustls with ring as the fallback
 # provider (as `client`), verified against the platform roots or the configured CA bundle.
+# Feature unification: in a build whose tonic also has `tls-aws-lc` (Pylon), tonic gets both
+# providers and uses ring for a channel that connects before the process installs a default
+# provider. Install aws-lc-rs as the process default at startup, before any gRPC channel connects.
 tonic = { version = "0.14.6", optional = true, default-features = false, features = ["channel", "codegen", "tls-native-roots", "tls-ring"] }
 tonic-prost = { version = "0.14.6", optional = true }
 tracing = "0.1"

@@ -6,7 +6,9 @@
 //!
 //! `discovery` builds from stubs checked in under `src/discovery/pb/`, so no build needs protoc
 //! (D-DEP-07). This test regenerates them with tonic-prost-build and compares, when protoc is
-//! installed (`PROTOC`, else `protoc` on the PATH); without protoc it passes with a note. With
+//! installed (`PROTOC`, else `protoc` on the PATH). Without protoc it fails when `CI` is set (a CI
+//! job running this test must install protoc); elsewhere it passes and prints a `SKIPPED` line to
+//! the terminal, outside the test harness's output capture, so the skip shows. With
 //! `POOL_LINK_REGENERATE_STUBS=1` it writes the stubs instead: that is what
 //! `scripts/regen-discovery-stubs.sh` runs. It needs no `discovery` feature, so it also works
 //! when the checked-in stubs do not compile.
@@ -16,6 +18,7 @@
 //! - `stargate_server.rs`: the server trait, used only by the tests' in-process Stargate. It
 //!   refers to the messages of `stargate.rs` instead of repeating them.
 
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -32,6 +35,11 @@ const HEADER: &str = "\
 
 fn crate_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+}
+
+/// Whether this runs in CI (`CI` set to anything but empty, `0` or `false`).
+fn in_ci() -> bool {
+    std::env::var("CI").is_ok_and(|value| !matches!(value.as_str(), "" | "0" | "false"))
 }
 
 fn protoc() -> Option<PathBuf> {
@@ -67,7 +75,14 @@ fn generate(out: &Path, client: bool) -> String {
 #[test]
 fn checked_in_discovery_stubs_are_current() {
     let Some(protoc) = protoc() else {
-        eprintln!("protoc not found: the checked-in discovery stubs were not compared");
+        let message = "protoc not found (set PROTOC or put protoc on the PATH): the checked-in \
+                       discovery stubs were not compared with schema/watch_stargates.proto";
+        assert!(!in_ci(), "{message}; CI must install protoc for this check");
+        // Written to stderr directly: libtest captures `eprintln!` of a passing test.
+        let _ = writeln!(
+            std::io::stderr(),
+            "SKIPPED checked_in_discovery_stubs_are_current: {message}"
+        );
         return;
     };
     // SAFETY: no other thread of this test binary reads the environment (one test).

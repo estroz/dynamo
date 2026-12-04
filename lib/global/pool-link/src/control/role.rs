@@ -143,6 +143,11 @@ pub enum RolePhase {
 // replica, for readiness and metrics.
 /// What a Stargate replica makes of this pool proxy replica, as its control stream last showed
 /// ([`RelayRole::status`]).
+///
+/// The status is keyed by Stargate ID alone, as `ConnectedStargates` and Stargate's coverage are:
+/// IDs are unique across the environment (D-DSC-01). Two tunnels to replicas sharing an ID (a
+/// misconfiguration) would share one entry; the discovery tunnel set dials only one replica per
+/// ID for that reason.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MemberState {
     /// `poolHello` sent, not answered yet.

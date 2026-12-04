@@ -13,14 +13,15 @@
 //! stream can hold the last reference to the connection; a drained connection lingers briefly so
 //! a relay can pass on the last bytes. Changed:
 //!
-//! - Drain (shutdown, or the control hook) keeps accepting streams and answers each new one at
-//!   once with a retryable `draining` refusal ([`draining_refusal`]), before any response byte, so
-//!   Stargate retries it elsewhere (today on another cluster). Pylon stopped Stargate from routing to it by closing its
-//!   gRPC registration first; an L2 pool proxy has no registration, and until the control stream
-//!   reports draining (D-PXY-06) Stargate keeps sending. A stream left unread would fail when the
-//!   connection closes, and today's Stargate does not retry such a failure once it sent the body
-//!   (nvcf `http_proxy/retry.rs`, `AmbiguousDelivery`). The refused body is read and dropped
-//!   until Stargate ends its upload, and the connection closes only after the refusals are done.
+//! - Drain (shutdown, or the control hook) keeps accepting streams and answers each new one at once
+//!   with a retryable `draining` refusal ([`draining_refusal`]), before any response byte, so
+//!   Stargate retries it on a sibling replica of the same pool, or on another pool when none is
+//!   left. Pylon stopped Stargate from routing to it by closing its gRPC registration first; an L2
+//!   pool proxy has no registration, and until the control stream reports draining (D-PXY-06)
+//!   Stargate keeps sending. A stream left unread would fail when the connection closes, and
+//!   today's Stargate does not retry such a failure once it sent the body (nvcf
+//!   `http_proxy/retry.rs`, `AmbiguousDelivery`). The refused body is read and dropped until
+//!   Stargate ends its upload, and the connection closes only after the refusals are done.
 //! - A request body the handler drops unread is discarded the same way, at once, so it holds no
 //!   flow-control credit; the stream is never stopped early (Pylon kept it unread until the
 //!   response ended).
@@ -78,10 +79,9 @@ pub const DRAINING_RETRY_AFTER_MS: u64 = 1_000;
 /// `x-stargate-retryable: true`, reason `draining`, scope `transient`, retry-after
 /// [`DRAINING_RETRY_AFTER_MS`].
 ///
-/// Today's Stargate retries it on another cluster (`decide_upstream_response_retry`,
-/// `AlternateCluster`) and skips this replica's whole cluster, so with a single serving cluster
-/// the request ends as `no_ready_backends`. This changes when Stargate maps `draining` to a
-/// same-cluster sibling retry (see [`crate::refusal::RETRY_REASON_DRAINING`]).
+/// Stargate retries it on a sibling replica of the same pool first
+/// (`decide_upstream_response_retry`, `AlternateBackend`), and on another pool only when the pool
+/// has no untried replica left (see [`crate::refusal::RETRY_REASON_DRAINING`]).
 pub fn draining_refusal() -> Refusal {
     Refusal::new(StatusCode::SERVICE_UNAVAILABLE, RetryReason::Draining)
         .with_retry_after_ms(Some(DRAINING_RETRY_AFTER_MS))
@@ -221,14 +221,14 @@ impl<H: TunnelHandler> TunnelConnection<H> {
     ///
     /// On shutdown or drain the connection keeps accepting streams but answers every new one at
     /// once with [`draining_refusal`], before any response byte, so Stargate retries it elsewhere
-    /// (D-SG-04; today on another cluster). Its body is read and dropped until Stargate ends the
-    /// upload. In-flight requests run on until they finish or the drain timeout passes; then they
-    /// are cancelled. Then the control stream (if any) is finished ([`ControlContext::closing`])
-    /// and refusing continues for the close linger, which gives Stargate the chance to close
-    /// first; the refusals then get until the drain deadline (or one more close linger) to
-    /// complete, and the client closes the connection with code 0. If the connection is lost
-    /// during the drain, the drain ends at once and in-flight requests are cancelled. On
-    /// connection loss while serving, in-flight requests are cancelled at once.
+    /// (D-SG-04: a sibling replica of the same pool first). Its body is read and dropped until
+    /// Stargate ends the upload. In-flight requests run on until they finish or the drain timeout
+    /// passes; then they are cancelled. Then the control stream (if any) is finished
+    /// ([`ControlContext::closing`]) and refusing continues for the close linger, which gives
+    /// Stargate the chance to close first; the refusals then get until the drain deadline (or one
+    /// more close linger) to complete, and the client closes the connection with code 0. If the
+    /// connection is lost during the drain, the drain ends at once and in-flight requests are
+    /// cancelled. On connection loss while serving, in-flight requests are cancelled at once.
     pub async fn serve(self, shutdown: &CancellationToken) -> ConnectionEnd {
         let config = self.client.config.clone();
         let drain = shutdown.child_token();
