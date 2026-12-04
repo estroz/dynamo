@@ -137,6 +137,10 @@ impl fmt::Display for ControlFrame {
 }
 
 /// Desired state from the pool declaration (D-PRL-06, D-SG-23).
+///
+/// This is the pool's declared state, never one replica's: a replica that is shutting down keeps
+/// announcing the pool's state and instead reports its own models as draining in a `StateUpdate`.
+/// Stargate drains the whole pool if any member announces `Draining`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DesiredState {
     /// Take new and continuing conversations.
@@ -312,6 +316,10 @@ pub struct ModelStats {
 }
 
 /// Ends the pool's membership at once (D-SG-08, D-PRL-02).
+///
+/// Send it only when the pool declaration is deleted. It removes the whole pool from Stargate's view,
+/// including every other replica's routes, so a single replica's shutdown must not send it: that
+/// replica reports its models as draining, finishes in-flight work and closes its control stream.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Withdraw {
     /// Human-readable reason, for logs and the operator API.
