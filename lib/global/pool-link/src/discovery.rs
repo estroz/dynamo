@@ -19,7 +19,9 @@
 //! - SDD 3.7, D-DSC-03 (SRD PRL-05, RES-07): a listed replica is dialed as soon as the list
 //!   shows it (well within 10 s), `WARMING` ones included, at its `ingress_address` with SNI
 //!   `sni_name`; a removed or `DRAINING` one has its tunnel drained; unreachable replicas and
-//!   the seed itself are retried with jittered backoff (1 s to 30 s).
+//!   the seed itself are retried with jittered backoff (1 s to 30 s). A tunnel whose task
+//!   panics, or ends while its replica is still wanted, is restarted after its own jittered
+//!   backoff (1 s to 30 s, reset after a tunnel ran for 60 s), never in a tight loop.
 //! - SDD 3.7, D-DSC-04 (SRD DSC-09, RES-03), client side: the reader rule (a region with a
 //!   live source is replaced by its listed entries; a region whose sources are all pending or
 //!   stale keeps its previous entries and adds the listed ones); an error, the end of the
