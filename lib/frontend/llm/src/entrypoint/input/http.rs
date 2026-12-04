@@ -37,7 +37,16 @@ use dynamo_runtime::namespace::NamespaceFilter;
 pub struct HttpFrontend {
     frontend_route_extensions: Vec<FrontendRouteExtension>,
     plugins: RouterPlugins,
+    /// Explicit L2 settings; `None` reads the `DYN_L2_*` variables.
+    #[cfg(feature = "l2")]
+    l2_settings: Option<crate::l2::L2Settings>,
 }
+
+/// What the HTTP run gets about L2: the explicit settings, if any (`l2` builds only).
+#[cfg(feature = "l2")]
+type L2Input = Option<crate::l2::L2Settings>;
+#[cfg(not(feature = "l2"))]
+type L2Input = ();
 
 impl HttpFrontend {
     /// Install a resolved plugin bundle for all routers created by this frontend.
@@ -55,6 +64,15 @@ impl HttpFrontend {
         frontend_route_extensions: Vec<FrontendRouteExtension>,
     ) -> Self {
         self.frontend_route_extensions = frontend_route_extensions;
+        self
+    }
+
+    // D-PXY-13 (SRD PXY-12, PRC-03): the frontend's parsed L2 configuration, passed explicitly.
+    /// Use these L2 pool proxy settings (from the frontend's parsed flags) instead of the
+    /// `DYN_L2_*` variables. Settings with neither a seed nor a pool config keep L2 off.
+    #[cfg(feature = "l2")]
+    pub fn l2_settings(mut self, settings: crate::l2::L2Settings) -> Self {
+        self.l2_settings = Some(settings.normalized());
         self
     }
 
@@ -124,11 +142,16 @@ impl HttpFrontend {
 
         super::initialize_input(&distributed_runtime, &engine_config).await;
 
+        #[cfg(feature = "l2")]
+        let l2: L2Input = self.l2_settings;
+        #[cfg(not(feature = "l2"))]
+        let l2: L2Input = ();
         let result = run_with_router_plugins(
             distributed_runtime,
             engine_config,
             self.frontend_route_extensions,
             plugins,
+            l2,
         )
         .await;
 
@@ -165,7 +188,10 @@ async fn run_with_router_plugins(
     engine_config: EngineConfig,
     frontend_route_extensions: Vec<FrontendRouteExtension>,
     plugins: RouterPluginBuilder,
+    l2: L2Input,
 ) -> anyhow::Result<()> {
+    #[cfg(not(feature = "l2"))]
+    let () = l2;
     let local_model = engine_config.local_model();
     let mut http_service_builder = match (
         local_model.tls_cert_path(),
@@ -324,8 +350,30 @@ async fn run_with_router_plugins(
             .collect::<Vec<String>>()
     );
 
+    // D-PXY-13 (SRD PXY-12, PRC-03): the L2 tunnel starts only when `--l2-seed` and
+    // `--l2-pool-config` are set; otherwise this opens, spawns and registers nothing. The
+    // frontend's parsed settings win; a Rust entrypoint without them reads `DYN_L2_*`.
+    // D-PXY-06 (SRD PXY-09, MDL-08): it drains on the same token as the HTTP listener.
+    #[cfg(feature = "l2")]
+    let l2_tunnel = crate::l2::start_if_configured(
+        &http_service,
+        &l2.unwrap_or_else(crate::l2::L2Settings::from_env),
+        || crate::l2::L2StartOptions {
+            frontend_instance_id: distributed_runtime.connection_id(),
+            graceful: Some(distributed_runtime.register_graceful_task()),
+            ..crate::l2::L2StartOptions::new(distributed_runtime.child_token())
+        },
+    )?;
+
     let _graceful_task = distributed_runtime.register_graceful_task();
     let run_result = http_service.run(distributed_runtime.child_token()).await;
+
+    // The listener has drained; wait (bounded) for the tunnel's drain too, and stop it if the
+    // listener ended for another reason, such as a bind failure.
+    #[cfg(feature = "l2")]
+    if let Some(l2_tunnel) = l2_tunnel {
+        l2_tunnel.stop().await;
+    }
 
     // Initiate runtime shutdown whenever the server exits, including bind
     // failures, for both discovery-backed and in-process engines.

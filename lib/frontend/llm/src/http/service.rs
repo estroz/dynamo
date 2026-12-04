@@ -34,6 +34,9 @@ pub mod format_generate;
 pub mod frontend_extension;
 
 pub mod health;
+// D-PXY-13 (SRD PXY-12, PRC-03): the L2 tunnel handler exists only in `l2` builds.
+#[cfg(feature = "l2")]
+pub mod l2_tunnel;
 pub mod metrics;
 pub mod openapi_docs;
 pub mod realtime;

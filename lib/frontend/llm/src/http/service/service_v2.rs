@@ -965,6 +965,28 @@ impl HttpService {
         self.state().manager()
     }
 
+    // D-PXY-02 (SRD PXY-02, PXY-03, BKD-01): the router the L2 tunnel handler calls in process.
+    /// The axum router the HTTP listener serves, for callers that serve requests in process
+    /// (the L2 tunnel handler, `l2_tunnel`, behind the `l2` feature).
+    ///
+    /// It is the same router value [`Self::run`] hands to the listener, with every route and
+    /// layer: the system routes, the inference routes behind the readiness gate and inflight
+    /// tracking (`track_inflight_inference`, so a request served through it counts toward the
+    /// graceful drain and is refused once the service drains), the unmatched-route fallback and
+    /// the `x-request-id` echo. Only the per-connection wrapping of
+    /// `dynamo_http_server::server::serve` is not part of it: the write-idle timeout and the
+    /// `ConnectionDeadline` request extension belong to a TCP connection (the one route that
+    /// reads the extension, the batch proxy, treats it as optional).
+    ///
+    /// Call it as a tower service after `with_state(())`, as the listener does, so each route's
+    /// handler is built once. Dropping the response future or the response body cancels the
+    /// request exactly as an HTTP client disconnect does (the handlers' disconnect monitors).
+    ///
+    /// Additive (SDD 3.5, D-PXY-13): nothing in the default build calls it.
+    pub fn router(&self) -> axum::Router {
+        self.router.clone()
+    }
+
     pub fn anthropic_api_enabled(&self) -> bool {
         self.state().anthropic_api_enabled()
     }

@@ -1,0 +1,347 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+//! D-PXY-13 regression (SDD 3.5, D-PXY-13; SDD 6, D-TST-02; SRD PXY-12, PRC-03): the frontend
+//! without L2 configuration behaves as it does without the `l2` feature.
+//!
+//! The Dynamo frontend also serves with no L2 at all (a DynamoGraphDeployment on its own cluster),
+//! so the L2 integration must change nothing there. This file runs the frontend with an echo
+//! engine and router-like failing engines, no `DYN_L2_*` variable set, and direct HTTP clients.
+//! It checks the same expectations in both builds, so running it with and without the feature
+//! compares the two:
+//!
+//! ```text
+//! cargo test -p dynamo-llm --test l2_inert
+//! cargo test -p dynamo-llm --features l2 --test l2_inert
+//! ```
+//!
+//! - Responses, status codes and headers: streaming and unary chat as today; 529, 429, 503 and
+//!   404 keep their status and carry no `x-stargate-*` refusal header; a direct client's headers
+//!   reach the routes unchanged (no L2 stripping, no priority or session derivation), and
+//!   `x-dynamo-request-priority` from a direct client still sets the engine priority.
+//! - Metric names: no series names L2, Stargate, the tunnel or pool-link.
+//! - Routes: no route is added.
+//! - Outbound connections, tasks and listeners (`l2` build only, where the code exists): with no
+//!   settings, `l2::start_if_configured` returns `None` without building its start options, and
+//!   the runtime has exactly as many tasks, and the process as many open file descriptors (a QUIC
+//!   endpoint is a UDP socket), as before the call.
+
+#[allow(dead_code)]
+#[path = "common/l2_frontend.rs"]
+mod l2_frontend;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
+
+use l2_frontend::{
+    DEADLINE_MODEL, ECHO_MODEL, NOT_FOUND_MODEL, OVERLOADED_MODEL, Seen, UNAVAILABLE_MODEL,
+    frontend,
+};
+use reqwest::header::HeaderMap;
+use serde_json::{Value, json};
+use serial_test::serial;
+use tokio_util::sync::CancellationToken;
+
+/// Every L2 variable (`dynamo_llm::l2::config::L2_ENV_VARS`, which exists only in `l2` builds).
+const L2_ENV_VARS: [&str; 7] = [
+    "DYN_L2_SEED",
+    "DYN_L2_POOL_CONFIG",
+    "DYN_L2_TOKEN_FILE",
+    "DYN_L2_REPLICA_ID",
+    "DYN_L2_TLS_CA_PATH",
+    "DYN_L2_TLS_SERVER_NAME",
+    "DYN_L2_TLS_INSECURE",
+];
+
+/// Name fragments no metric of a frontend without L2 may carry.
+const L2_METRIC_TOKENS: [&str; 5] = ["l2", "stargate", "tunnel", "pool_link", "refusal"];
+
+fn unset_l2_env() -> Vec<(&'static str, Option<&'static str>)> {
+    L2_ENV_VARS.iter().map(|name| (*name, None)).collect()
+}
+
+fn client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .unwrap()
+}
+
+fn assert_no_l2_headers(headers: &HeaderMap, context: &str) {
+    for name in headers.keys() {
+        let name = name.as_str();
+        assert!(
+            !name.starts_with("x-stargate-") && !name.starts_with("x-l2-"),
+            "{context}: unexpected L2 header {name}"
+        );
+    }
+}
+
+fn chat_body(model: &str, stream: bool) -> Value {
+    json!({
+        "model": model,
+        "messages": [{"role": "user", "content": "hello"}],
+        "stream": stream,
+        "max_tokens": 64,
+    })
+}
+
+/// The metric family names in a Prometheus text exposition.
+fn metric_names(exposition: &str) -> BTreeSet<String> {
+    exposition
+        .lines()
+        .filter(|line| !line.starts_with('#') && !line.trim().is_empty())
+        .filter_map(|line| line.split(['{', ' ']).next())
+        .map(str::to_owned)
+        .collect()
+}
+
+// D-PXY-13 (SRD PXY-12, PRC-03), D-TST-02 (SRD PRC-01): direct HTTP clients see today's
+// frontend, in both builds.
+#[tokio::test]
+#[serial]
+async fn direct_http_behaviour_is_unchanged() {
+    temp_env::async_with_vars(unset_l2_env(), async {
+        let frontend = frontend();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let cancel = CancellationToken::new();
+        let server = frontend
+            .service
+            .spawn_with_listener(cancel.clone(), listener)
+            .await;
+        let client = client();
+        let chat_url = format!("{base}/v1/chat/completions");
+
+        // Streaming chat: today's status, content type and body.
+        let response = client
+            .post(&chat_url)
+            .header("x-request-id", "direct-1")
+            .json(&chat_body(ECHO_MODEL, true))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status().as_u16(), 200);
+        assert_no_l2_headers(response.headers(), "streaming chat");
+        assert_eq!(response.headers()["content-type"], "text/event-stream");
+        assert_eq!(response.headers()["x-request-id"], "direct-1");
+        let text = response.text().await.unwrap();
+        assert!(text.trim_end().ends_with("data: [DONE]"), "{text}");
+
+        // Unary chat.
+        let response = client
+            .post(&chat_url)
+            .json(&chat_body(ECHO_MODEL, false))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status().as_u16(), 200);
+        assert_no_l2_headers(response.headers(), "unary chat");
+        let body: Value = response.json().await.unwrap();
+        assert_eq!(body["choices"][0]["message"]["content"], "hello");
+
+        // D-PXY-13: 529, 429, 503 and 404 stay as they are for direct clients, with no refusal
+        // headers.
+        for (model, status) in [
+            (OVERLOADED_MODEL, 529),
+            (DEADLINE_MODEL, 429),
+            (UNAVAILABLE_MODEL, 503),
+            (NOT_FOUND_MODEL, 404),
+            ("no-such-model", 404),
+        ] {
+            for stream in [true, false] {
+                let response = client
+                    .post(&chat_url)
+                    .json(&chat_body(model, stream))
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(response.status().as_u16(), status, "{model}");
+                assert_no_l2_headers(response.headers(), model);
+                let body: Value = response.json().await.unwrap();
+                assert_eq!(body["code"], status, "{model}");
+            }
+        }
+
+        // D-PXY-13: a direct client's headers reach the routes as sent: nothing is stripped,
+        // mapped or derived, and response headers are not filtered.
+        let response = client
+            .post(format!("{base}/l2-test/headers"))
+            .header("x-stargate-conversation-key", "ck1:0123456789abcdef")
+            .header("x-priority", "100")
+            .header("x-dynamo-request-priority", "9999")
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status().as_u16(), 200);
+        assert_eq!(response.headers()["x-stargate-retryable"], "true");
+        let seen: BTreeMap<String, String> = response.json().await.unwrap();
+        assert_eq!(seen["x-stargate-conversation-key"], "ck1:0123456789abcdef");
+        assert_eq!(seen["x-priority"], "100");
+        assert_eq!(seen["x-dynamo-request-priority"], "9999");
+        assert!(!seen.contains_key("x-dynamo-request-strict-priority"));
+        assert!(!seen.contains_key("x-dynamo-session-id"));
+
+        // `x-dynamo-request-priority` from a direct client still sets the engine priority, and
+        // no session is derived from an `x-stargate-*` header.
+        frontend.echo.seen.lock().unwrap().clear();
+        let response = client
+            .post(&chat_url)
+            .header("x-dynamo-request-priority", "42")
+            .header("x-stargate-conversation-key", "ck1:0123456789abcdef")
+            .json(&chat_body(ECHO_MODEL, true))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status().as_u16(), 200);
+        let _ = response.text().await.unwrap();
+        assert_eq!(
+            frontend.echo.seen.lock().unwrap().pop(),
+            Some(Seen {
+                session: None,
+                priority: Some(42),
+            })
+        );
+
+        // Metric names: nothing L2.
+        let exposition = client
+            .get(format!("{base}/metrics"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        let names = metric_names(&exposition);
+        assert!(!names.is_empty());
+        for name in &names {
+            for token in L2_METRIC_TOKENS {
+                assert!(
+                    !name.split('_').any(|part| part == token) && !name.contains("pool_link"),
+                    "unexpected L2 metric {name}"
+                );
+            }
+        }
+
+        // Routes: none added.
+        for doc in frontend.service.route_docs() {
+            let path = doc.path();
+            assert!(
+                !path.contains("l2") || path.starts_with("/l2-test/"),
+                "unexpected route {doc}"
+            );
+            assert!(!path.contains("stargate"), "unexpected route {doc}");
+        }
+
+        cancel.cancel();
+        let _ = tokio::time::timeout(Duration::from_secs(5), server).await;
+    })
+    .await;
+}
+
+/// Open file descriptors of this process (sockets included), or `None` where `/dev/fd` is not
+/// listable.
+#[cfg(feature = "l2")]
+fn open_fds() -> Option<usize> {
+    std::fs::read_dir("/dev/fd").ok().map(Iterator::count)
+}
+
+// D-PXY-13 (SRD PXY-12, PRC-03): with the feature compiled in but no settings, the entrypoint's
+// L2 start opens no connection, starts no task, binds no listener and takes no graceful-task
+// guard. A current-thread runtime and no `.await` between the measurements make the task count
+// exact.
+#[cfg(feature = "l2")]
+#[tokio::test(flavor = "current_thread")]
+#[serial]
+async fn unconfigured_l2_starts_nothing() {
+    use dynamo_llm::l2::{L2Settings, start_if_configured};
+
+    temp_env::async_with_vars(unset_l2_env(), async {
+        let frontend = frontend();
+        let settings = L2Settings::from_env();
+        assert_eq!(settings, L2Settings::default());
+        assert!(!settings.is_requested());
+
+        let metrics = tokio::runtime::Handle::current().metrics();
+        let tasks_before = metrics.num_alive_tasks();
+        let fds_before = open_fds();
+        let started = start_if_configured(&frontend.service, &settings, || {
+            panic!("start options must not be built when L2 is not configured")
+        })
+        .unwrap();
+        let tasks_after = metrics.num_alive_tasks();
+        let fds_after = open_fds();
+
+        assert!(started.is_none());
+        assert_eq!(tasks_after, tasks_before, "an L2 task was started");
+        assert_eq!(fds_after, fds_before, "a socket or file was opened");
+    })
+    .await;
+}
+
+// D-PXY-13 (SRD PXY-12, PRC-03): the auxiliary settings alone (a token mount or trust flags in a
+// shared chart) do not turn L2 on.
+#[cfg(feature = "l2")]
+#[tokio::test(flavor = "current_thread")]
+#[serial]
+async fn auxiliary_l2_settings_alone_start_nothing() {
+    use dynamo_llm::l2::{L2Settings, start_if_configured};
+
+    let mut vars = unset_l2_env();
+    vars.retain(|(name, _)| !matches!(*name, "DYN_L2_TOKEN_FILE" | "DYN_L2_TLS_INSECURE"));
+    vars.push(("DYN_L2_TOKEN_FILE", Some("/var/run/secrets/stargate/token")));
+    vars.push(("DYN_L2_TLS_INSECURE", Some("1")));
+    temp_env::async_with_vars(vars, async {
+        let frontend = frontend();
+        let settings = L2Settings::from_env();
+        assert!(!settings.is_requested());
+        let tasks_before = tokio::runtime::Handle::current()
+            .metrics()
+            .num_alive_tasks();
+        let started = start_if_configured(&frontend.service, &settings, || {
+            panic!("start options must not be built when L2 is not configured")
+        })
+        .unwrap();
+        assert!(started.is_none());
+        assert_eq!(
+            tokio::runtime::Handle::current()
+                .metrics()
+                .num_alive_tasks(),
+            tasks_before
+        );
+    })
+    .await;
+}
+
+// Negative control for the two tests above: a configured tunnel is visible to the same
+// measurement (one more task), so an unconfigured start that spawned one would fail them.
+#[cfg(feature = "l2")]
+#[tokio::test(flavor = "current_thread")]
+#[serial]
+async fn configured_l2_is_visible_to_the_measurement() {
+    use dynamo_llm::l2::{L2StartOptions, PoolConfig, start_tunnel};
+    use dynamo_pool_link::client::{ReplicaTarget, TlsTrust, TunnelClientConfig};
+
+    let frontend = frontend();
+    let tasks_before = tokio::runtime::Handle::current()
+        .metrics()
+        .num_alive_tasks();
+    let tunnel = start_tunnel(
+        &frontend.service,
+        // Nothing listens there; the tunnel keeps retrying until stopped.
+        ReplicaTarget::from_dial_addr("127.0.0.1:9"),
+        TunnelClientConfig::new("pod-1", TlsTrust::InsecureSkipVerify),
+        PoolConfig::parse(r#"{"models": [{"name": "echo-model"}]}"#).unwrap(),
+        L2StartOptions::new(CancellationToken::new()),
+    )
+    .unwrap();
+    assert_eq!(
+        tokio::runtime::Handle::current()
+            .metrics()
+            .num_alive_tasks(),
+        tasks_before + 1
+    );
+    tunnel.stop().await;
+}
