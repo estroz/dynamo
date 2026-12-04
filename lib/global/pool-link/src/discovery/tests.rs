@@ -13,7 +13,9 @@
 //! build lists, authenticate or send heartbeats.
 
 use std::collections::VecDeque;
+use std::future::Future;
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -34,7 +36,10 @@ use super::pb::{
 use super::*;
 use crate::auth::TokenProvider;
 use crate::client::tests::{Echo, Peer, SERVER_NAME, TestStargate, v2_ack, within};
-use crate::client::{BackoffConfig, ConnectedStargates, ReplicaStatus, TunnelClient};
+use crate::client::{
+    BackoffConfig, ConnectedStargates, ControlContext, ControlStreamHook, ReplicaStatus,
+    TunnelClient,
+};
 use crate::control::tests::{Acceptor, Rules, TestLoad, declaration, member_of, wait_until};
 use crate::control::{MemberState, RelayRole};
 use crate::wire::HandshakeAck;
@@ -325,6 +330,8 @@ struct FakeReplica {
     addr: SocketAddr,
     stargate: TestStargate,
     connections: Arc<AtomicUsize>,
+    /// When each handshake was answered.
+    handshakes: Arc<Mutex<Vec<Instant>>>,
     peers: Arc<Mutex<Vec<quinn::Connection>>>,
     acceptors: Arc<Mutex<Vec<Acceptor>>>,
     accepting: tokio::task::JoinHandle<()>,
@@ -346,6 +353,7 @@ impl FakeReplica {
         let stargate = TestStargate::start();
         let addr = stargate.addr();
         let connections = Arc::new(AtomicUsize::new(0));
+        let handshakes = Arc::new(Mutex::new(Vec::new()));
         let peers = Arc::new(Mutex::new(Vec::new()));
         let acceptors = Arc::new(Mutex::new(Vec::new()));
         let endpoint = stargate.endpoint.clone();
@@ -355,6 +363,7 @@ impl FakeReplica {
         };
         let accepting = tokio::spawn({
             let connections = connections.clone();
+            let handshakes = handshakes.clone();
             let peers = peers.clone();
             let acceptors = acceptors.clone();
             async move {
@@ -365,6 +374,7 @@ impl FakeReplica {
                     let peer = Peer { connection };
                     let handshake = peer.answer(ack.clone()).await;
                     connections.fetch_add(1, Ordering::SeqCst);
+                    handshakes.lock().unwrap().push(Instant::now());
                     peers.lock().unwrap().push(peer.connection.clone());
                     if let Some(rules) = &relay {
                         let acceptor = Acceptor::accept_with(peer, handshake, rules.clone()).await;
@@ -378,6 +388,7 @@ impl FakeReplica {
             addr,
             stargate,
             connections,
+            handshakes,
             peers,
             acceptors,
             accepting,
@@ -1040,6 +1051,139 @@ async fn an_id_listed_for_two_regions_is_dialed_once() {
     .await;
     assert_eq!(east.open(), 0);
     assert_eq!(west.connections(), 1);
+    running.stop().await;
+}
+
+/// A control-stream hook that panics on the given connections (counted from 1). Its `run` is
+/// called inside the replica tunnel's own task, so a panic there ends the tunnel task: the fault
+/// `TunnelSet` must restart with a backoff.
+struct PanickingHook {
+    calls: AtomicUsize,
+    panic_on: Vec<usize>,
+}
+
+impl ControlStreamHook for PanickingHook {
+    fn run(&self, _control: ControlContext) -> Pin<Box<dyn Future<Output = ()> + Send + 'static>> {
+        let call = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+        assert!(
+            !self.panic_on.contains(&call),
+            "injected fault in the control hook, connection {call}"
+        );
+        Box::pin(async {})
+    }
+}
+
+/// A client whose control hook panics on `panic_on`, with `backoff`.
+fn panicking_client(
+    fake: &FakeReplica,
+    backoff: BackoffConfig,
+    panic_on: Vec<usize>,
+) -> TunnelClient<Echo> {
+    let mut config = fake.stargate.config();
+    config.backoff = backoff;
+    TunnelClient::new(config, Echo)
+        .unwrap()
+        .with_control_hook(Arc::new(PanickingHook {
+            calls: AtomicUsize::new(0),
+            panic_on,
+        }))
+}
+
+// D-DSC-03 (SRD PRL-05, RES-07), D-PXY-01 (SRD RES-07): a tunnel task that panics is started again
+// after a per-replica jittered backoff that doubles up to its cap (here 200-400 ms, 400-800 ms,
+// then 400-800 ms at the 800 ms cap), not at once; meanwhile its state is `Restarting` with the
+// panic message.
+#[tokio::test]
+async fn a_panicking_tunnel_is_restarted_with_backoff() {
+    let seed = TestSeed::start().await;
+    let fake = FakeReplica::start("east/sg-0", false);
+    seed.publish(environment(
+        vec![fake.info("east", StargateReplicaState::Ready)],
+        &[],
+    ));
+    let backoff = BackoffConfig {
+        initial: Duration::from_millis(200),
+        max: Duration::from_millis(800),
+        reset_after: Duration::from_secs(60),
+    };
+    let running = start(&seed, panicking_client(&fake, backoff, vec![1, 2, 3]));
+    let check = &running;
+    wait_until("a restart after the first panic", || {
+        matches!(
+            check.state("east/sg-0"),
+            Some(TunnelState::Restarting { reason, .. })
+                if reason.contains("injected fault in the control hook")
+        )
+    })
+    .await;
+    wait_until("the tunnel up after three panics", || {
+        check.connected("east/sg-0")
+    })
+    .await;
+    let handshakes = fake.handshakes.lock().unwrap().clone();
+    assert_eq!(handshakes.len(), 4, "one connection per start");
+    let gaps: Vec<Duration> = handshakes
+        .windows(2)
+        .map(|pair| pair[1] - pair[0])
+        .collect();
+    for (gap, floor) in gaps.iter().zip([200, 400, 400]) {
+        assert!(
+            *gap >= Duration::from_millis(floor),
+            "restarts back off: {gaps:?}"
+        );
+    }
+    running.stop().await;
+}
+
+// D-DSC-03 (SRD RES-07): the restart backoff starts over once a tunnel ran for `reset_after`: a
+// tunnel that served for a while and then panics is restarted at the first delay, not after the
+// doubled one its earlier panics reached.
+#[tokio::test]
+async fn the_restart_backoff_resets_after_a_long_run() {
+    let seed = TestSeed::start().await;
+    let fake = FakeReplica::start("east/sg-0", false);
+    seed.publish(environment(
+        vec![fake.info("east", StargateReplicaState::Ready)],
+        &[],
+    ));
+    // Without a reset, the fourth restart would wait 2.4 to 4.8 s; with it, 0.3 to 0.6 s.
+    let backoff = BackoffConfig {
+        initial: Duration::from_millis(300),
+        max: Duration::from_secs(10),
+        reset_after: Duration::from_millis(500),
+    };
+    // Connections 1 to 3 panic; 4 serves; the fake then closes it, the tunnel redials, and
+    // connection 5 panics.
+    let running = start(&seed, panicking_client(&fake, backoff, vec![1, 2, 3, 5]));
+    let check = &running;
+    wait_until("the tunnel up after three panics", || {
+        check.connected("east/sg-0")
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    fake.peers
+        .lock()
+        .unwrap()
+        .last()
+        .unwrap()
+        .close(0u32.into(), b"closed by the test");
+    wait_until("the restart after the fourth panic", || {
+        matches!(
+            check.state("east/sg-0"),
+            Some(TunnelState::Restarting { .. })
+        )
+    })
+    .await;
+    let Some(TunnelState::Restarting { restart_in, reason }) = running.state("east/sg-0") else {
+        unreachable!();
+    };
+    assert!(reason.contains("connection 5"), "{reason}");
+    assert!(
+        restart_in <= Duration::from_millis(600),
+        "the backoff started over: {restart_in:?}"
+    );
+    wait_until("the tunnel up again", || check.connected("east/sg-0")).await;
+    assert_eq!(fake.connections(), 6);
     running.stop().await;
 }
 
