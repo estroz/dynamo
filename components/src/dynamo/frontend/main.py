@@ -35,6 +35,7 @@ from dynamo.llm import (
     EngineType,
     EntrypointArgs,
     FrontendRoute,
+    L2Args,
     make_engine,
     run_input,
 )
@@ -565,7 +566,21 @@ async def async_main():
         elif config.kserve_grpc_server:
             await run_input(runtime, "grpc", engine)
         else:
-            await run_input(runtime, "http", engine, frontend_route_extensions)
+            # L2 pool proxy (SDD 3.5, D-PXY-13): the parsed flags, passed
+            # explicitly; with no --l2-seed / --l2-pool-config nothing L2 starts.
+            if config.l2_requested():
+                logger.info(
+                    "L2 pool proxy enabled: seed %s, pool config %s",
+                    config.l2_seed,
+                    config.l2_pool_config,
+                )
+            await run_input(
+                runtime,
+                "http",
+                engine,
+                frontend_route_extensions,
+                l2=L2Args(**config.l2_args()),
+            )
     except asyncio.exceptions.CancelledError:
         pass
 

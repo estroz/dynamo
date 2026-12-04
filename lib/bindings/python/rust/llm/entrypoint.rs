@@ -736,6 +736,74 @@ pub(crate) struct EngineConfig {
     inner: RsEngineConfig,
 }
 
+// D-PXY-13 (SRD PXY-12, PRC-03): the frontend's parsed L2 pool proxy settings, passed to the Rust
+// HTTP entrypoint explicitly (the frontend's configuration boundary: no round trip through
+// os.environ). With neither a seed nor a pool config, L2 stays off.
+/// L2 pool proxy settings for `run_input` (HTTP input only); the fields mirror the frontend's
+/// `--l2-*` flags. Settings passed here win over the `DYN_L2_*` variables, which only a Rust
+/// entrypoint started without them reads.
+#[pyclass(from_py_object)]
+#[derive(Clone, Debug, Default)]
+// Without the `l2` feature only `is_requested` reads the settings, to refuse them.
+#[cfg_attr(not(feature = "l2"), allow(dead_code))]
+pub(crate) struct L2Args {
+    seed: Option<String>,
+    pool_config: Option<PathBuf>,
+    token_file: Option<PathBuf>,
+    replica_id: Option<String>,
+    tls_ca_path: Option<PathBuf>,
+    tls_server_name: Option<String>,
+    tls_insecure: bool,
+}
+
+#[pymethods]
+impl L2Args {
+    #[allow(clippy::too_many_arguments)]
+    #[new]
+    #[pyo3(signature = (seed=None, pool_config=None, token_file=None, replica_id=None, tls_ca_path=None, tls_server_name=None, tls_insecure=false))]
+    fn new(
+        seed: Option<String>,
+        pool_config: Option<PathBuf>,
+        token_file: Option<PathBuf>,
+        replica_id: Option<String>,
+        tls_ca_path: Option<PathBuf>,
+        tls_server_name: Option<String>,
+        tls_insecure: bool,
+    ) -> Self {
+        Self {
+            seed,
+            pool_config,
+            token_file,
+            replica_id,
+            tls_ca_path,
+            tls_server_name,
+            tls_insecure,
+        }
+    }
+}
+
+impl L2Args {
+    /// Whether these settings turn L2 on: a non-blank seed or pool config.
+    fn is_requested(&self) -> bool {
+        let set = |value: Option<&str>| value.is_some_and(|value| !value.trim().is_empty());
+        set(self.seed.as_deref()) || set(self.pool_config.as_deref().and_then(|path| path.to_str()))
+    }
+
+    #[cfg(feature = "l2")]
+    fn settings(&self) -> dynamo_llm::l2::L2Settings {
+        dynamo_llm::l2::L2Settings {
+            seed: self.seed.clone(),
+            pool_config: self.pool_config.clone(),
+            token_file: self.token_file.clone(),
+            replica_id: self.replica_id.clone(),
+            tls_ca_path: self.tls_ca_path.clone(),
+            tls_server_name: self.tls_server_name.clone(),
+            tls_insecure: self.tls_insecure,
+        }
+        .normalized()
+    }
+}
+
 /// Create the backend engine wrapper to run the model.
 /// Download the model if necessary.
 #[pyfunction]
@@ -1011,15 +1079,30 @@ async fn select_engine(
 }
 
 #[pyfunction]
-#[pyo3(signature = (distributed_runtime, input, engine_config, frontend_route_extensions=None))]
+#[pyo3(signature = (distributed_runtime, input, engine_config, frontend_route_extensions=None, l2=None))]
 pub fn run_input<'p>(
     py: Python<'p>,
     distributed_runtime: Bound<'p, super::DistributedRuntime>,
     input: &str,
     engine_config: EngineConfig,
     frontend_route_extensions: Option<Py<PyAny>>,
+    l2: Option<L2Args>,
 ) -> PyResult<Bound<'p, PyAny>> {
     let input_enum: Input = input.parse().map_err(to_pyerr)?;
+    // D-PXY-13 (SRD PXY-12, PRC-03): L2 only on the HTTP input, and only in `l2` builds.
+    if l2.as_ref().is_some_and(L2Args::is_requested) {
+        if !matches!(input_enum, Input::Http) {
+            return Err(PyValueError::new_err(
+                "the L2 pool proxy (l2 seed and pool config) needs the HTTP input",
+            ));
+        }
+        if !cfg!(feature = "l2") {
+            return Err(PyValueError::new_err(
+                "this build of Dynamo has no L2 pool proxy support; build the wheel with the \
+                 `l2` Cargo feature (on by default)",
+            ));
+        }
+    }
     // Route handlers see this same object as `ctx.runtime`.
     let frontend_route_extensions = super::frontend_routes::frontend_route_extensions_from_py(
         py,
@@ -1048,9 +1131,18 @@ pub fn run_input<'p>(
     .map_err(PyValueError::new_err)?;
     crate::future_into_py(py, async move {
         if matches!(&input_enum, Input::Http) {
-            HttpFrontend::default()
+            let frontend = HttpFrontend::default()
                 .frontend_route_extensions(frontend_route_extensions)
-                .plugins(plugins)
+                .plugins(plugins);
+            // Explicit settings win over the DYN_L2_* fallback, also when they keep L2 off.
+            #[cfg(feature = "l2")]
+            let frontend = match &l2 {
+                Some(l2) => frontend.l2_settings(l2.settings()),
+                None => frontend,
+            };
+            #[cfg(not(feature = "l2"))]
+            drop(l2);
+            frontend
                 .run(distributed_runtime.inner.clone(), engine_config.inner)
                 .await
                 .map_err(to_pyerr)?;

@@ -42,6 +42,20 @@ _MAX_SESSION_AFFINITY_TTL_SECS = 31_536_000
 # chat processor, resolved by dynamo.frontend.main.
 BUILTIN_CHAT_PROCESSORS = ("dynamo", "vllm", "sglang")
 
+# L2 pool proxy flags (SDD 3.5, D-PXY-13): FrontendConfig field -> its environment
+# default (the names a Rust entrypoint started without Python reads,
+# lib/frontend/llm/src/l2/config.rs). main.py passes the parsed values to Rust
+# explicitly (dynamo.llm.L2Args); nothing is written back to the environment.
+L2_ENV_VARS = {
+    "l2_seed": "DYN_L2_SEED",
+    "l2_pool_config": "DYN_L2_POOL_CONFIG",
+    "l2_token_file": "DYN_L2_TOKEN_FILE",
+    "l2_replica_id": "DYN_L2_REPLICA_ID",
+    "l2_tls_ca_path": "DYN_L2_TLS_CA_PATH",
+    "l2_tls_server_name": "DYN_L2_TLS_SERVER_NAME",
+    "l2_tls_insecure": "DYN_L2_TLS_INSECURE",
+}
+
 
 class _ReplaceEnvList(argparse.Action):
     """Collect a repeatable flag into a list. The first value on the command
@@ -265,6 +279,15 @@ class FrontendConfig(RouterConfigBase, KvRouterConfigBase, AisPerfConfigBase):
     trust_remote_code: bool
     frontend_route_extensions: list[str]
 
+    # L2 pool proxy (SDD 3.5, D-PXY-13). L2 is on only with l2_seed and l2_pool_config.
+    l2_seed: Optional[str] = None
+    l2_pool_config: Optional[str] = None
+    l2_token_file: Optional[str] = None
+    l2_replica_id: Optional[str] = None
+    l2_tls_ca_path: Optional[str] = None
+    l2_tls_server_name: Optional[str] = None
+    l2_tls_insecure: bool = False
+
     _VALID_TOKENIZER_BACKENDS = {"default", "fastokens", "basetenkenizer"}
 
     def validate_default_chat_template_kwargs(self) -> None:
@@ -451,6 +474,48 @@ class FrontendConfig(RouterConfigBase, KvRouterConfigBase, AisPerfConfigBase):
         # Direct mode ignores the thresholds.
         if self.router_mode != "direct":
             self.log_rejection_thresholds()
+        self.validate_l2()
+
+    def l2_requested(self) -> bool:
+        """Whether the L2 pool proxy is requested: --l2-seed or --l2-pool-config is set
+        (SDD 3.5, D-PXY-13). Without either the frontend starts nothing L2."""
+        return bool(self.l2_seed or self.l2_pool_config)
+
+    def validate_l2(self) -> None:
+        """The checks the Rust entrypoint makes on the DYN_L2_* variables
+        (lib/frontend/llm/src/l2/config.rs), made here so they fail as flag errors."""
+        if not self.l2_requested():
+            return
+        if not (self.l2_seed and self.l2_pool_config):
+            raise ValueError("--l2-seed and --l2-pool-config must be set together")
+        if self.interactive or self.kserve_grpc_server:
+            mode_flag = "--interactive" if self.interactive else "--kserve-grpc-server"
+            raise ValueError(
+                "--l2-seed is only supported by the HTTP frontend, "
+                f"so it cannot be combined with {mode_flag}"
+            )
+        if self.l2_tls_ca_path and self.l2_tls_insecure:
+            raise ValueError(
+                "--l2-tls-ca-path and --l2-tls-insecure are mutually exclusive"
+            )
+        if not self.l2_tls_ca_path and not self.l2_tls_insecure:
+            raise ValueError(
+                "L2 needs --l2-tls-ca-path, or --l2-tls-insecure for local development"
+            )
+
+    def l2_args(self) -> Dict[str, Any]:
+        """Keyword arguments of ``dynamo.llm.L2Args``: the parsed L2 settings, passed
+        explicitly to the Rust HTTP entrypoint so they win over its DYN_L2_* fallback.
+        With no L2 flag every value is unset and Rust starts nothing L2 (D-PXY-13)."""
+        return {
+            "seed": self.l2_seed,
+            "pool_config": self.l2_pool_config,
+            "token_file": self.l2_token_file,
+            "replica_id": self.l2_replica_id,
+            "tls_ca_path": self.l2_tls_ca_path,
+            "tls_server_name": self.l2_tls_server_name,
+            "tls_insecure": bool(self.l2_tls_insecure),
+        }
 
 
 @register_encoder(FrontendConfig)
@@ -1142,6 +1207,90 @@ class FrontendArgGroup(ArgGroup):
             help=(
                 "Trust remote code when loading the tokenizer. Required for models "
                 "that ship custom tokenizer code (e.g. Qwen, Falcon)."
+            ),
+            env=self.env,
+        )
+
+        self._add_l2_arguments(parser)
+
+    def _add_l2_arguments(self, parser) -> None:
+        """L2 pool proxy flags (SDD 3.5, D-PXY-13). The frontend dials Stargate only
+        when --l2-seed and --l2-pool-config are set; the wheel must be built with the
+        `l2` Cargo feature (on by default)."""
+        l2 = parser.add_argument_group("L2 Pool Proxy Options")
+        add_argument(
+            l2,
+            flag_name="--l2-seed",
+            env_var="DYN_L2_SEED",
+            default=None,
+            help=(
+                "host:port of the L2 Stargate replica (or its regional ingress) "
+                "to dial. Turns the L2 pool proxy on, together with "
+                "--l2-pool-config."
+            ),
+            env=self.env,
+        )
+        add_argument(
+            l2,
+            flag_name="--l2-pool-config",
+            env_var="DYN_L2_POOL_CONFIG",
+            default=None,
+            help=(
+                "Path of the L2 pool declaration file (JSON: models, features, "
+                "routing_key, desired_state, weight). Every replica of the pool mounts "
+                "the same file."
+            ),
+            env=self.env,
+        )
+        add_argument(
+            l2,
+            flag_name="--l2-token-file",
+            env_var="DYN_L2_TOKEN_FILE",
+            default=None,
+            help=(
+                "Path of the projected service-account token (audience 'stargate') "
+                "presented to Stargate; re-read on every handshake."
+            ),
+            env=self.env,
+        )
+        add_argument(
+            l2,
+            flag_name="--l2-replica-id",
+            env_var="DYN_L2_REPLICA_ID",
+            default=None,
+            help=(
+                "This replica's L2 ID. Default: POD_UID, else HOSTNAME, else "
+                "/etc/hostname."
+            ),
+            env=self.env,
+        )
+        add_argument(
+            l2,
+            flag_name="--l2-tls-ca-path",
+            env_var="DYN_L2_TLS_CA_PATH",
+            default=None,
+            help="PEM bundle of the L2 private CA that signs Stargate's certificate.",
+            env=self.env,
+        )
+        add_argument(
+            l2,
+            flag_name="--l2-tls-server-name",
+            env_var="DYN_L2_TLS_SERVER_NAME",
+            default=None,
+            help=(
+                "TLS server name (SNI) of the Stargate replica. Default: the host of "
+                "--l2-seed, or 'stargate' when it is an IP address or localhost."
+            ),
+            env=self.env,
+        )
+        add_negatable_bool_argument(
+            l2,
+            flag_name="--l2-tls-insecure",
+            env_var="DYN_L2_TLS_INSECURE",
+            default=False,
+            help=(
+                "Do not verify Stargate's certificate. For local development only; "
+                "excludes --l2-tls-ca-path."
             ),
             env=self.env,
         )

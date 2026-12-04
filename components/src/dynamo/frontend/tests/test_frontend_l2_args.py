@@ -1,0 +1,145 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""L2 pool proxy flags (SDD 3.5, D-PXY-13; SRD PXY-12, PRC-03).
+
+The flags default to the DYN_L2_* variables and reach the Rust entrypoint
+explicitly, as ``dynamo.llm.L2Args`` (``FrontendConfig.l2_args``); with none set
+every value is unset and the frontend starts nothing L2.
+"""
+
+import argparse
+
+import pytest
+
+from dynamo.frontend.frontend_args import L2_ENV_VARS, FrontendArgGroup, FrontendConfig
+
+pytestmark = [pytest.mark.pre_merge, pytest.mark.unit, pytest.mark.gpu_0]
+
+
+@pytest.fixture(autouse=True)
+def clear_l2_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in (
+        *L2_ENV_VARS.values(),
+        "DYN_INTERACTIVE",
+        "DYN_KSERVE_GRPC_SERVER",
+    ):
+        monkeypatch.delenv(name, raising=False)
+
+
+def parse_frontend_config(argv: list[str]) -> FrontendConfig:
+    parser = argparse.ArgumentParser()
+    FrontendArgGroup().add_arguments(parser)
+    config = FrontendConfig.from_cli_args(parser.parse_args(argv))
+    config.validate()
+    return config
+
+
+L2_ARGS = [
+    "--l2-seed",
+    "stargate.us-east.l2.example:4433",
+    "--l2-pool-config",
+    "/etc/dynamo/l2/pool.json",
+]
+
+
+NO_L2 = {
+    "seed": None,
+    "pool_config": None,
+    "token_file": None,
+    "replica_id": None,
+    "tls_ca_path": None,
+    "tls_server_name": None,
+    "tls_insecure": False,
+}
+
+
+# D-PXY-13 (SRD PXY-12, PRC-03): no L2 flag, nothing L2 passed to Rust.
+def test_l2_is_off_without_flags() -> None:
+    config = parse_frontend_config([])
+    assert not config.l2_requested()
+    assert config.l2_args() == NO_L2
+
+
+def test_l2_cli_flags_become_binding_args() -> None:
+    config = parse_frontend_config(
+        [
+            *L2_ARGS,
+            "--l2-token-file",
+            "/var/run/secrets/stargate/token",
+            "--l2-replica-id",
+            "pod-uid-1",
+            "--l2-tls-ca-path",
+            "/etc/dynamo/l2/ca.pem",
+            "--l2-tls-server-name",
+            "stargate-0.us-east.l2.example",
+        ]
+    )
+    assert config.l2_requested()
+    assert config.l2_args() == {
+        "seed": "stargate.us-east.l2.example:4433",
+        "pool_config": "/etc/dynamo/l2/pool.json",
+        "token_file": "/var/run/secrets/stargate/token",
+        "replica_id": "pod-uid-1",
+        "tls_ca_path": "/etc/dynamo/l2/ca.pem",
+        "tls_server_name": "stargate-0.us-east.l2.example",
+        "tls_insecure": False,
+    }
+
+
+def test_l2_environment_variables_are_read(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("DYN_L2_SEED", "127.0.0.1:4433")
+    monkeypatch.setenv("DYN_L2_POOL_CONFIG", "/pool.json")
+    monkeypatch.setenv("DYN_L2_TLS_INSECURE", "true")
+    config = parse_frontend_config([])
+    assert config.l2_seed == "127.0.0.1:4433"
+    assert config.l2_pool_config == "/pool.json"
+    assert config.l2_tls_insecure is True
+    assert config.l2_args()["tls_insecure"] is True
+
+
+def test_cli_overrides_inherited_insecure_flag(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("DYN_L2_TLS_INSECURE", "1")
+    config = parse_frontend_config(
+        [*L2_ARGS, "--no-l2-tls-insecure", "--l2-tls-ca-path", "/ca.pem"]
+    )
+    assert config.l2_tls_insecure is False
+    assert config.l2_args()["tls_insecure"] is False
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["--l2-seed", "stargate:4433", "--l2-tls-insecure"],
+        ["--l2-pool-config", "/pool.json", "--l2-tls-insecure"],
+    ],
+)
+def test_seed_and_pool_config_go_together(argv: list[str]) -> None:
+    with pytest.raises(ValueError, match="must be set together"):
+        parse_frontend_config(argv)
+
+
+def test_l2_trust_must_be_explicit() -> None:
+    with pytest.raises(ValueError, match="--l2-tls-ca-path"):
+        parse_frontend_config(L2_ARGS)
+    with pytest.raises(ValueError, match="mutually exclusive"):
+        parse_frontend_config(
+            [*L2_ARGS, "--l2-tls-ca-path", "/ca.pem", "--l2-tls-insecure"]
+        )
+
+
+@pytest.mark.parametrize("mode", ["-i", "--kserve-grpc-server"])
+def test_l2_rejects_non_http_input(mode: str) -> None:
+    with pytest.raises(ValueError, match="--l2-seed.*HTTP frontend"):
+        parse_frontend_config([mode, *L2_ARGS, "--l2-tls-insecure"])
+
+
+# D-PXY-13: auxiliary flags alone do not turn L2 on (the Rust side ignores them with a
+# warning).
+def test_auxiliary_flags_alone_keep_l2_off() -> None:
+    config = parse_frontend_config(
+        ["--l2-token-file", "/token", "--l2-tls-ca-path", "/ca.pem"]
+    )
+    assert not config.l2_requested()

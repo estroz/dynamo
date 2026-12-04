@@ -2492,16 +2492,39 @@ class FrontendResponse:
 
     def __init__(self, status_code: int, body: object) -> None: ...
 
+class L2Args:
+    """L2 pool proxy settings for ``run_input`` (HTTP input only).
+
+    The fields mirror the frontend's ``--l2-*`` flags. With neither ``seed`` nor
+    ``pool_config`` L2 stays off. Settings passed here win over the ``DYN_L2_*``
+    variables. Requesting L2 from a wheel built without the ``l2`` Cargo feature
+    raises ``ValueError`` in ``run_input``.
+    """
+
+    def __init__(
+        self,
+        seed: Optional[str] = None,
+        pool_config: Optional[str] = None,
+        token_file: Optional[str] = None,
+        replica_id: Optional[str] = None,
+        tls_ca_path: Optional[str] = None,
+        tls_server_name: Optional[str] = None,
+        tls_insecure: bool = False,
+    ) -> None: ...
+
 def run_input(
     distributed_runtime: DistributedRuntime,
     input: str,
     engine_config: EngineConfig,
     frontend_route_extensions: Optional[Sequence[FrontendRoute]] = None,
+    l2: Optional[L2Args] = None,
 ) -> asyncio.Future[None]:
     """Start an engine, connect it to an input, and run until stopped.
 
     ``frontend_route_extensions`` supplies additional HTTP routes to the
-    frontend (HTTP input only); see ``FrontendRoute``.
+    frontend (HTTP input only); see ``FrontendRoute``. ``l2`` configures the L2
+    pool proxy (HTTP input only); without it the HTTP input reads the
+    ``DYN_L2_*`` variables.
     """
     ...
 
