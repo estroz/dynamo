@@ -12,8 +12,13 @@
 //! - Every delay is jittered (SRD RES-07); Pylon's was not.
 //! - No registration coupling: Pylon followed the endpoint its gRPC registration ack named, while
 //!   an L2 pool proxy is given the replica directly (from discovery, D-DSC-01). Following the
-//!   discovered set is D-DSC-03, a later slice.
+//!   discovered set (D-DSC-03) is `crate::discovery::TunnelSet`, which builds its tunnels with
+//!   [`ReplicaTunnel::stop_after_go_away`].
+//! - When [`ReplicaTunnel::run`] returns, the control hook forgets the replica
+//!   ([`crate::client::ControlStreamHook::forget`]): the relay's status keeps no entry for a
+//!   replica whose tunnel ended for good (D-PXY-05).
 
+use std::collections::BTreeSet;
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
 use std::time::Duration;
@@ -54,6 +59,7 @@ pub struct ReplicaTunnel<H> {
     client: TunnelClient<H>,
     target: ReplicaTarget,
     status: watch::Sender<ReplicaStatus>,
+    stop_after_go_away: bool,
 }
 
 impl<H> std::fmt::Debug for ReplicaTunnel<H> {
@@ -76,6 +82,7 @@ impl<H: TunnelHandler> ReplicaTunnel<H> {
                 client,
                 target,
                 status,
+                stop_after_go_away: false,
             },
             receiver,
         )
@@ -86,10 +93,22 @@ impl<H: TunnelHandler> ReplicaTunnel<H> {
         &self.target
     }
 
+    // D-SG-21 (SRD RES-08, DSC-03), D-DSC-03 (SRD PRL-05): after goAway the replica list decides.
+    /// Makes [`Self::run`] return [`ReplicaEnd::GoneAway`] when Stargate's `goAway` drained the
+    /// connection, instead of redialing a replica that is leaving. For a caller that follows
+    /// the replica list (`crate::discovery::TunnelSet`), which dials the replica again only
+    /// when the list shows it back. Without it, the tunnel redials with backoff.
+    pub fn stop_after_go_away(mut self) -> Self {
+        self.stop_after_go_away = true;
+        self
+    }
+
     // D-PXY-01 (SRD PXY-01, RES-07): connect, serve, back off with jitter, repeat.
     /// Connects to the replica, serves its request streams, and reconnects whenever the
     /// connection fails or ends, until `shutdown` is cancelled. Returns after a graceful drain
-    /// (see [`crate::client::TunnelConnection::serve`]) with the status [`ReplicaStatus::Stopped`].
+    /// (see [`crate::client::TunnelConnection::serve`]) with the status [`ReplicaStatus::Stopped`],
+    /// after telling the control hook to forget the replica
+    /// ([`crate::client::ControlStreamHook::forget`]).
     ///
     /// Backoff (SRD RES-07): after the `n`-th consecutive failure (from 0) the delay is drawn
     /// uniformly from `[max(initial, hi / 2), hi]` with `hi = min(max, initial * 2^(n + 1))`, so
@@ -99,9 +118,12 @@ impl<H: TunnelHandler> ReplicaTunnel<H> {
     /// resets the schedule. So a connection that Stargate keeps ending early (a refused
     /// announcement, a replica going away, an unresponsive control stream) is redialed at a
     /// growing interval, never in a fast loop.
-    pub async fn run(self, shutdown: CancellationToken) {
+    pub async fn run(self, shutdown: CancellationToken) -> ReplicaEnd {
         let config = self.client.config.clone();
         let mut backoff = Backoff::new(config.backoff.clone());
+        // Names the control hook knows this replica by, one per connection that served.
+        let mut known_as = BTreeSet::new();
+        let mut ended = ReplicaEnd::Shutdown;
         while !shutdown.is_cancelled() {
             let attempt = backoff.failures() + 1;
             self.status
@@ -119,7 +141,14 @@ impl<H: TunnelHandler> ReplicaTunnel<H> {
                             protocol_version = session.protocol_version,
                             "tunnel to Stargate replica connected"
                         );
+                        known_as.insert(
+                            session
+                                .stargate_id
+                                .clone()
+                                .unwrap_or_else(|| self.target.server_name.clone()),
+                        );
                         self.status.send_replace(ReplicaStatus::Connected(session));
+                        let went_away = connection.go_away_signal();
                         let connected_at = Instant::now();
                         let end = connection.serve(&shutdown).await;
                         if resets_backoff(&end, connected_at.elapsed(), config.backoff.reset_after) {
@@ -127,6 +156,18 @@ impl<H: TunnelHandler> ReplicaTunnel<H> {
                         }
                         match end {
                             ConnectionEnd::Shutdown(_) => break,
+                            // D-SG-21 (SRD RES-08, DSC-03): the replica is leaving; whoever
+                            // follows the replica list decides when to dial it again.
+                            ConnectionEnd::Drained(_)
+                                if self.stop_after_go_away && went_away.is_cancelled() =>
+                            {
+                                info!(
+                                    server_name = %self.target.server_name,
+                                    "Stargate replica went away; not redialing it"
+                                );
+                                ended = ReplicaEnd::GoneAway;
+                                break;
+                            }
                             ConnectionEnd::Drained(_) => "connection drained".to_owned(),
                             ConnectionEnd::Closed(error) => format!("connection closed: {error}"),
                         }
@@ -153,8 +194,26 @@ impl<H: TunnelHandler> ReplicaTunnel<H> {
                 () = tokio::time::sleep(retry_in) => {}
             }
         }
+        // D-PXY-05 (SRD PXY-08): what the control hook kept about this replica goes with the
+        // tunnel, so a replica that is gone leaves no entry behind.
+        if let Some(hook) = &self.client.control {
+            for stargate_id in &known_as {
+                hook.forget(stargate_id);
+            }
+        }
         self.status.send_replace(ReplicaStatus::Stopped);
+        ended
     }
+}
+
+/// Why [`ReplicaTunnel::run`] returned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReplicaEnd {
+    /// `shutdown` was cancelled.
+    Shutdown,
+    /// Stargate sent `goAway` and the tunnel drained; returned only by a tunnel built with
+    /// [`ReplicaTunnel::stop_after_go_away`].
+    GoneAway,
 }
 
 // D-PXY-01 (SRD RES-07): which ends of a connection start the schedule over.

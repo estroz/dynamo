@@ -105,6 +105,15 @@ pub fn draining_refusal() -> Refusal {
 pub trait ControlStreamHook: Send + Sync + 'static {
     /// Runs the control stream for one connection until the connection ends.
     fn run(&self, control: ControlContext) -> Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
+
+    /// The tunnel to the Stargate replica known as `stargate_id` (the handshake ack's
+    /// `stargateId`, else the replica's server name) ended for good: its
+    /// [`crate::client::ReplicaTunnel::run`] returned. Forget what was kept about that replica
+    /// after its last control stream ended. Called after every control stream of that tunnel
+    /// has ended or been cancelled. The default does nothing.
+    fn forget(&self, stargate_id: &str) {
+        let _ = stargate_id;
+    }
 }
 
 /// What a [`ControlStreamHook`] gets for one connection.
@@ -118,6 +127,11 @@ pub struct ControlContext {
     /// ones (bounded by the drain timeout) and closes; a [`crate::client::ReplicaTunnel`] then
     /// reconnects. Cancelled too when the client shuts down.
     pub drain: CancellationToken,
+    /// Cancel, together with [`Self::drain`], when Stargate sent `goAway` (D-SG-21). It is
+    /// [`TunnelConnection::go_away_signal`]: a replica tunnel built with
+    /// [`crate::client::ReplicaTunnel::stop_after_go_away`] then stops after the drain instead
+    /// of redialing, and the replica list decides whether to dial that replica again.
+    pub go_away: CancellationToken,
     /// Cancelled when the connection is about to end: during a drain as soon as the in-flight
     /// requests are done (before the close linger, so Stargate can drop the member and close
     /// first), and when the connection was lost. Finish the control stream and return; the client
@@ -159,6 +173,7 @@ pub struct TunnelConnection<H> {
     session: TunnelSession,
     connection: Connection,
     endpoint: Endpoint,
+    go_away: CancellationToken,
 }
 
 impl<H> std::fmt::Debug for TunnelConnection<H> {
@@ -182,12 +197,21 @@ impl<H: TunnelHandler> TunnelConnection<H> {
             session,
             connection,
             endpoint,
+            go_away: CancellationToken::new(),
         }
     }
 
     /// What the handshake established.
     pub fn session(&self) -> &TunnelSession {
         &self.session
+    }
+
+    // D-SG-21 (SRD RES-08, DSC-03, SVC-03): tells the caller that the drain was Stargate's.
+    /// Cancelled when the control-stream hook reports Stargate's `goAway`
+    /// ([`ControlContext::go_away`]). Take it before [`Self::serve`]; after a
+    /// [`ConnectionEnd::Drained`] it tells whether Stargate is leaving.
+    pub fn go_away_signal(&self) -> CancellationToken {
+        self.go_away.clone()
     }
 
     // D-PXY-01 (SRD PXY-01), D-PXY-02 (SRD PXY-02, PXY-03): one task per request stream until
@@ -383,6 +407,7 @@ impl<H: TunnelHandler> TunnelConnection<H> {
             connection: self.connection.clone(),
             drain: drain.clone(),
             closing: closing.clone(),
+            go_away: self.go_away.clone(),
         })))
     }
 }
