@@ -137,6 +137,10 @@ impl fmt::Display for ControlFrame {
 }
 
 /// Desired state from the pool declaration (D-PRL-06, D-SG-23).
+///
+/// This is the pool's declared state, never one replica's: a replica that is shutting down keeps
+/// announcing the pool's state and instead reports its own models as draining in a `StateUpdate`.
+/// Stargate drains the whole pool if any member announces `Draining`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DesiredState {
     /// Take new and continuing conversations.
@@ -156,7 +160,8 @@ pub struct PoolHello {
     /// Replica incarnation (random, non-zero, chosen at process start).
     pub incarnation: u64,
     /// Revision within the incarnation, shared with [`StateUpdate::revision`]; increases with
-    /// every frame that changes state.
+    /// every frame that changes state. Stargate tracks revisions per control stream, so a proxy
+    /// that reconnects starts its new stream with a `PoolHello` and a full `StateUpdate`.
     pub revision: u64,
     /// Backend kind name from pool-link `names` (D-PRL-07).
     pub backend_kind: String,
@@ -193,7 +198,9 @@ pub struct ModelAnnouncement {
 /// a heartbeat that only renews freshness. See the module docs, "Freshness".
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct StateUpdate {
-    /// Revision within the incarnation; Stargate acks the highest it applied.
+    /// Revision within the incarnation; Stargate acks the highest it applied. A heartbeat (no
+    /// models) may repeat the current revision; any other frame that is not newer is acked
+    /// without being applied.
     pub revision: u64,
     /// Changed models, at most [`MAX_MODELS_PER_FRAME`].
     pub models: Vec<ModelState>,
@@ -312,6 +319,10 @@ pub struct ModelStats {
 }
 
 /// Ends the pool's membership at once (D-SG-08, D-PRL-02).
+///
+/// Send it only when the pool declaration is deleted. It removes the whole pool from Stargate's view,
+/// including every other replica's routes, so a single replica's shutdown must not send it: that
+/// replica reports its models as draining, finishes in-flight work and closes its control stream.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Withdraw {
     /// Human-readable reason, for logs and the operator API.
@@ -337,7 +348,8 @@ impl fmt::Debug for TokenRefresh {
 /// Stargate's answer to a proxy frame.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Ack {
-    /// Highest revision Stargate applied from the replica's current incarnation.
+    /// Highest revision Stargate applied on this control stream from the replica's current
+    /// incarnation.
     pub accepted_revision: u64,
     /// `None` when accepted; otherwise why the frame was rejected.
     pub rejected_reason: Option<String>,
