@@ -92,7 +92,8 @@
 //! Rejoining (D-PRL-02): `withdraw` carries the declaration's `generation`, and Stargate refuses
 //! older generations of a withdrawn pool. The frontend keeps reading the file after a withdraw:
 //! when it comes back with a strictly higher `generation` (the declaration was recreated), the
-//! pool is announced again and the tunnels are dialed again, without a restart. With the same, a
+//! pool is announced again and the tunnels are dialed again, without a restart, and `/health`
+//! stays ready throughout (the first-join gate applies only to a new process). With the same, a
 //! lower or no `generation`, or after withdrawing a declaration without one, the pool stays
 //! withdrawn (logged once per change of the file) until a higher generation arrives or the
 //! process restarts.

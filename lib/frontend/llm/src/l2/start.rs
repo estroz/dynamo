@@ -47,8 +47,11 @@
 //!   still read afterwards, as pool-link's `control` docs ask of an embedder: a declaration that
 //!   comes back with a strictly higher generation ends the withdrawal (`RelayRole::set_declaration`
 //!   returns the role to serving) and the tunnels are dialed again (a new run of the replica
-//!   tunnel, or of the follower and the tunnel set); one with the same, a lower or no generation
-//!   is stored for a restart and the pool stays withdrawn, logged once per change of the file. A declaration mounted from a ConfigMap is
+//!   tunnel, or of the follower and the tunnel set, which waits up to [`REJOIN_LIST_WAIT`] for
+//!   the seed's fresh replica list before dialing, rather than the list from before the
+//!   withdraw); one with the same, a lower or no generation is stored for a restart and the pool
+//!   stays withdrawn, logged once per change of the file (a file the role refuses is logged with
+//!   the reason). A declaration mounted from a ConfigMap is
 //!   deleted by removing its key from the ConfigMap: the kubelet then removes the file. Deleting
 //!   the whole ConfigMap usually leaves the mounted file in place, so nothing is withdrawn and
 //!   the pool leaves Stargate only when its proxies stop, through the lease.
@@ -59,9 +62,12 @@
 //!   least one Stargate replica (`RelayRole::status`), so a rollout waits for a new replica to
 //!   join. The gate is sticky: once passed, readiness follows the frontend's own state only, so a
 //!   Stargate or discovery outage never makes the pool NotReady (D-DSC-04). A withdraw (the
-//!   declaration deleted) opens it too, so the frontend is ready for direct clients; a rejoin
-//!   after it (a higher generation) closes it again until the first join. Membership
-//!   per Stargate replica stays observable as a metric (`super::metrics`).
+//!   declaration deleted) opens it too, so the frontend is ready for direct clients, and a rejoin
+//!   after it (a higher generation) leaves it open: the first-join gate holds back a new
+//!   process during a rollout, while on a rejoin every replica reads the same file at once, so
+//!   closing it would empty the Service for direct clients (for a whole Stargate outage, if one
+//!   is under way), although the frontend has been serving them throughout. Membership per
+//!   Stargate replica stays observable as a metric (`super::metrics`).
 //! - SDD 3.5, D-PXY-06 (SRD PXY-09, MDL-08) and D-PRL-02 (SRD PRL-02): on the frontend's shutdown
 //!   (SIGTERM cancels the runtime's endpoint token, the same token the HTTP listener drains on),
 //!   and on [`L2Tunnel::stop`], the role first reports every model draining on every control
@@ -99,7 +105,9 @@ use dynamo_pool_link::control::{
     DeclarationFileError, MemberState, PoolDeclaration, ReadDeclaration, RelayRole, RelayTiming,
     RolePhase, read_declaration,
 };
-use dynamo_pool_link::discovery::{Discovery, DiscoveryConfig, ReplicaKey, TunnelSet, TunnelState};
+use dynamo_pool_link::discovery::{
+    Discovery, DiscoveryConfig, DiscoveryStatus, ReplicaKey, TunnelSet, TunnelState,
+};
 use dynamo_pool_link::names::BackendKind;
 use dynamo_runtime::utils::GracefulTaskGuard;
 use tokio::sync::{Notify, watch};
@@ -124,6 +132,9 @@ pub const DEFAULT_DRAINING_REPORT_TIMEOUT: Duration = Duration::from_secs(2);
 pub const DEFAULT_WITHDRAW_TIMEOUT: Duration = Duration::from_secs(2);
 /// Consecutive polls that must find the declaration file missing before it counts as deleted.
 pub const DELETION_POLLS: u32 = 2;
+/// Longest a rejoin waits for the discovery seed's fresh replica list before it dials the list
+/// kept from before the withdraw (5 s, the follower's bound on opening a stream).
+pub const REJOIN_LIST_WAIT: Duration = Duration::from_secs(5);
 /// Name of the `/health` readiness condition the L2 start adds: unmet until this replica first
 /// becomes a member of a Stargate replica (see [`L2Tunnel::has_joined`]).
 pub const MEMBERSHIP_CONDITION: &str = "l2_membership";
@@ -328,7 +339,7 @@ impl L2Tunnel {
 
     /// Whether the `/health` membership gate is open: this replica has been a member of at least
     /// one Stargate replica at some point, or its declaration was withdrawn. Once open it stays
-    /// open (D-PXY-05), except that a rejoin after a withdraw closes it until the next first join.
+    /// open (D-PXY-05), a rejoin after a withdraw included.
     pub fn has_joined(&self) -> bool {
         self.joined.is_open(&self.role)
     }
@@ -369,8 +380,8 @@ fn any_member(status: &BTreeMap<String, MemberState>) -> bool {
 // D-PXY-05 (SRD PXY-08, MDL-02): readiness waits for the first membership only.
 /// The `/health` membership gate: closed until this replica first becomes a member of a Stargate
 /// replica, then open for good, so a Stargate or discovery outage never makes the pool NotReady.
-/// A withdraw opens it too; a rejoin after the withdraw closes it until the next first join.
-/// Cheap to clone; clones share the state.
+/// A withdraw opens it too, and a rejoin after it leaves it open. Cheap to clone; clones share the
+/// state.
 #[derive(Clone, Debug, Default)]
 struct MembershipGate(Arc<AtomicBool>);
 
@@ -378,11 +389,6 @@ impl MembershipGate {
     /// Opens the gate.
     fn open(&self) {
         self.0.store(true, Ordering::Release);
-    }
-
-    /// Closes the gate again, for a rejoin after a withdraw: the first-join rule applies anew.
-    fn close(&self) {
-        self.0.store(false, Ordering::Release);
     }
 
     /// Whether the gate is open, opening it if `role` counts as a member now (a probe can see the
@@ -533,7 +539,10 @@ impl Links {
     // D-DSC-04 (SRD DSC-09, RES-03): the follower and the tunnel set run side by side; a seed
     // outage changes no tunnel. On `shutdown` the set drains every tunnel.
     /// Runs until `shutdown` is cancelled and every tunnel has drained. Can run again afterwards.
-    async fn run(&self, shutdown: CancellationToken) {
+    /// With `fresh_list` (a rejoin), the tunnel set waits up to [`REJOIN_LIST_WAIT`] for the
+    /// seed's first answer, so it dials the current replica list rather than the one kept from the
+    /// previous run; past the wait (a seed outage) it dials the kept list (D-DSC-04).
+    async fn run(&self, shutdown: CancellationToken, fresh_list: bool) {
         match self {
             Self::Replica {
                 client,
@@ -567,7 +576,19 @@ impl Links {
                 status.send_replace(current.borrow().clone());
             }
             Self::Discovery { discovery, tunnels } => {
-                tokio::join!(discovery.run(shutdown.clone()), tunnels.run(shutdown));
+                let follow = discovery.run(shutdown.clone());
+                tokio::pin!(follow);
+                if fresh_list {
+                    let mut status = discovery.status_watch();
+                    let live =
+                        status.wait_for(|status| matches!(status, DiscoveryStatus::Live { .. }));
+                    tokio::select! {
+                        () = &mut follow => return,
+                        _ = live => {}
+                        () = tokio::time::sleep(REJOIN_LIST_WAIT) => {}
+                    }
+                }
+                tokio::join!(follow, tunnels.run(shutdown));
             }
         }
     }
@@ -841,16 +862,19 @@ async fn read_done(
     }
 }
 
-/// What a declaration read means for the tunnels, while they run.
+/// What a declaration read means for the tunnels.
 enum Applied {
-    /// Nothing to do, or done.
+    /// Nothing to do, or done (an invalid file is logged).
     Continue,
     /// The declaration was deleted: withdraw the pool.
     Withdraw,
+    /// The role refused the declaration (`RelayRole::set_declaration`), for this reason; the last
+    /// good one stays.
+    Refused(String),
 }
 
 /// Announces a changed declaration (`RelayRole::set_declaration`) and keeps the handler's and the
-/// load source's declared models in step; logs an invalid one.
+/// load source's declared models in step; logs an invalid file. The caller logs a refusal.
 fn apply_declaration(
     event: DeclarationEvent,
     watcher: &DeclarationWatcher,
@@ -875,10 +899,7 @@ fn apply_declaration(
                     load.refresh();
                     role.load_changed();
                 }
-                Err(error) => tracing::warn!(
-                    %error,
-                    "L2 pool declaration refused; keeping the last good one"
-                ),
+                Err(error) => return Applied::Refused(error.to_string()),
             }
             Applied::Continue
         }
@@ -905,10 +926,11 @@ fn apply_declaration(
 ///
 /// When the declaration is deleted it withdraws the pool and closes the tunnels, then keeps
 /// reading the declaration file: a declaration with a higher generation than the withdrawn one
-/// ends the withdrawal (`RelayRole::set_declaration`), and the tunnels are dialed again, with the
-/// readiness gate closed until the first join (D-PRL-02, the embedder steps of pool-link's
-/// `control` docs). An equal, lower or missing generation leaves the pool withdrawn (logged once
-/// per change of the file).
+/// ends the withdrawal (`RelayRole::set_declaration`), and the tunnels are dialed again, the
+/// readiness gate staying open (D-PRL-02, the embedder steps of pool-link's `control` docs). With
+/// discovery, the rejoin waits up to [`REJOIN_LIST_WAIT`] for the seed's fresh list. An equal,
+/// lower or missing generation leaves the pool withdrawn (logged once per change of the file).
+/// SIGTERM during the withdraw handshake ends the wait for Stargate's answer at once.
 async fn run_tunnel(task: TunnelTask) {
     let TunnelTask {
         links,
@@ -937,10 +959,12 @@ async fn run_tunnel(task: TunnelTask) {
     let model_updates = options.model_updates.clone();
     let mut membership = role.status_watch();
     let mut reading: Option<JoinHandle<DeclarationRead>> = None;
+    // A rejoin dials the seed's fresh replica list, not the one from before the withdraw.
+    let mut fresh_list = false;
     loop {
         // One run of the tunnels: until the frontend shuts down, or the declaration is deleted.
         let session = tunnel_shutdown.child_token();
-        let run = links.run(session.clone());
+        let run = links.run(session.clone(), fresh_list);
         tokio::pin!(run);
         let withdrawn = loop {
             tokio::select! {
@@ -977,9 +1001,15 @@ async fn run_tunnel(task: TunnelTask) {
                     reading = None;
                     let Some(watcher) = watcher.as_mut() else { continue };
                     let event = watcher.apply(read);
-                    if let Applied::Withdraw =
-                        apply_declaration(event, watcher, &role, &declared, &load)
-                    {
+                    let applied = apply_declaration(event, watcher, &role, &declared, &load);
+                    if let Applied::Refused(reason) = &applied {
+                        tracing::warn!(
+                            path = %watcher.path.display(),
+                            %reason,
+                            "L2 pool declaration refused; keeping the last good one"
+                        );
+                    }
+                    if let Applied::Withdraw = applied {
                         // D-PRL-02 (SRD PRL-02, DSC-07): the pool's declaration is gone.
                         tracing::warn!(
                             path = %watcher.path.display(),
@@ -993,9 +1023,13 @@ async fn run_tunnel(task: TunnelTask) {
                         let withdraw =
                             role.withdraw("pool declaration deleted", options.withdraw_timeout);
                         tokio::pin!(withdraw);
+                        // SIGTERM only ends the wait for Stargate's answer sooner; the role is
+                        // withdrawn already, and the task then stops while withdrawn.
                         tokio::select! {
                             () = &mut run => return,
                             _ = &mut withdraw => {}
+                            () = frontend_shutdown.cancelled() => {}
+                            () = stop_requested.cancelled() => {}
                         }
                         break true;
                     }
@@ -1053,8 +1087,17 @@ async fn run_tunnel(task: TunnelTask) {
                         DeclarationEvent::Changed(declaration) => declaration.generation,
                         _ => None,
                     };
-                    apply_declaration(event, watcher, &role, &declared, &load);
+                    let applied = apply_declaration(event, watcher, &role, &declared, &load);
                     if !changed {
+                        continue;
+                    }
+                    if let Applied::Refused(reason) = applied {
+                        tracing::warn!(
+                            path = %watcher.path.display(),
+                            generation = ?offered,
+                            %reason,
+                            "recreated L2 pool declaration refused; the pool stays withdrawn"
+                        );
                         continue;
                     }
                     if !matches!(role.phase(), RolePhase::Withdrawn { .. }) {
@@ -1079,8 +1122,9 @@ async fn run_tunnel(task: TunnelTask) {
         if !rejoin {
             return;
         }
-        // D-PXY-05 (SRD PXY-08, MDL-02): the first-join rule applies again.
-        joined.close();
+        // D-PXY-05 (SRD PXY-08, MDL-02): the gate stays open: the frontend kept serving direct
+        // clients through the withdrawal, and every replica rejoins at once.
         load.refresh();
+        fresh_list = true;
     }
 }

@@ -649,3 +649,66 @@ async fn a_higher_generation_redials_every_listed_replica() {
     assert_eq!(get(&frontend, "/health").await.0, 200);
     tunnel.stop().await;
 }
+
+// D-PRL-02 (SRD PRL-02, DSC-07), D-DSC-03 (SRD PRL-05): a rejoin dials the seed's current list,
+// not the one from before the withdraw: a replica that left the list meanwhile is not dialed.
+#[tokio::test]
+async fn a_rejoin_dials_the_fresh_replica_list() {
+    const GENERATION: u64 = 1_796_083_200_000;
+    let pool_json = |generation: u64| {
+        format!(r#"{{"generation": {generation}, "models": [{{"name": "{ECHO_MODEL}"}}]}}"#)
+    };
+    let frontend = frontend();
+    let ca = TestCa::new();
+    let a = ListedStargate::start(&ca, SG_A);
+    let b = ListedStargate::start(&ca, SG_B);
+    let seed = TestSeed::start().await;
+    seed.publish(environment(vec![
+        a.info(REPLICA_READY),
+        b.info(REPLICA_READY),
+    ]));
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("pool.json");
+    std::fs::write(&path, pool_json(GENERATION)).unwrap();
+    let shutdown = CancellationToken::new();
+    let tunnel = start_discovery(
+        &frontend.service,
+        discovery_config(&seed),
+        ca.client_config(),
+        PoolDeclaration::parse(&pool_json(GENERATION), BackendKind::Dynamo)
+            .unwrap()
+            .declaration,
+        Some(path.clone()),
+        L2StartOptions {
+            declaration_poll: Duration::from_millis(50),
+            withdraw_timeout: Duration::from_millis(500),
+            ..options(&shutdown)
+        },
+    )
+    .unwrap();
+    let (connection_b, _) = b.tunnel(1).await;
+    a.tunnel(1).await;
+    wait_until("both members", || {
+        member(&tunnel, SG_A) && member(&tunnel, SG_B)
+    })
+    .await;
+
+    std::fs::remove_file(&path).unwrap();
+    within(connection_b.closed()).await;
+    wait_until("the tunnel set down", || {
+        tunnel.links().tunnels().is_empty()
+    })
+    .await;
+
+    // B leaves the list while the pool is withdrawn; then the declaration is recreated. The seed
+    // answers the rejoin's stream after 300 ms: dialing the kept list would reach B first.
+    seed.publish(environment(vec![a.info(REPLICA_READY)]));
+    seed.set_delay(Duration::from_millis(300));
+    std::fs::write(&path, pool_json(GENERATION + 1)).unwrap();
+    a.tunnel(2).await;
+    wait_until("A a member again", || member(&tunnel, SG_A)).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(b.accepted(), 1, "B, gone from the list, was dialed again");
+    assert!(tunnel_state(&tunnel, SG_B).is_none());
+    tunnel.stop().await;
+}
