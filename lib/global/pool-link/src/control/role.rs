@@ -134,14 +134,19 @@ pub enum RolePhase {
     /// This replica is shutting down: every model is reported as draining
     /// ([`RelayRole::report_replica_draining`]). The pool's desired state is unchanged.
     ReplicaDraining,
-    /// The pool's declaration was deleted: `withdraw` was sent ([`RelayRole::withdraw`]) and
-    /// nothing more is announced, until a declaration with a generation above `generation`
-    /// arrives.
+    /// The pool's declaration was deleted, and nothing more is announced until a declaration
+    /// with a generation above `generation` arrives. Either this replica read the deletion and
+    /// sent `withdraw` ([`RelayRole::withdraw`]), or Stargate refused its announcement with
+    /// `pool withdrawn` (a sibling replica withdrew the pool first, and Stargate holds its
+    /// tombstone): the role withdraws as if it had sent `withdraw` itself, without sending one.
+    /// The embedder handles both alike: it closes its tunnels.
     Withdrawn {
-        /// The reason sent in `withdraw`.
+        /// The reason sent in `withdraw`, or Stargate's refusal (`pool withdrawn at generation
+        /// N`, or `pool withdrawn without a generation after this replica started`).
         reason: String,
-        /// Generation of the withdrawn declaration, sent in `withdraw` (D-PRL-02); `None` when
-        /// it had none, and then only a restart ends the withdrawal.
+        /// Generation of the withdrawn declaration (D-PRL-02): the one sent in `withdraw`, or the
+        /// one the refused `poolHello` announced. `None` when it had none, and then only a
+        /// restart ends the withdrawal.
         generation: Option<u64>,
     },
 }
@@ -161,12 +166,14 @@ pub enum MemberState {
     Joining,
     /// Stargate accepted the announcement: it routes to this replica.
     Member,
-    /// Stargate does not count this replica as a member. `reason` is its refusal, or why the
-    /// control stream ended. A refusal that invites a retry is retried with backoff on the same
-    /// stream; a permanent one (identity, routing key not the declared one, declaration, stale
-    /// incarnation) is a configuration error and is not retried until the declaration changes.
+    /// Stargate does not count this replica as a member. `reason` is its refusal, why the
+    /// control stream ended, or `pool withdrawn` once Stargate answered the `withdraw`
+    /// ([`RelayRole::withdraw`]). A refusal that invites a retry is retried with backoff on the
+    /// same stream; a permanent one (identity, routing key not the declared one, declaration,
+    /// stale incarnation) is a configuration error and is not retried until the declaration
+    /// changes.
     NotMember {
-        /// Stargate's refusal, or why the stream ended.
+        /// Stargate's refusal, why the stream ended, or `pool withdrawn`.
         reason: String,
     },
     /// Stargate stopped answering control frames for longer than the liveness bound; the
@@ -267,6 +274,10 @@ pub(crate) struct Shared {
     /// lock: a withdrawn role that rejoins returns to [`RolePhase::ReplicaDraining`], not to
     /// serving, when this replica was draining.
     replica_draining: AtomicBool,
+    /// The current withdrawal was learned from Stargate's refusal ([`Shared::learn_withdrawal`]),
+    /// not sent: no stream sends `withdraw` for it. Written only under the `phase` lock, so a
+    /// reader holding a borrow of `phase` sees the value that goes with it.
+    pub(crate) withdrawal_learned: AtomicBool,
     pub(crate) sessions: watch::Sender<BTreeMap<u64, SessionReport>>,
     /// Member state per Stargate ID, with the session that set it last.
     pub(crate) status: watch::Sender<BTreeMap<String, (u64, MemberState)>>,
@@ -275,6 +286,33 @@ pub(crate) struct Shared {
 }
 
 impl Shared {
+    // D-PRL-02 (SRD PRL-02, DSC-07): Stargate holds the pool's tombstone.
+    /// Stargate refused a `poolHello` announcing `generation` with `pool withdrawn`: a sibling
+    /// replica withdrew the pool. The role withdraws as if it had sent `withdraw` itself, without
+    /// sending one (Stargate knows). Returns whether it did: not when the role is withdrawn
+    /// already, nor when the declaration has a higher generation by now, or has one while the
+    /// refused announcement had none (its `poolHello` follows, and Stargate admits it).
+    pub(crate) fn learn_withdrawal(&self, reason: &str, generation: Option<u64>) -> bool {
+        self.phase.send_if_modified(|phase| {
+            if matches!(phase, RolePhase::Withdrawn { .. }) {
+                return false;
+            }
+            // A refused announcement without a generation is older than a declaration with one.
+            let current = self.declaration.borrow().generation;
+            if let Some(current) = current
+                && generation.is_none_or(|refused| current > refused)
+            {
+                return false;
+            }
+            self.withdrawal_learned.store(true, Ordering::Relaxed);
+            *phase = RolePhase::Withdrawn {
+                reason: reason.to_owned(),
+                generation,
+            };
+            true
+        })
+    }
+
     /// A revision greater than every revision handed out before.
     pub(crate) fn next_revision(&self) -> u64 {
         self.revision.fetch_add(1, Ordering::Relaxed) + 1
@@ -431,6 +469,7 @@ impl RelayRoleBuilder {
                 revision: AtomicU64::new(0),
                 phase: watch::Sender::new(RolePhase::Serving),
                 replica_draining: AtomicBool::new(false),
+                withdrawal_learned: AtomicBool::new(false),
                 sessions: watch::Sender::new(BTreeMap::new()),
                 status: watch::Sender::new(BTreeMap::new()),
                 next_session: AtomicU64::new(0),
@@ -489,6 +528,11 @@ impl RelayRole {
     /// [`Self::withdraw`] advises), it dials them again (a new `TunnelSet::run` or replica
     /// tunnels); new streams announce at once. Watch for it with [`Self::phase_watch`], or check
     /// [`Self::phase`] after this call.
+    ///
+    /// A rejoin that comes before a stream sent its `withdraw` (the stream's ack window was
+    /// full, or it saw the withdrawal and the rejoin as one phase change) supersedes that
+    /// `withdraw`: the stream sends the new declaration's `poolHello` instead, and a pending
+    /// [`Self::withdraw`] call returns `false` at its timeout.
     pub fn set_declaration(&self, declaration: PoolDeclaration) -> Result<(), RelayError> {
         declaration.validate()?;
         let generation = declaration.generation;
@@ -506,6 +550,9 @@ impl RelayRole {
                 generation: Some(withdrawn),
                 ..
             } if generation.is_some_and(|generation| generation > *withdrawn) => {
+                self.shared
+                    .withdrawal_learned
+                    .store(false, Ordering::Relaxed);
                 *phase = if self.shared.replica_draining.load(Ordering::Relaxed) {
                     RolePhase::ReplicaDraining
                 } else {
@@ -621,8 +668,14 @@ impl RelayRole {
     /// replica's shutdown ([`Self::report_replica_draining`]).
     ///
     /// Waits, up to `timeout`, until Stargate answered on every open control stream; returns
-    /// whether it did. Afterwards the tunnels may be shut down: Stargate closes a stream that
-    /// announces nothing. Keep watching the declaration file to rejoin when it is recreated.
+    /// whether it did. An answered stream's status is then `NotMember` with the reason
+    /// `pool withdrawn` ([`Self::status`]). Afterwards the tunnels may be shut down: Stargate
+    /// closes a stream that announces nothing. Keep watching the declaration file to rejoin when
+    /// it is recreated.
+    ///
+    /// If the role withdrew already because Stargate refused its announcement with
+    /// `pool withdrawn` ([`RolePhase::Withdrawn`]), nothing is sent (Stargate knows), and this
+    /// returns `true` once every stream has gone quiet.
     pub async fn withdraw(&self, reason: impl Into<String>, timeout: Duration) -> bool {
         let reason = reason.into();
         let generation = self.shared.declaration.borrow().generation;
@@ -630,6 +683,9 @@ impl RelayRole {
             if matches!(phase, RolePhase::Withdrawn { .. }) {
                 return false;
             }
+            self.shared
+                .withdrawal_learned
+                .store(false, Ordering::Relaxed);
             *phase = RolePhase::Withdrawn { reason, generation };
             true
         });

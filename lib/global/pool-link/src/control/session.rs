@@ -21,6 +21,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tokio::time::Instant;
@@ -55,20 +56,22 @@ pub const MAX_UNANSWERED_FRAMES: usize = 4;
 const UNRESPONSIVE_HEARTBEATS: u32 = 3;
 
 // D-PRL-01 (SRD PRL-01, DSC-04), D-SEC-05 (SRD PSA-08, PSA-09, PSA-10, DSC-10), D-SEC-07 (SRD
-// PSA-11): refusals a retry cannot fix.
+// PSA-11), D-PRL-02 (SRD PRL-02, DSC-07): refusals a retry cannot fix.
 /// Prefixes of `poolHello` refusals that announcing again cannot fix: the identity, the routing
-/// key, the declaration or the incarnation is wrong (nvcf `tunnel/reverse/control.rs`
+/// key, the declaration or the incarnation is wrong, or the pool was withdrawn (Stargate holds its
+/// tombstone: [`POOL_WITHDRAWN`], which also withdraws the role) (nvcf `tunnel/reverse/control.rs`
 /// `on_hello`, `routing_state/pool_view.rs` `AdmitRefusal`). Any other refusal is retried with
 /// backoff: `membership ended while joining; send poolHello again`; `pool already registers
 /// over the registration stream` (a migration in progress); and `pool is a member under another
 /// routing key`, which ends when the replicas announcing the other key leave (a rollout that
 /// changes the key).
-const PERMANENT_HELLO_REFUSALS: [&str; 5] = [
+const PERMANENT_HELLO_REFUSALS: [&str; 6] = [
     "poolHello replica_id and incarnation must match the handshake",
     "identity lacks the publish right",
     "routing key is not the one declared for this pool",
     "unknown backend kind",
     "stale incarnation",
+    POOL_WITHDRAWN,
 ];
 
 fn is_permanent_refusal(reason: &str) -> bool {
@@ -76,6 +79,11 @@ fn is_permanent_refusal(reason: &str) -> bool {
         .iter()
         .any(|prefix| reason.starts_with(prefix))
 }
+
+/// The status reason of a stream whose pool was withdrawn ([`MemberState::NotMember`]), and the
+/// prefix of Stargate's refusals of an announcement of a withdrawn pool (`pool withdrawn at
+/// generation N`, `pool withdrawn without a generation after this replica started`).
+const POOL_WITHDRAWN: &str = "pool withdrawn";
 
 /// Rejections logged at `warn` per stream before the log thins out to one in this many.
 const REJECTION_LOG_FIRST: u64 = 5;
@@ -125,11 +133,21 @@ fn same_state(a: &PoolShare, b: &PoolShare) -> bool {
     values(a) == values(b)
 }
 
-/// A frame sent and not answered yet. Stargate answers frames in order.
+/// A frame sent and not answered yet, with the stream's epoch when it was sent
+/// ([`Session::epoch`]). Stargate answers frames in order.
+#[derive(Debug, Clone)]
+struct Awaiting {
+    epoch: u64,
+    sent: Sent,
+}
+
+/// What was sent.
 #[derive(Debug, Clone)]
 enum Sent {
     Hello {
         models: BTreeSet<String>,
+        /// The declaration generation announced.
+        generation: Option<u64>,
     },
     State {
         revision: u64,
@@ -295,7 +313,10 @@ struct Session {
     /// No ack for this long while frames wait: Stargate is unresponsive.
     liveness: Duration,
     /// Frames sent and not answered yet, oldest first; at most [`MAX_UNANSWERED_FRAMES`].
-    awaiting: VecDeque<Sent>,
+    awaiting: VecDeque<Awaiting>,
+    /// Rejoins so far ([`Self::rejoin`]). An answer to a frame sent in an earlier epoch is about
+    /// the withdrawn announcement, which Stargate dropped at the `withdraw`: it no longer counts.
+    epoch: u64,
     /// Since when frames have waited without an ack (reset by every ack).
     waiting_since: Option<Instant>,
     wants: Wants,
@@ -358,6 +379,7 @@ impl Session {
             heartbeat,
             liveness,
             awaiting: VecDeque::new(),
+            epoch: 0,
             waiting_since: None,
             wants: Wants::default(),
             published: BTreeMap::new(),
@@ -384,6 +406,14 @@ impl Session {
 
     fn phase(&self) -> RolePhase {
         self.shared.phase.borrow().clone()
+    }
+
+    /// The phase, and whether its withdrawal was learned from Stargate (nothing to send), read
+    /// together.
+    fn phase_and_learned(&self) -> (RolePhase, bool) {
+        let phase = self.shared.phase.borrow();
+        let learned = self.shared.withdrawal_learned.load(Ordering::Relaxed);
+        (phase.clone(), learned)
     }
 
     fn set_state(&mut self, state: MemberState) {
@@ -516,7 +546,7 @@ impl Session {
                 report.draining_reported = true;
             });
             self.set_state(MemberState::NotMember {
-                reason: "pool withdrawn".to_owned(),
+                reason: POOL_WITHDRAWN.to_owned(),
             });
             return;
         }
@@ -573,7 +603,10 @@ impl Session {
                 if self.awaiting.is_empty() {
                     self.waiting_since = Some(Instant::now());
                 }
-                self.awaiting.push_back(sent);
+                self.awaiting.push_back(Awaiting {
+                    epoch: self.epoch,
+                    sent,
+                });
                 Ok(())
             }
             Ok(Err(error)) => Err(End::Failed(format!("writing a control frame: {error}"))),
@@ -602,6 +635,7 @@ impl Session {
         let models = declaration.model_names();
         let sent = Sent::Hello {
             models: models.clone(),
+            generation: hello.declaration_generation,
         };
         self.write(ControlFrame::PoolHello(hello), sent).await?;
         Counters::bump(&self.shared.counters.hellos);
@@ -679,7 +713,14 @@ impl Session {
     }
 
     fn on_phase(&mut self) {
-        match self.phase() {
+        let (phase, learned) = self.phase_and_learned();
+        if !matches!(phase, RolePhase::Withdrawn { .. }) {
+            // D-PRL-02 (SRD PRL-02, DSC-07): the withdrawal ended before this stream's `withdraw`
+            // found a free slot in the ack window. It is superseded: sent now, it would drop the
+            // pool the new declaration announces, and leave the stream quiet.
+            self.wants.withdraw = None;
+        }
+        match phase {
             // D-PRL-02 (SRD PRL-02, DSC-07): a declaration with a higher generation ended the
             // withdrawal: announce it again, in full.
             RolePhase::Serving => {
@@ -700,6 +741,19 @@ impl Session {
                     want(&mut self.wants.state, Publish::Full);
                 }
             }
+            // D-PRL-02 (SRD PRL-02, DSC-07): learned from Stargate's refusal: Stargate knows, so
+            // nothing is sent; the stream goes quiet as after its own `withdraw`.
+            RolePhase::Withdrawn { reason, .. } if learned => {
+                self.wants.withdraw = None;
+                if !self.went_away {
+                    self.quiet = true;
+                    self.withdrawn = true;
+                    self.member = false;
+                    self.set_state(MemberState::NotMember { reason });
+                }
+                self.shared
+                    .update_session(self.id, |report| report.withdraw_reported = true);
+            }
             // D-PRL-02 (SRD PRL-02, DSC-07): the declaration was deleted.
             RolePhase::Withdrawn { reason, generation } => {
                 if self.quiet {
@@ -719,12 +773,20 @@ impl Session {
     // D-PRL-02 (SRD PRL-02, DSC-07): rejoin after a withdrawal, with the new declaration.
     /// The role left `Withdrawn`: Stargate dropped this pool at the withdraw, so the stream
     /// starts over as a new member would, with a full `poolHello` (the new generation) and full
-    /// state, and its lifecycle reports reset for a later draining report or withdraw.
+    /// state, and its lifecycle reports reset for a later draining report or withdraw. A new
+    /// epoch begins: answers to frames sent before it no longer count ([`Self::on_ack`]).
+    ///
+    /// Only a stream that sent its `withdraw` rejoins. One whose `withdraw` still waited for a
+    /// slot in the ack window drops it ([`Self::on_phase`]); one that saw the withdrawal and its
+    /// end as a single phase change (the phase watch keeps only the latest value) never sends
+    /// it. Either way Stargate still counts it a member, and the new declaration reaches it as
+    /// a `poolHello` with the new generation, as any declaration change does.
     fn rejoin(&mut self) {
         info!(
             stargate_id = %self.stargate,
             "the pool declaration is back with a higher generation; announcing the pool again"
         );
+        self.epoch += 1;
         self.withdrawn = false;
         self.quiet = false;
         self.member = false;
@@ -781,11 +843,17 @@ impl Session {
     }
 
     fn on_ack(&mut self, rejected_reason: Option<String>) {
-        let Some(sent) = self.awaiting.pop_front() else {
+        let Some(Awaiting { epoch, sent }) = self.awaiting.pop_front() else {
             self.note_rejection(None, "ack without a frame to answer");
             return;
         };
         self.waiting_since = (!self.awaiting.is_empty()).then(Instant::now);
+        // D-PRL-02 (SRD PRL-02, DSC-07): an answer from before the latest rejoin says nothing
+        // about the pool as announced now, nor about a later `withdraw` or draining report. Only
+        // a token refresh, which is about the connection's credential, still counts.
+        if epoch != self.epoch && !matches!(sent, Sent::TokenRefresh { .. }) {
+            return;
+        }
         // Answered, accepted or not: the lifecycle waiters only need Stargate to have seen it.
         match &sent {
             Sent::State {
@@ -794,13 +862,24 @@ impl Session {
             } => self
                 .shared
                 .update_session(self.id, |report| report.draining_reported = true),
-            Sent::Withdraw => self
-                .shared
-                .update_session(self.id, |report| report.withdraw_reported = true),
+            // D-PRL-02 (SRD PRL-02, DSC-07): Stargate dropped the pool, this replica included;
+            // the status says so before the waiter in `withdraw` returns.
+            Sent::Withdraw => {
+                self.member = false;
+                self.set_state(MemberState::NotMember {
+                    reason: POOL_WITHDRAWN.to_owned(),
+                });
+                self.shared
+                    .update_session(self.id, |report| report.withdraw_reported = true);
+            }
             _ => {}
         }
         match (sent, rejected_reason) {
-            (Sent::Hello { models }, None) => {
+            // D-PRL-02 (SRD PRL-02, DSC-07): an announcement answered after this stream withdrew
+            // the pool (its `withdraw` sent, or the withdrawal learned from a refusal) does not
+            // make it a member again: nothing more is announced on it.
+            (Sent::Hello { .. }, None) if self.withdrawn => {}
+            (Sent::Hello { models, .. }, None) => {
                 self.member = true;
                 self.accepted = models;
                 // A later hello was accepted: an earlier refusal no longer applies.
@@ -809,7 +888,9 @@ impl Session {
                 self.hello_failures = 0;
                 self.set_state(MemberState::Member);
             }
-            (Sent::Hello { .. }, Some(reason)) => self.on_hello_refused(reason),
+            (Sent::Hello { generation, .. }, Some(reason)) => {
+                self.on_hello_refused(generation, reason);
+            }
             (Sent::State { revision, .. }, Some(reason)) if reason.starts_with(NOT_A_MEMBER) => {
                 self.on_not_a_member(revision, reason);
             }
@@ -843,8 +924,12 @@ impl Session {
 
     // D-PRL-01 (SRD PRL-01, DSC-04): a refused announcement is retried only when retrying can
     // help; otherwise it is a configuration error, reported in the status.
-    fn on_hello_refused(&mut self, reason: String) {
+    fn on_hello_refused(&mut self, generation: Option<u64>, reason: String) {
         self.note_rejection(Some("pool_hello"), &reason);
+        if reason.starts_with(POOL_WITHDRAWN) {
+            self.on_pool_withdrawn(generation, reason);
+            return;
+        }
         if self.member {
             // Stargate keeps the announcement it accepted last: keep publishing for its models.
             self.announced = self.accepted.clone();
@@ -878,6 +963,36 @@ impl Session {
         let delay = jittered_delay(&backoff, self.hello_failures, random_unit());
         self.hello_failures = self.hello_failures.saturating_add(1);
         self.hello_retry_at = Some(Instant::now() + delay);
+    }
+
+    // D-PRL-02 (SRD PRL-02, DSC-07): Stargate holds the pool's tombstone: a sibling replica read
+    // the deletion first.
+    /// Stargate refused the `poolHello` announcing `generation` with `pool withdrawn`. The role
+    /// withdraws as if it had sent `withdraw` itself, without sending one: every stream goes
+    /// quiet ([`Self::on_phase`]), the embedder sees [`RolePhase::Withdrawn`] and closes its
+    /// tunnels, and only a declaration with a higher generation rejoins. When the declaration has
+    /// a higher generation already, the refusal is of an older announcement: the new one goes
+    /// out instead.
+    fn on_pool_withdrawn(&mut self, generation: Option<u64>, reason: String) {
+        if self.shared.learn_withdrawal(&reason, generation) {
+            warn!(
+                stargate_id = %self.stargate,
+                reason,
+                generation = ?generation,
+                "Stargate refuses this pool's announcement: the pool was withdrawn; withdrawing it \
+                 here too until a declaration with a higher generation arrives"
+            );
+            self.on_phase();
+            return;
+        }
+        if matches!(self.phase(), RolePhase::Withdrawn { .. }) {
+            return;
+        }
+        self.member = false;
+        self.wants.state = None;
+        self.published.clear();
+        self.set_state(MemberState::NotMember { reason });
+        want(&mut self.wants.hello, Publish::Full);
     }
 
     // D-PRL-02 (SRD PRL-02, DSC-07): Stargate cleared this replica (for example the pool was
@@ -1037,8 +1152,9 @@ mod tests {
         assert!(!same_state(&share(3), &draining));
     }
 
-    // D-PRL-01 (SRD PRL-01, DSC-04): Stargate's hello refusals (nvcf `tunnel/reverse/control.rs`
-    // `on_hello` and `join`), sorted into those a retry cannot fix and those it can.
+    // D-PRL-01 (SRD PRL-01, DSC-04), D-PRL-02 (SRD PRL-02, DSC-07): Stargate's hello refusals
+    // (nvcf `tunnel/reverse/control.rs` `on_hello` and `join`, `routing_state/pool_view.rs` for
+    // the withdrawal fence), sorted into those a retry cannot fix and those it can.
     #[test]
     fn hello_refusals_are_permanent_or_transient() {
         for permanent in [
@@ -1047,6 +1163,8 @@ mod tests {
             "routing key is not the one declared for this pool",
             "unknown backend kind \"vllm-x\"",
             "stale incarnation: this replica was seen with incarnation 7",
+            "pool withdrawn at generation 5",
+            "pool withdrawn without a generation after this replica started",
         ] {
             assert!(is_permanent_refusal(permanent), "{permanent}");
         }
