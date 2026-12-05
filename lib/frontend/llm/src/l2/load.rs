@@ -21,12 +21,22 @@
 //!     `state::InputIntervalWindow` (ported from Pylon) over each request's prompt tokens
 //!     (uncached ones once the engine reports its cache hits) and its time from the start of its
 //!     time to first token to its first output, which the frontend's metrics report through an
-//!     input-interval sink ([`FrontendLoadSource::input_interval_sink`]). The last rate stays
-//!     until the next. Before the first, it is the configured capacity, as Pylon's
-//!     `--initial-input-tps` seed, else unknown.
+//!     input-interval sink ([`FrontendLoadSource::input_interval_sink`]). The engine's cache
+//!     report reaches the metrics with the first chunk when the engine sends it there (vLLM);
+//!     for a model whose engine reported cache hits before, a request still without its report
+//!     is held as pending, as Pylon does, until the report or the end of the request, so cached
+//!     prompt tokens are never counted as prefill. The KV router's cache estimate is not used.
+//!     The last rate stays until the next. Before the first, it is the configured capacity, as
+//!     Pylon's `--initial-input-tps` seed, else unknown.
 //!   - `max_input_tps` is the configured capacity only (`--l2-input-tps-capacity`), else
-//!     unknown: a peak of arriving prompts measures demand, not capacity. Stargate gives a pool
-//!     without a capacity the median of the others' weights.
+//!     unknown: a peak of arriving prompts measures demand, not capacity, and unlike Pylon's,
+//!     the frontend's maximum is never raised by a measurement.
+//!
+//!   Without a configured capacity, Stargate's first-turn placement gives the pool the median of
+//!   the others' weights only until its first mean is measured, and from then on weighs it by its
+//!   live `last_mean_input_tps`, which moves with load (and lies below Pylon pools' measured
+//!   maxima). Deployments next to Pylon pools should set `--l2-input-tps-capacity`; the L2 start
+//!   logs when it is unset.
 //! - SDD 3.5, D-PXY-04 (SRD PXY-07): per-model requests in flight, awaiting first token and
 //!   generating, and input and output tokens, as the frontend already counts them; tunnel requests
 //!   pass through the same handlers and are counted with everything else.
@@ -112,8 +122,19 @@ const MAX_PENDING_INPUT_SAMPLES: usize = 4_096;
 struct InputRates {
     /// Samples since the last snapshot, oldest first.
     pending: Mutex<VecDeque<InputIntervalSample>>,
-    /// Per model label: its window and the last rate it measured.
-    models: Mutex<HashMap<String, (InputIntervalWindow, Option<f64>)>>,
+    /// Per model label: its window and what it measured.
+    models: Mutex<HashMap<String, ModelInputRate>>,
+}
+
+/// One model's input-rate window and what it measured.
+#[derive(Default)]
+struct ModelInputRate {
+    window: InputIntervalWindow,
+    /// The last rate measured.
+    last: Option<f64>,
+    /// The engine has reported its prefix-cache hits for this model before (Pylon's
+    /// `chat_cache_details_observed`): a request without the report yet is held as pending.
+    cache_details_observed: bool,
 }
 
 impl InputIntervalSink for InputRates {
@@ -133,25 +154,32 @@ impl InputRates {
         let samples: Vec<InputIntervalSample> = self.pending.lock().drain(..).collect();
         let mut models = self.models.lock();
         for sample in samples {
-            let (window, last) = models.entry(sample.model.clone()).or_default();
+            let model = models.entry(sample.model.clone()).or_default();
+            model.cache_details_observed |= sample.cached_tokens.is_some();
             // Cached tokens above the prompt total are inconsistent: count the total, as Pylon.
             let uncached_tokens = sample
                 .cached_tokens
                 .and_then(|cached| sample.prompt_tokens.checked_sub(cached));
-            if let Some(rate) = window.observe(RequestInputInterval {
+            // Pylon's pending requests: an engine known to report its cache hits will report
+            // this request's later; until then it holds its place without being counted.
+            let pending = sample.cached_tokens.is_none()
+                && !sample.final_observation
+                && model.cache_details_observed;
+            if let Some(rate) = model.window.observe(RequestInputInterval {
                 request: sample.request,
                 submitted_at: sample.submitted_at,
                 first_output_at: sample.first_output_at,
                 prompt_tokens: sample.prompt_tokens,
                 uncached_tokens,
+                pending,
             }) {
-                *last = Some(rate);
+                model.last = Some(rate);
             }
         }
         models.retain(|model, _| served.iter().any(|share| share.model == *model));
         models
             .iter()
-            .filter_map(|(model, (_, last))| last.map(|rate| (model.clone(), rate)))
+            .filter_map(|(name, model)| model.last.map(|rate| (name.clone(), rate)))
             .collect()
     }
 }
@@ -433,6 +461,7 @@ mod tests {
             first_output_at: submitted_at + std::time::Duration::from_millis(100),
             prompt_tokens,
             cached_tokens,
+            final_observation: cached_tokens.is_some(),
         }
     }
 
@@ -478,6 +507,7 @@ mod tests {
         // The engine reports 3,000 cached tokens: 1,000 uncached in 100 ms.
         sink.observe(InputIntervalSample {
             cached_tokens: Some(3_000),
+            final_observation: true,
             ..first
         });
         assert!(close(
@@ -489,6 +519,51 @@ mod tests {
             source.shares().remove(0).stats.last_mean_input_tps,
             10_000.0
         ));
+    }
+
+    // D-PRL-08 (SRD PRL-07, BKD-08): once the engine has reported cache hits for a model, a
+    // request still without its report is held, never counted with its cached tokens: the mean
+    // waits for the report (or the request's end).
+    #[tokio::test]
+    async fn a_request_waits_for_its_late_cache_report() {
+        let service = service_with_model("model-a");
+        let source = FrontendLoadSource::new(service.state_clone(), 7);
+        let sink = source.input_interval_sink();
+        let close = |value: Option<f64>, expected: f64| {
+            value.is_some_and(|value| (value - expected).abs() < 1e-6)
+        };
+        let mean = || source.shares().remove(0).stats.last_mean_input_tps;
+        let start = Instant::now();
+        let at = |ms: u64| start + std::time::Duration::from_millis(ms);
+        let sample = |request, from: u64, prompt_tokens, cached_tokens, final_observation| {
+            InputIntervalSample {
+                model: "model-a".to_owned(),
+                request,
+                submitted_at: at(from),
+                first_output_at: at(from + 100),
+                prompt_tokens,
+                cached_tokens,
+                final_observation,
+            }
+        };
+        // The engine reports cache hits with the first chunk: 1,000 uncached tokens in 100 ms.
+        sink.observe(sample(1, 0, 4_000, Some(3_000), true));
+        assert!(close(mean(), 10_000.0));
+
+        // A 10,000-token prompt, 9,000 cached, whose report comes only at the end.
+        sink.observe(sample(2, 1_000, 10_000, None, false));
+        // Newer requests resolve at once; the held request is never counted with its cached
+        // tokens: the mean stays the last one measured before it, never about 10x high.
+        for request in 3..12 {
+            sink.observe(sample(request, request * 1_000, 1_000, Some(0), true));
+            assert!(
+                close(mean(), 10_000.0),
+                "after request {request}: {:?}",
+                mean()
+            );
+        }
+        sink.observe(sample(2, 1_000, 10_000, Some(9_000), true));
+        assert!(close(mean(), 10_000.0), "{:?}", mean());
     }
 
     // D-PXY-13 (SRD PXY-12, PRC-03): no committed model, no share; the source invents nothing.

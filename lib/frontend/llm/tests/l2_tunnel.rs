@@ -1315,3 +1315,66 @@ async fn input_rates_are_unknown_without_capacity_until_measured() {
     );
     tunnel.stop().await;
 }
+
+// D-PRL-08 (SRD PRL-07, BKD-08): cached prompt tokens never count as prefill, whether the engine
+// reports them with the first chunk or only at the end of the response (the request is then
+// held, as Pylon holds it, until the report).
+#[tokio::test]
+async fn cached_prompt_tokens_never_count_as_prefill() {
+    let frontend = frontend();
+    let stargate = TestStargate::start();
+    let shutdown = CancellationToken::new();
+    let (tunnel, _connection, control) = connect(&frontend, &stargate, &shutdown).await;
+    let metrics = frontend.service.state().metrics_clone();
+    let request = |id: &str| {
+        metrics.clone().create_inflight_guard(
+            ECHO_MODEL,
+            dynamo_metrics::request::Endpoint::ChatCompletions,
+            true,
+            id,
+        )
+    };
+
+    // Reported with the first chunk: 4,000 prompt tokens, 2,000 cached, first output after
+    // 100 ms or more: at most 20,000 uncached tokens per second.
+    let mut first = request("req-first-chunk");
+    let mut response = first.response_collector();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    response.observe_cached_tokens(Some(2_000));
+    response.observe_response(4_000, 1);
+    first.mark_ok();
+    drop((response, first));
+    control
+        .wait_for("the measured mean", |_| {
+            control
+                .updates()
+                .iter()
+                .any(|update| matches!(input_rates(update), Some((Some(_), _))))
+        })
+        .await;
+
+    // Reported at the end: 40,000 prompt tokens, 38,000 cached. Until the report the request is
+    // held; counted whole, it would publish about 200,000 tokens per second.
+    let mut late = request("req-late-report");
+    let mut response = late.response_collector();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    response.observe_response(40_000, 1);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    response.observe_cached_tokens(Some(38_000));
+    late.mark_ok();
+    drop((response, late));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let means: Vec<f64> = control
+        .updates()
+        .iter()
+        .filter_map(input_rates)
+        .filter_map(|(mean, _)| mean)
+        .collect();
+    assert!(!means.is_empty());
+    assert!(
+        means.iter().all(|mean| *mean > 0.0 && *mean <= 20_000.0),
+        "a mean counted cached tokens: {means:?}"
+    );
+    tunnel.stop().await;
+}

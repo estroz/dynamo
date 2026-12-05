@@ -10,22 +10,26 @@
 //! interval and prompt size.
 //!
 //! Ported from nvcf `pylon-lib/src/stats/aggregator.rs` (`RequestInputIntervalWindow`), with
-//! Pylon's defaults (`stats/collector.rs`): the newest [`INPUT_RATE_WINDOW_REQUESTS`] (8) requests
-//! by first output define the busy time, the union of their submit-to-first-output intervals; the
-//! rate is the prompt tokens of every request whose first output falls in that busy time, each
-//! credited at most its own token rate over it, divided by the busy time (at least
-//! [`INPUT_RATE_DURATION_FLOOR`], 10 ms). Prompt tokens are the uncached ones when the engine
-//! reported its prefix-cache hits, else all of them; a cache hit with fewer than
+//! Pylon's defaults (`stats/collector.rs`): the newest [`INPUT_RATE_WINDOW_REQUESTS`] (8) resolved
+//! requests by first output define the busy time, the union of their submit-to-first-output
+//! intervals; the rate is the prompt tokens of every resolved request whose first output falls in
+//! that busy time, each credited at most its own token rate over it, divided by the busy time (at
+//! least [`INPUT_RATE_DURATION_FLOOR`], 10 ms). Prompt tokens are the uncached ones when the
+//! engine reported its prefix-cache hits, else all of them; a cache hit with fewer than
 //! [`MIN_CACHE_HIT_UNCACHED_INPUT_TOKENS`] (256) uncached tokens measures request overhead, not
 //! prefill, and is left out. A rate is published only when it is positive and finite
 //! (`wire::common::valid_last_mean_input_tps`), and the last one stays until the next: an idle
 //! replica keeps reporting the throughput it last measured.
 //!
-//! Changed from Pylon: no pending entries. Pylon learns a request's prompt size from the engine's
-//! usage, which may arrive after the first output, so it holds such requests back until it does;
-//! a proxy that tokenizes (the Dynamo frontend) knows the size at the first output. A later
-//! observation of the same request with the engine's cached-token count replaces the first one,
-//! as Pylon's engine-reported usage does.
+//! Pending requests, as in Pylon: an engine that reports its cache hits only at the end of a
+//! response (with its usage) would otherwise have every request counted with its cached prompt
+//! tokens, since the request leaves the window before the report arrives. So a request observed
+//! as `pending` (its report is expected) keeps its first-output position but is not counted, and
+//! the rate covers only the resolved requests before the oldest pending one, a contiguous run;
+//! newer resolved requests wait. A later observation of the request with the report (or without
+//! one, once it is known none will come) resolves it. A pending request whose first output lags
+//! the newest by more than [`MAX_PENDING_INPUT_INTERVAL_LAG`] (120 s) stops holding the others
+//! back and is dropped.
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
@@ -41,6 +45,10 @@ pub const INPUT_RATE_DURATION_FLOOR: Duration = Duration::from_millis(10);
 
 /// A cache hit with fewer uncached prompt tokens is left out (Pylon's constant of that name).
 pub const MIN_CACHE_HIT_UNCACHED_INPUT_TOKENS: u64 = 256;
+
+/// How far behind the newest first output a pending request may be before it is dropped (Pylon's
+/// constant of that name): a longer decode stops holding newer requests back.
+pub const MAX_PENDING_INPUT_INTERVAL_LAG: Duration = Duration::from_secs(120);
 
 /// Most requests retained (Pylon's `MAX_RETAINED_INPUT_INTERVALS`).
 const MAX_RETAINED_INPUT_INTERVALS: usize = 1024;
@@ -60,6 +68,9 @@ pub struct RequestInputInterval {
     /// Its prompt tokens the engine did not serve from its prefix cache, when the engine reported
     /// its cache hits.
     pub uncached_tokens: Option<u64>,
+    /// The engine's cache report is still expected: the request keeps its place but is not
+    /// counted, and holds newer requests back, until an observation resolves it.
+    pub pending: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -73,6 +84,10 @@ impl Retained {
     fn explicit(&self) -> bool {
         self.interval.uncached_tokens.is_some()
     }
+
+    fn pending(&self) -> bool {
+        self.interval.pending
+    }
 }
 
 // D-PRL-08 (SRD PRL-07, BKD-08), D-SG-12 (SRD SEL-06): Pylon's input-rate window.
@@ -84,6 +99,8 @@ pub struct InputIntervalWindow {
     intervals: VecDeque<Retained>,
     /// The first output of the newest entry evicted; older observations are ignored.
     evicted_through: Option<Instant>,
+    /// The newest first output observed, against which pending requests' lag is measured.
+    newest_first_output: Option<Instant>,
 }
 
 impl InputIntervalWindow {
@@ -92,7 +109,7 @@ impl InputIntervalWindow {
         Self::default()
     }
 
-    /// Requests retained.
+    /// Requests retained, pending ones included.
     pub fn len(&self) -> usize {
         self.intervals.len()
     }
@@ -108,6 +125,7 @@ impl InputIntervalWindow {
         if observed.first_output_at <= observed.submitted_at {
             return None;
         }
+        self.newest_first_output = self.newest_first_output.max(Some(observed.first_output_at));
         let input_tokens = observed.uncached_tokens.unwrap_or(observed.prompt_tokens);
         let existing = self.intervals.iter().position(|entry| {
             entry.interval.request == observed.request
@@ -122,6 +140,7 @@ impl InputIntervalWindow {
             {
                 self.intervals.remove(index);
             }
+            // The newest first output still advanced, so a lagging pending request can expire.
             return self.refresh();
         }
         let retained = Retained {
@@ -130,8 +149,12 @@ impl InputIntervalWindow {
         };
         if let Some(index) = existing {
             let entry = &mut self.intervals[index];
-            // The engine's cache report is authoritative over an observation without it.
-            if (entry.explicit() && !retained.explicit()) || *entry == retained {
+            // A resolved request is not reopened, and the engine's cache report is authoritative
+            // over an observation without it.
+            if (retained.pending() && !entry.pending())
+                || (entry.explicit() && !retained.explicit())
+                || *entry == retained
+            {
                 return None;
             }
             *entry = retained;
@@ -157,29 +180,56 @@ impl InputIntervalWindow {
         self.rate()
     }
 
+    /// Entries before the oldest pending one, which the rate may use.
+    fn resolved_prefix_len(&self) -> usize {
+        self.intervals
+            .iter()
+            .position(Retained::pending)
+            .unwrap_or(self.intervals.len())
+    }
+
     fn enforce_bounds(&mut self) {
+        // Pending entries are ordered by first output, so lagging ones are the oldest. A later
+        // observation of a dropped request comes back through the insert path; still pending, it
+        // is dropped again.
+        if let Some(newest) = self.newest_first_output {
+            self.intervals.retain(|entry| {
+                !entry.pending()
+                    || newest.saturating_duration_since(entry.interval.first_output_at)
+                        <= MAX_PENDING_INPUT_INTERVAL_LAG
+            });
+        }
         let retained_limit =
             MAX_RETAINED_INPUT_INTERVALS.max(INPUT_RATE_WINDOW_REQUESTS.saturating_mul(8));
-        let window_start = self
-            .intervals
-            .len()
-            .saturating_sub(INPUT_RATE_WINDOW_REQUESTS);
-        // Older entries stay while their first output can still fall inside the window's busy
-        // time, where `rate` counts them.
-        let keep_from = self
-            .intervals
-            .range(window_start..)
-            .map(|entry| entry.interval.submitted_at)
-            .min()
-            .map_or(window_start, |window_submitted_at| {
-                self.intervals
-                    .partition_point(|entry| entry.interval.first_output_at <= window_submitted_at)
-                    .min(window_start)
-            });
-        self.evict_oldest(keep_from);
-        if self.intervals.len() > retained_limit {
-            let excess = self.intervals.len() - retained_limit;
-            self.evict_oldest(excess);
+        loop {
+            let resolved_prefix = self.resolved_prefix_len();
+            let window_start = resolved_prefix.saturating_sub(INPUT_RATE_WINDOW_REQUESTS);
+            // Older resolved entries stay while their first output can still fall inside the
+            // window's busy time, where `rate` counts them.
+            let keep_from = self
+                .intervals
+                .range(window_start..resolved_prefix)
+                .map(|entry| entry.interval.submitted_at)
+                .min()
+                .map_or(window_start, |window_submitted_at| {
+                    self.intervals
+                        .partition_point(|entry| {
+                            entry.interval.first_output_at <= window_submitted_at
+                        })
+                        .min(window_start)
+                });
+            self.evict_oldest(keep_from);
+            if self.intervals.len() <= retained_limit {
+                return;
+            }
+            // Drop the oldest pending entry so held-back entries can resolve, or else the oldest
+            // entry counted only for overlap.
+            let resolved_prefix = resolved_prefix - keep_from;
+            if resolved_prefix < self.intervals.len() {
+                self.intervals.remove(resolved_prefix);
+            } else {
+                self.evict_oldest(1);
+            }
         }
     }
 
@@ -191,21 +241,19 @@ impl InputIntervalWindow {
         }
     }
 
-    // The newest INPUT_RATE_WINDOW_REQUESTS entries define the busy time: the union of their
-    // submit-to-first-output intervals. The rate is the input tokens of every retained request
-    // whose first output falls in that busy time, divided by its length. With more requests in
-    // prefill at once than the window holds, older requests finish inside the busy time too, and
-    // counting them balances the time the window also spends on requests that have not reached
-    // first output yet. Each request is credited at most its own token rate over the busy time,
-    // so one long prefill that ends inside a short window cannot inflate the rate.
+    // The newest INPUT_RATE_WINDOW_REQUESTS resolved entries define the busy time: the union of
+    // their submit-to-first-output intervals. The rate is the input tokens of every resolved
+    // request whose first output falls in that busy time, divided by its length. With more
+    // requests in prefill at once than the window holds, older requests finish inside the busy
+    // time too, and counting them balances the time the window also spends on requests that have
+    // not reached first output yet. Each request is credited at most its own token rate over the
+    // busy time, so one long prefill that ends inside a short window cannot inflate the rate.
     fn rate(&self) -> Option<f64> {
-        let window_start = self
-            .intervals
-            .len()
-            .saturating_sub(INPUT_RATE_WINDOW_REQUESTS);
+        let resolved_prefix = self.resolved_prefix_len();
+        let window_start = resolved_prefix.saturating_sub(INPUT_RATE_WINDOW_REQUESTS);
         let mut window: Vec<RequestInputInterval> = self
             .intervals
-            .range(window_start..)
+            .range(window_start..resolved_prefix)
             .map(|entry| entry.interval)
             .collect();
         window.sort_unstable_by_key(|interval| interval.submitted_at);
@@ -228,7 +276,7 @@ impl InputIntervalWindow {
         let mut input_tokens = 0.0;
         for entry in self
             .intervals
-            .iter()
+            .range(..resolved_prefix)
             .filter(|entry| in_busy_time(entry.interval.first_output_at))
         {
             let duration = entry
@@ -270,6 +318,7 @@ mod tests {
                 first_output_at: self.at(first_output_ms),
                 prompt_tokens,
                 uncached_tokens: None,
+                pending: false,
             }
         }
     }
@@ -364,5 +413,96 @@ mod tests {
         assert!(window.len() <= INPUT_RATE_WINDOW_REQUESTS);
         // An observation older than the evicted ones is ignored.
         assert_eq!(window.observe(clock.request(1_000, 0, 50, 1_000)), None);
+    }
+
+    // D-PRL-08 (SRD PRL-07, BKD-08): a request whose cache report comes after eight newer first
+    // outputs is held back as pending, so the rate never counts its cached tokens; resolved by
+    // the report, it counts its uncached tokens only.
+    #[test]
+    fn a_late_cache_report_resolves_a_pending_request() {
+        let clock = Clock(Instant::now());
+        let mut window = InputIntervalWindow::new();
+        // Request 1: 10,000 prompt tokens, 9,000 of them cached, first output after 100 ms; the
+        // engine's report is expected later.
+        let first = RequestInputInterval {
+            pending: true,
+            ..clock.request(1, 0, 100, 10_000)
+        };
+        assert_eq!(window.observe(first), None);
+        // Eight newer requests resolve at once: they wait behind the pending one.
+        for index in 0..8u64 {
+            let start = 1_000 + index * 1_000;
+            let rate = window.observe(clock.request(10 + index, start, start + 100, 1_000));
+            assert_eq!(rate, None, "held back behind the pending request");
+        }
+        // The report (1,000 uncached tokens) resolves it. The rate covers the eight newer
+        // requests, 1,000 tokens in 100 ms each; the 9,000 cached tokens were never counted
+        // (counting them would have published 55,000 tokens per second after the first one).
+        let reported = RequestInputInterval {
+            uncached_tokens: Some(1_000),
+            pending: false,
+            ..first
+        };
+        let rate = window.observe(reported);
+        assert!(close(rate, 10_000.0), "{rate:?}");
+        // A pending observation never reopens a resolved request.
+        assert_eq!(window.observe(first), None);
+    }
+
+    // D-PRL-08 (SRD PRL-07, BKD-08): resolved by the report while still in the window, the
+    // request counts its uncached tokens, not its prompt.
+    #[test]
+    fn a_resolved_request_counts_its_uncached_tokens() {
+        let clock = Clock(Instant::now());
+        let mut window = InputIntervalWindow::new();
+        let first = RequestInputInterval {
+            pending: true,
+            ..clock.request(1, 0, 100, 10_000)
+        };
+        window.observe(first);
+        for index in 0..3u64 {
+            let start = 1_000 + index * 1_000;
+            window.observe(clock.request(10 + index, start, start + 100, 1_000));
+        }
+        let rate = window.observe(RequestInputInterval {
+            uncached_tokens: Some(1_000),
+            pending: false,
+            ..first
+        });
+        // 4,000 tokens over 400 ms of busy time, not 13,000.
+        assert!(close(rate, 10_000.0), "{rate:?}");
+    }
+
+    // D-PRL-08 (SRD PRL-07): a request known to get no report resolves with all its tokens.
+    #[test]
+    fn a_request_without_a_report_resolves_with_all_its_tokens() {
+        let clock = Clock(Instant::now());
+        let mut window = InputIntervalWindow::new();
+        let pending = RequestInputInterval {
+            pending: true,
+            ..clock.request(1, 0, 100, 1_000)
+        };
+        assert_eq!(window.observe(pending), None);
+        let resolved = RequestInputInterval {
+            pending: false,
+            ..pending
+        };
+        assert!(close(window.observe(resolved), 10_000.0));
+    }
+
+    // D-PRL-08 (SRD PRL-07): a pending request 120 s behind the newest first output stops holding
+    // the others back.
+    #[test]
+    fn a_lagging_pending_request_is_dropped() {
+        let clock = Clock(Instant::now());
+        let mut window = InputIntervalWindow::new();
+        window.observe(RequestInputInterval {
+            pending: true,
+            ..clock.request(1, 0, 100, 1_000)
+        });
+        assert_eq!(window.observe(clock.request(2, 1_000, 1_100, 1_000)), None);
+        let start = 100 + MAX_PENDING_INPUT_INTERVAL_LAG.as_millis() as u64 + 1;
+        let rate = window.observe(clock.request(3, start, start + 100, 1_000));
+        assert!(rate.is_some(), "the lagging pending request was dropped");
     }
 }

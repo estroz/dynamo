@@ -86,7 +86,7 @@ mod input_rate;
 
 pub use input_rate::{
     INPUT_RATE_DURATION_FLOOR, INPUT_RATE_WINDOW_REQUESTS, InputIntervalWindow,
-    MIN_CACHE_HIT_UNCACHED_INPUT_TOKENS, RequestInputInterval,
+    MAX_PENDING_INPUT_INTERVAL_LAG, MIN_CACHE_HIT_UNCACHED_INPUT_TOKENS, RequestInputInterval,
 };
 
 pub use crate::wire::control::{Admission, ModelState, ModelStats, ModelStatus};
