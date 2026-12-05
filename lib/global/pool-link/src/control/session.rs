@@ -171,7 +171,7 @@ fn want(slot: &mut Option<Publish>, publish: Publish) {
 /// What the stream wants to send next, in the order [`Session::pump`] sends it.
 #[derive(Debug, Default)]
 struct Wants {
-    withdraw: Option<String>,
+    withdraw: Option<Withdraw>,
     hello: Option<Publish>,
     token: bool,
     state: Option<Publish>,
@@ -326,8 +326,11 @@ struct Session {
     next_token_check: Option<Instant>,
     token_in_flight: bool,
     rejections: u64,
-    /// After `goAway` or `withdraw`: send nothing more.
+    /// After `goAway` or `withdraw`: send nothing more (until a rejoin, after a `withdraw`).
     quiet: bool,
+    /// Quiet because the pool was withdrawn (not because Stargate went away): a declaration
+    /// with a higher generation ends it ([`Self::rejoin`]).
+    withdrawn: bool,
     /// Stargate sent `goAway`.
     went_away: bool,
 }
@@ -374,6 +377,7 @@ impl Session {
             token_in_flight: false,
             rejections: 0,
             quiet: false,
+            withdrawn: false,
             went_away: false,
         }
     }
@@ -506,6 +510,7 @@ impl Session {
         if matches!(self.phase(), RolePhase::Withdrawn { .. }) {
             // The pool's declaration is gone: nothing to announce, nothing to withdraw.
             self.quiet = true;
+            self.withdrawn = true;
             self.shared.update_session(self.id, |report| {
                 report.withdraw_reported = true;
                 report.draining_reported = true;
@@ -525,11 +530,12 @@ impl Session {
     /// when an ack frees a slot; state then carries the latest value per model.
     async fn pump(&mut self) -> Result<(), End> {
         while self.awaiting.len() < MAX_UNANSWERED_FRAMES {
-            if let Some(reason) = self.wants.withdraw.take() {
-                self.write(ControlFrame::Withdraw(Withdraw { reason }), Sent::Withdraw)
+            if let Some(withdraw) = self.wants.withdraw.take() {
+                self.write(ControlFrame::Withdraw(withdraw), Sent::Withdraw)
                     .await?;
                 Counters::bump(&self.shared.counters.withdraws);
                 self.quiet = true;
+                self.withdrawn = true;
                 continue;
             }
             if self.quiet {
@@ -674,8 +680,18 @@ impl Session {
 
     fn on_phase(&mut self) {
         match self.phase() {
-            RolePhase::Serving => {}
+            // D-PRL-02 (SRD PRL-02, DSC-07): a declaration with a higher generation ended the
+            // withdrawal: announce it again, in full.
+            RolePhase::Serving => {
+                if self.withdrawn && !self.went_away {
+                    self.rejoin();
+                }
+            }
             RolePhase::ReplicaDraining => {
+                // D-PRL-02 (SRD PRL-02, DSC-07): a draining replica rejoins draining.
+                if self.withdrawn && !self.went_away {
+                    self.rejoin();
+                }
                 if self.quiet || !self.can_publish() {
                     // Stargate does not route to this replica on this stream: nothing to report.
                     self.shared
@@ -685,15 +701,46 @@ impl Session {
                 }
             }
             // D-PRL-02 (SRD PRL-02, DSC-07): the declaration was deleted.
-            RolePhase::Withdrawn { reason } => {
+            RolePhase::Withdrawn { reason, generation } => {
                 if self.quiet {
+                    self.withdrawn |= !self.went_away;
                     self.shared
                         .update_session(self.id, |report| report.withdraw_reported = true);
                 } else {
-                    self.wants.withdraw = Some(reason);
+                    self.wants.withdraw = Some(Withdraw {
+                        reason,
+                        declaration_generation: generation,
+                    });
                 }
             }
         }
+    }
+
+    // D-PRL-02 (SRD PRL-02, DSC-07): rejoin after a withdrawal, with the new declaration.
+    /// The role left `Withdrawn`: Stargate dropped this pool at the withdraw, so the stream
+    /// starts over as a new member would, with a full `poolHello` (the new generation) and full
+    /// state, and its lifecycle reports reset for a later draining report or withdraw.
+    fn rejoin(&mut self) {
+        info!(
+            stargate_id = %self.stargate,
+            "the pool declaration is back with a higher generation; announcing the pool again"
+        );
+        self.withdrawn = false;
+        self.quiet = false;
+        self.member = false;
+        self.accepted.clear();
+        self.published.clear();
+        self.last_hello = None;
+        self.refusal = None;
+        self.hello_retry_at = None;
+        self.hello_failures = 0;
+        self.shared.update_session(self.id, |report| {
+            report.withdraw_reported = false;
+            report.draining_reported = false;
+        });
+        self.set_state(MemberState::Joining);
+        self.schedule_token_check();
+        want(&mut self.wants.hello, Publish::Full);
     }
 
     fn on_frame(&mut self, frame: ControlFrame) {

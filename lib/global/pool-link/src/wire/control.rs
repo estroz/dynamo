@@ -180,6 +180,10 @@ pub struct PoolHello {
     pub weight: Option<u8>,
     /// IDs of the Stargate replicas this proxy replica holds tunnels to.
     pub connected_stargates: Vec<String>,
+    /// Generation of the pool declaration announced (D-PRL-02), at least 1; `None` when the
+    /// declaration carries none (written as 0). Stargate refuses an announcement at or below
+    /// the generation of a `withdraw` it holds a tombstone for.
+    pub declaration_generation: Option<u64>,
 }
 
 /// One model in a [`PoolHello`].
@@ -327,6 +331,9 @@ pub struct ModelStats {
 pub struct Withdraw {
     /// Human-readable reason, for logs and the operator API.
     pub reason: String,
+    /// Generation of the deleted declaration (D-PRL-02), at least 1; `None` when it carried
+    /// none (written as 0). Stargate tombstones the pool at this generation.
+    pub declaration_generation: Option<u64>,
 }
 
 /// A fresh pool token, sent before the current one expires (D-SEC-03).
@@ -436,7 +443,11 @@ impl ControlFrame {
         match self {
             Self::PoolHello(hello) => hello.write(root.init_pool_hello())?,
             Self::StateUpdate(update) => update.write(root.init_state_update())?,
-            Self::Withdraw(withdraw) => root.init_withdraw().set_reason(&withdraw.reason),
+            Self::Withdraw(withdraw) => {
+                let mut out = root.init_withdraw();
+                out.set_reason(&withdraw.reason);
+                out.set_declaration_generation(write_generation(withdraw.declaration_generation)?);
+            }
             Self::TokenRefresh(refresh) => root.init_token_refresh().set_token(&refresh.token),
             Self::Ack(ack) => {
                 let mut out = root.init_ack();
@@ -467,9 +478,13 @@ impl ControlFrame {
         Ok(match which {
             Which::PoolHello(hello) => Self::PoolHello(PoolHello::read(hello?)?),
             Which::StateUpdate(update) => Self::StateUpdate(StateUpdate::read(update?)?),
-            Which::Withdraw(withdraw) => Self::Withdraw(Withdraw {
-                reason: protocol_text(withdraw?.get_reason()?, "withdraw reason")?,
-            }),
+            Which::Withdraw(withdraw) => {
+                let withdraw = withdraw?;
+                Self::Withdraw(Withdraw {
+                    reason: protocol_text(withdraw.get_reason()?, "withdraw reason")?,
+                    declaration_generation: nonzero(withdraw.get_declaration_generation()),
+                })
+            }
             Which::TokenRefresh(refresh) => Self::TokenRefresh(TokenRefresh {
                 token: protocol_text(refresh?.get_token()?, "token refresh token")?,
             }),
@@ -548,6 +563,7 @@ impl PoolHello {
             MAX_CONNECTED_STARGATES,
             "connected stargates",
         )?;
+        out.set_declaration_generation(write_generation(self.declaration_generation)?);
         Ok(())
     }
 
@@ -617,7 +633,20 @@ impl PoolHello {
                 MAX_CONNECTED_STARGATES,
                 "connected stargates",
             )?,
+            declaration_generation: nonzero(hello.get_declaration_generation()),
         })
+    }
+}
+
+// D-API-05 (SRD DSC-07), D-PRL-02 (SRD PRL-02, DSC-07): the generation on the wire, 0 for none.
+/// The wire value of a declaration generation: `None` is 0, which is why `Some(0)` cannot be
+/// written.
+fn write_generation(generation: Option<u64>) -> Result<u64, ProtocolError> {
+    match generation {
+        Some(0) => Err(violation(
+            "declaration generation 0: generations start at 1 (0 means none)",
+        )),
+        generation => Ok(generation.unwrap_or(0)),
     }
 }
 
@@ -949,6 +978,7 @@ mod tests {
             drain_deadline_unix_ms: Some(1_764_720_300_000),
             weight: Some(25),
             connected_stargates: vec!["sg-a-0".to_owned(), "sg-b-1".to_owned()],
+            declaration_generation: Some(42),
         }
     }
 
@@ -999,6 +1029,11 @@ mod tests {
             ControlFrame::StateUpdate(StateUpdate::default()),
             ControlFrame::Withdraw(Withdraw {
                 reason: "declaration deleted".to_owned(),
+                declaration_generation: Some(42),
+            }),
+            ControlFrame::Withdraw(Withdraw {
+                reason: "declaration deleted".to_owned(),
+                declaration_generation: None,
             }),
             ControlFrame::TokenRefresh(TokenRefresh {
                 token: "new-token".to_owned(),
@@ -1026,6 +1061,91 @@ mod tests {
                 "expected {expected:?}, got {message:?}"
             ),
             other => panic!("expected protocol violation {expected:?}, got {other:?}"),
+        }
+    }
+
+    /// A `poolHello` and a `withdraw` as the writer before `declarationGeneration` encoded them
+    /// (pool-link at dynamo l2-sdd-poc 6355c7a29a, which the l2-sdd-poc Stargate builds): the
+    /// hello of [`frames_written_before_the_generation_decode_without_one`], then the withdraw.
+    const PRE_GENERATION_HELLO: &str = concat!(
+        "000000001d00000000000000010001000000000000000000000000000400060007000000000000000300",
+        "000000000000010032010000000000000000000000001500000032000000150000003a00000015000000",
+        "0e000000210000003a0000002100000017000000350000000e000000706f642d3100000064796e616d6f",
+        "0000010000009a0000006b765f61776172655f73656c656374696f6e0000000000007465616d2d610000",
+        "0400000000000200050000004200000004000000000001006d6f64656c2d610001000000070000000000",
+        "000000000200010000006a00000075732d656173742f73672d3000000000",
+    );
+    const PRE_GENERATION_WITHDRAW: &str = concat!(
+        "000000000700000000000000010001000200000000000000000000000000010001000000a20000006465",
+        "636c61726174696f6e2064656c657465640000000000",
+    );
+
+    fn hex_bytes(hex: &str) -> Vec<u8> {
+        (0..hex.len())
+            .step_by(2)
+            .map(|index| u8::from_str_radix(&hex[index..index + 2], 16).unwrap())
+            .collect()
+    }
+
+    // D-API-05 (SRD DSC-07), D-PRL-02 (SRD PRL-02, DSC-07): frames from a writer that predates
+    // `declarationGeneration` decode with no generation and every other field intact; the field
+    // is additive (rule 2 of the schema).
+    #[test]
+    fn frames_written_before_the_generation_decode_without_one() {
+        let hello = decode_control_frame(&hex_bytes(PRE_GENERATION_HELLO)).unwrap();
+        assert_eq!(
+            hello,
+            ControlFrame::PoolHello(PoolHello {
+                replica_id: "pod-1".to_owned(),
+                incarnation: 7,
+                revision: 3,
+                backend_kind: "dynamo".to_owned(),
+                features: vec!["kv_aware_selection".to_owned()],
+                routing_key: Some("team-a".to_owned()),
+                models: vec![ModelAnnouncement {
+                    name: "model-a".to_owned(),
+                    metadata: Vec::new(),
+                }],
+                desired_state: Some(DesiredState::Active),
+                drain_deadline_unix_ms: None,
+                weight: Some(50),
+                connected_stargates: vec!["us-east/sg-0".to_owned()],
+                declaration_generation: None,
+            })
+        );
+        let withdraw = decode_control_frame(&hex_bytes(PRE_GENERATION_WITHDRAW)).unwrap();
+        assert_eq!(
+            withdraw,
+            ControlFrame::Withdraw(Withdraw {
+                reason: "declaration deleted".to_owned(),
+                declaration_generation: None,
+            })
+        );
+    }
+
+    // D-API-05 (SRD DSC-07), D-PRL-02 (SRD PRL-02, DSC-07): 0 is the wire's "no generation", so
+    // generation 0 cannot be written; any other value round-trips.
+    #[test]
+    fn declaration_generation_zero_is_absent_and_cannot_be_written() {
+        let hello = |generation| {
+            ControlFrame::PoolHello(PoolHello {
+                declaration_generation: generation,
+                ..pool_hello()
+            })
+        };
+        let withdraw = |generation| {
+            ControlFrame::Withdraw(Withdraw {
+                reason: "deleted".to_owned(),
+                declaration_generation: generation,
+            })
+        };
+        assert_violation(encode_control_frame(&hello(Some(0))), "generation 0");
+        assert_violation(encode_control_frame(&withdraw(Some(0))), "generation 0");
+        for generation in [None, Some(1), Some(u64::MAX)] {
+            for frame in [hello(generation), withdraw(generation)] {
+                let encoded = encode_control_frame(&frame).unwrap();
+                assert_eq!(decode_control_frame(&encoded).unwrap(), frame);
+            }
         }
     }
 
@@ -1134,6 +1254,7 @@ mod tests {
         let frame_with_name = |len| {
             ControlFrame::Withdraw(Withdraw {
                 reason: "x".repeat(len),
+                declaration_generation: None,
             })
         };
         let near_cap = frame_with_name(MAX_CONTROL_FRAME_BYTES - 1024);

@@ -9,7 +9,7 @@ use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
 use tokio::sync::watch;
@@ -121,9 +121,12 @@ impl RelayTiming {
     }
 }
 
-// D-PRL-02 (SRD PRL-02, DSC-07): the role's lifecycle; each step is one-way.
-/// Where the relay role is in its life. Each step is final: a replica that drains does not
-/// return to serving, and a withdrawn pool is not announced again by this process.
+// D-PRL-02 (SRD PRL-02, DSC-07): the role's lifecycle; a withdrawal ends only for a newer
+// declaration generation.
+/// Where the relay role is in its life. A replica that drains does not return to serving. A
+/// withdrawn pool is announced again only when a declaration with a higher generation arrives
+/// ([`RelayRole::set_declaration`]), back to serving, or to draining if the replica drains;
+/// without generations it stays withdrawn until the process restarts.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RolePhase {
     /// Announcing the pool and publishing state.
@@ -132,10 +135,14 @@ pub enum RolePhase {
     /// ([`RelayRole::report_replica_draining`]). The pool's desired state is unchanged.
     ReplicaDraining,
     /// The pool's declaration was deleted: `withdraw` was sent ([`RelayRole::withdraw`]) and
-    /// nothing more is announced.
+    /// nothing more is announced, until a declaration with a generation above `generation`
+    /// arrives.
     Withdrawn {
         /// The reason sent in `withdraw`.
         reason: String,
+        /// Generation of the withdrawn declaration, sent in `withdraw` (D-PRL-02); `None` when
+        /// it had none, and then only a restart ends the withdrawal.
+        generation: Option<u64>,
     },
 }
 
@@ -256,6 +263,10 @@ pub(crate) struct Shared {
     /// revisions increase within the incarnation across all streams (D-SG-08).
     revision: AtomicU64,
     pub(crate) phase: watch::Sender<RolePhase>,
+    /// Set by [`RelayRole::report_replica_draining`], in any phase, and only under the `phase`
+    /// lock: a withdrawn role that rejoins returns to [`RolePhase::ReplicaDraining`], not to
+    /// serving, when this replica was draining.
+    replica_draining: AtomicBool,
     pub(crate) sessions: watch::Sender<BTreeMap<u64, SessionReport>>,
     /// Member state per Stargate ID, with the session that set it last.
     pub(crate) status: watch::Sender<BTreeMap<String, (u64, MemberState)>>,
@@ -419,6 +430,7 @@ impl RelayRoleBuilder {
                 clock: self.clock,
                 revision: AtomicU64::new(0),
                 phase: watch::Sender::new(RolePhase::Serving),
+                replica_draining: AtomicBool::new(false),
                 sessions: watch::Sender::new(BTreeMap::new()),
                 status: watch::Sender::new(BTreeMap::new()),
                 next_session: AtomicU64::new(0),
@@ -458,17 +470,50 @@ impl RelayRole {
     }
 
     // D-PRL-06 (SRD DSC-11): the declaration changed; announced again on every stream.
+    // D-PRL-02 (SRD PRL-02, DSC-07): a higher generation ends a withdrawal.
     /// Replaces the declaration (for example when the mounted declaration file changed). Every
     /// control stream sends `poolHello` again if anything differs, then the state of models it
     /// had not published yet. Fails, keeping the old declaration, when the new one is invalid.
+    ///
+    /// After [`Self::withdraw`], the declaration is stored but not announced, except when its
+    /// generation is higher than the withdrawn one ([`RolePhase::Withdrawn`]): the declaration
+    /// was recreated (D-PRL-02), so the role returns to [`RolePhase::Serving`] (to
+    /// [`RolePhase::ReplicaDraining`] if this replica reported draining before) and every open
+    /// control stream announces the pool again with a full `poolHello` and full state. A
+    /// declaration with an equal or lower generation, or without one, or a withdrawal of a
+    /// declaration that had none, leaves the role withdrawn (Stargate would refuse such an
+    /// announcement anyway: it holds a tombstone for the withdrawn generation, or fences by
+    /// incarnation).
+    ///
+    /// What the embedder does on a rejoin: if it closed its tunnels after the withdraw (as
+    /// [`Self::withdraw`] advises), it dials them again (a new `TunnelSet::run` or replica
+    /// tunnels); new streams announce at once. Watch for it with [`Self::phase_watch`], or check
+    /// [`Self::phase`] after this call.
     pub fn set_declaration(&self, declaration: PoolDeclaration) -> Result<(), RelayError> {
         declaration.validate()?;
+        let generation = declaration.generation;
         self.shared.declaration.send_if_modified(|current| {
             if *current == declaration {
                 return false;
             }
             *current = declaration;
             true
+        });
+        // The declaration is in place before any stream sees the phase change. A replica that
+        // drains does not return to serving.
+        self.shared.phase.send_if_modified(|phase| match phase {
+            RolePhase::Withdrawn {
+                generation: Some(withdrawn),
+                ..
+            } if generation.is_some_and(|generation| generation > *withdrawn) => {
+                *phase = if self.shared.replica_draining.load(Ordering::Relaxed) {
+                    RolePhase::ReplicaDraining
+                } else {
+                    RolePhase::Serving
+                };
+                true
+            }
+            _ => false,
         });
         Ok(())
     }
@@ -486,6 +531,27 @@ impl RelayRole {
     /// The role's lifecycle phase.
     pub fn phase(&self) -> RolePhase {
         self.shared.phase.borrow().clone()
+    }
+
+    /// Notifications of changes to [`Self::phase`]: for example the return from
+    /// [`RolePhase::Withdrawn`] to [`RolePhase::Serving`] when a recreated declaration arrives
+    /// ([`Self::set_declaration`]), the embedder's cue to dial its tunnels again.
+    pub fn phase_watch(&self) -> RolePhaseWatch {
+        RolePhaseWatch {
+            receiver: self.shared.phase.subscribe(),
+        }
+    }
+
+    // D-PRL-02 (SRD PRL-02, DSC-07): what a recreated declaration must exceed.
+    /// While the role is withdrawn, the generation of the withdrawn declaration: a declaration
+    /// with a higher one rejoins ([`Self::set_declaration`]). `None` when the role is not
+    /// withdrawn, or withdrew a declaration without a generation (then only a restart ends the
+    /// withdrawal).
+    pub fn withdrawn_generation(&self) -> Option<u64> {
+        match &*self.shared.phase.borrow() {
+            RolePhase::Withdrawn { generation, .. } => *generation,
+            RolePhase::Serving | RolePhase::ReplicaDraining => None,
+        }
     }
 
     /// Counters across all control streams.
@@ -529,9 +595,13 @@ impl RelayRole {
     /// Waits, up to `timeout`, until Stargate answered that update on every open control stream;
     /// returns whether it did. Then cancel the tunnel client's shutdown token: its tunnels refuse
     /// new request streams with `draining`, finish the in-flight ones, finish their control
-    /// streams and close. Has no effect after [`Self::withdraw`].
+    /// streams and close. After [`Self::withdraw`] nothing is sent, but the replica stays
+    /// draining: if a declaration with a higher generation ends the withdrawal
+    /// ([`Self::set_declaration`]), the role rejoins as [`RolePhase::ReplicaDraining`].
     pub async fn report_replica_draining(&self, timeout: Duration) -> bool {
         self.shared.phase.send_if_modified(|phase| {
+            // Remembered while withdrawn too, for a rejoin (`set_declaration`).
+            self.shared.replica_draining.store(true, Ordering::Relaxed);
             if *phase != RolePhase::Serving {
                 return false;
             }
@@ -543,22 +613,24 @@ impl RelayRole {
     }
 
     // D-PRL-02 (SRD PRL-02, DSC-07): the pool's declaration was deleted.
-    /// The pool's declaration was deleted: every control stream sends `withdraw` with `reason`,
-    /// and from then on this process announces nothing (Stargate drops the whole pool at once,
-    /// every replica included, and every replica reads the same deletion). Call it only for a
-    /// deleted declaration, never for one replica's shutdown
-    /// ([`Self::report_replica_draining`]).
+    /// The pool's declaration was deleted: every control stream sends `withdraw` with `reason`
+    /// and the current declaration's generation, and from then on this process announces
+    /// nothing (Stargate drops the whole pool at once, every replica included, and every replica
+    /// reads the same deletion), until a declaration with a higher generation arrives
+    /// ([`Self::set_declaration`]). Call it only for a deleted declaration, never for one
+    /// replica's shutdown ([`Self::report_replica_draining`]).
     ///
     /// Waits, up to `timeout`, until Stargate answered on every open control stream; returns
-    /// whether it did. Afterwards shut the tunnel client down: Stargate closes a stream that
-    /// announces nothing.
+    /// whether it did. Afterwards the tunnels may be shut down: Stargate closes a stream that
+    /// announces nothing. Keep watching the declaration file to rejoin when it is recreated.
     pub async fn withdraw(&self, reason: impl Into<String>, timeout: Duration) -> bool {
         let reason = reason.into();
+        let generation = self.shared.declaration.borrow().generation;
         self.shared.phase.send_if_modified(|phase| {
             if matches!(phase, RolePhase::Withdrawn { .. }) {
                 return false;
             }
-            *phase = RolePhase::Withdrawn { reason };
+            *phase = RolePhase::Withdrawn { reason, generation };
             true
         });
         self.wait_for_sessions(timeout, |report| report.withdraw_reported)
@@ -585,6 +657,23 @@ fn status_view(status: &BTreeMap<String, (u64, MemberState)>) -> BTreeMap<String
         .iter()
         .map(|(stargate_id, (_, state))| (stargate_id.clone(), state.clone()))
         .collect()
+}
+
+/// Notifications of changes to [`RelayRole::phase`].
+#[derive(Debug)]
+pub struct RolePhaseWatch {
+    receiver: watch::Receiver<RolePhase>,
+}
+
+impl RolePhaseWatch {
+    /// Waits until the phase changed since the last call (or since subscribing), then returns
+    /// it.
+    pub async fn changed(&mut self) -> RolePhase {
+        if self.receiver.changed().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+        self.receiver.borrow_and_update().clone()
+    }
 }
 
 /// Notifications of changes to [`RelayRole::status`].
