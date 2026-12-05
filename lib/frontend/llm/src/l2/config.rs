@@ -22,6 +22,7 @@
 //! | `--l2-tls-ca-path` | `DYN_L2_TLS_CA_PATH` | PEM bundle of the L2 private CA that signs Stargate's certificates: the tunnels' and the discovery seed's |
 //! | `--l2-tls-server-name` | `DYN_L2_TLS_SERVER_NAME` | With `--l2-seed` only: TLS SNI and certificate name of that replica; default its host (`stargate` for an IP or `localhost`). Listed replicas are dialed with the SNI the list names |
 //! | `--l2-tls-insecure` | `DYN_L2_TLS_INSECURE` | Skip the tunnels' certificate verification; local development only |
+//! | `--l2-input-tps-capacity` | `DYN_L2_INPUT_TPS_CAPACITY` | This replica's prefill capacity in input tokens per second, published as `max_input_tps` (see below); unset: unknown |
 //!
 //! D-PXY-13 (SRD PXY-12, PRC-03): L2 is requested only when a seed (either kind) or the pool
 //! config is set (a blank value counts as unset). With none, [`L2Settings::resolve`] returns
@@ -29,6 +30,19 @@
 //! When L2 is requested, the pool config and exactly one of `--l2-discovery-seed` and
 //! `--l2-seed` are required, and the trust must be explicit: exactly one of a CA bundle or the
 //! insecure mode. The launcher checks the same rules on the flags.
+//!
+//! D-SG-12 (SRD SEL-06), D-PRL-08 (SRD PRL-07, BKD-08): Stargate weighs a pool for new
+//! conversations by its declared capacity, else its reported `max_input_tps`, else
+//! `last_mean_input_tps`, and gives a pool without any the median of the others' weights. The
+//! frontend publishes `max_input_tps` only from `--l2-input-tps-capacity` (a measured peak of
+//! arriving prompts is demand, not capacity, and would over-weight the pool), and, as Pylon's
+//! `--initial-input-tps` does, also starts `last_mean_input_tps` at it until a rate is measured.
+//! The value must be positive and finite.
+//!
+//! D-PXY-05 (SRD PXY-08): `/health`, the readiness probe, reports not ready until the replica first
+//! becomes a member of a Stargate replica. A replica that starts while Stargate is unreachable (a
+//! rollout during an outage) therefore stays not ready, and out of its Service's endpoints for
+//! direct clients too, until Stargate is back; a rollout pauses instead of replacing serving pods.
 //!
 //! D-DSC-02 (SRD DSC-02), D-SEC-02 (SRD SEC-L2-02): the discovery seed is the environment's, never
 //! the pool's: adding a Stargate replica or region changes no pool setting. An `https` seed is
@@ -97,9 +111,11 @@ pub const DYN_L2_TLS_CA_PATH: &str = "DYN_L2_TLS_CA_PATH";
 pub const DYN_L2_TLS_SERVER_NAME: &str = "DYN_L2_TLS_SERVER_NAME";
 /// `--l2-tls-insecure`: skip certificate verification (development only).
 pub const DYN_L2_TLS_INSECURE: &str = "DYN_L2_TLS_INSECURE";
+/// `--l2-input-tps-capacity`: this replica's prefill capacity, input tokens per second.
+pub const DYN_L2_INPUT_TPS_CAPACITY: &str = "DYN_L2_INPUT_TPS_CAPACITY";
 
 /// Every L2 variable, in the order of the module table.
-pub const L2_ENV_VARS: [&str; 8] = [
+pub const L2_ENV_VARS: [&str; 9] = [
     DYN_L2_DISCOVERY_SEED,
     DYN_L2_SEED,
     DYN_L2_POOL_CONFIG,
@@ -108,6 +124,7 @@ pub const L2_ENV_VARS: [&str; 8] = [
     DYN_L2_TLS_CA_PATH,
     DYN_L2_TLS_SERVER_NAME,
     DYN_L2_TLS_INSECURE,
+    DYN_L2_INPUT_TPS_CAPACITY,
 ];
 
 /// Kubernetes pod UID, if the pod spec exposes it through the downward API.
@@ -145,7 +162,7 @@ pub enum L2ConfigError {
 // D-PXY-13 (SRD PXY-12, PRC-03): the raw settings; nothing is read or started from them unless
 // L2 is requested.
 /// The `DYN_L2_*` settings as given, before any file is read. Blank values are `None`.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct L2Settings {
     /// `DYN_L2_DISCOVERY_SEED`.
     pub discovery_seed: Option<String>,
@@ -163,6 +180,9 @@ pub struct L2Settings {
     pub tls_server_name: Option<String>,
     /// `DYN_L2_TLS_INSECURE`, truthy (`1`, `true`, `on`, `yes`).
     pub tls_insecure: bool,
+    /// `DYN_L2_INPUT_TPS_CAPACITY`, input tokens per second. A variable that is not a number
+    /// reads as NaN, which [`Self::resolve`] refuses.
+    pub input_tps_capacity: Option<f64>,
 }
 
 impl L2Settings {
@@ -183,6 +203,10 @@ impl L2Settings {
             tls_server_name: lookup(DYN_L2_TLS_SERVER_NAME),
             tls_insecure: lookup(DYN_L2_TLS_INSECURE)
                 .is_some_and(|value| dynamo_runtime::config::is_truthy(&value)),
+            input_tps_capacity: lookup(DYN_L2_INPUT_TPS_CAPACITY)
+                .map(|value| value.trim().to_owned())
+                .filter(|value| !value.is_empty())
+                .map(|value| value.parse().unwrap_or(f64::NAN)),
         }
         .normalized()
     }
@@ -215,6 +239,7 @@ impl L2Settings {
             tls_ca_path: path(self.tls_ca_path),
             tls_server_name: text(self.tls_server_name),
             tls_insecure: self.tls_insecure,
+            input_tps_capacity: self.input_tps_capacity,
         }
     }
 
@@ -396,6 +421,16 @@ impl L2Settings {
             }
         };
 
+        // D-SG-12 (SRD SEL-06), D-PRL-08 (SRD PRL-07): a capacity is configured, never measured.
+        if let Some(capacity) = self.input_tps_capacity
+            && !(capacity > 0.0 && capacity.is_finite())
+        {
+            return invalid(format!(
+                "--l2-input-tps-capacity ({DYN_L2_INPUT_TPS_CAPACITY}) must be a positive, finite \
+                 number of input tokens per second"
+            ));
+        }
+
         // D-PRL-06 (SRD DSC-11): pool-link's bounded reader, with the `poolHello` size check.
         let read = read_declaration(pool_path, BackendKind::Dynamo, &replica_id)?;
         if !read.unknown_features.is_empty() {
@@ -413,6 +448,7 @@ impl L2Settings {
             replica_id,
             token,
             tls,
+            input_tps_capacity: self.input_tps_capacity,
         }))
     }
 }
@@ -466,6 +502,8 @@ pub struct L2Config {
     pub token: Option<TokenProvider>,
     /// How Stargate's certificate is verified.
     pub tls: TlsTrust,
+    /// This replica's prefill capacity, input tokens per second (positive and finite).
+    pub input_tps_capacity: Option<f64>,
 }
 
 impl L2Config {
@@ -773,6 +811,43 @@ mod tests {
             ]));
             let error = settings.resolve(lookup(&[])).unwrap_err().to_string();
             assert!(error.contains(expected), "{error}");
+        }
+    }
+
+    // D-SG-12 (SRD SEL-06), D-PRL-08 (SRD PRL-07): the configured capacity, positive and finite.
+    #[test]
+    fn input_tps_capacity_is_positive_and_finite() {
+        let pool = pool_file(POOL);
+        let resolve = |capacity: Option<&str>| {
+            let mut vars = vec![
+                (DYN_L2_SEED, "127.0.0.1:4433"),
+                (DYN_L2_POOL_CONFIG, pool.path().to_str().unwrap()),
+                (DYN_L2_TLS_INSECURE, "1"),
+                (DYN_L2_REPLICA_ID, "pod-1"),
+            ];
+            if let Some(capacity) = capacity {
+                vars.push((DYN_L2_INPUT_TPS_CAPACITY, capacity));
+            }
+            L2Settings::from_lookup(lookup(&vars)).resolve(lookup(&[]))
+        };
+        assert_eq!(resolve(None).unwrap().unwrap().input_tps_capacity, None);
+        assert_eq!(
+            resolve(Some(" ")).unwrap().unwrap().input_tps_capacity,
+            None
+        );
+        assert_eq!(
+            resolve(Some("12500.5"))
+                .unwrap()
+                .unwrap()
+                .input_tps_capacity,
+            Some(12_500.5)
+        );
+        for invalid in ["0", "-1", "NaN", "inf", "fast"] {
+            let error = resolve(Some(invalid)).unwrap_err().to_string();
+            assert!(
+                error.contains("--l2-input-tps-capacity"),
+                "{invalid}: {error}"
+            );
         }
     }
 

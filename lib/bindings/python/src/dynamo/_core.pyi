@@ -2513,6 +2513,7 @@ class L2Args:
         tls_server_name: Optional[str] = None,
         tls_insecure: bool = False,
         discovery_seed: Optional[str] = None,
+        input_tps_capacity: Optional[float] = None,
     ) -> None: ...
 
 def run_input(

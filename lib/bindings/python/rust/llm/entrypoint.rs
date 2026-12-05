@@ -755,13 +755,14 @@ pub(crate) struct L2Args {
     tls_server_name: Option<String>,
     tls_insecure: bool,
     discovery_seed: Option<String>,
+    input_tps_capacity: Option<f64>,
 }
 
 #[pymethods]
 impl L2Args {
     #[allow(clippy::too_many_arguments)]
     #[new]
-    #[pyo3(signature = (seed=None, pool_config=None, token_file=None, replica_id=None, tls_ca_path=None, tls_server_name=None, tls_insecure=false, discovery_seed=None))]
+    #[pyo3(signature = (seed=None, pool_config=None, token_file=None, replica_id=None, tls_ca_path=None, tls_server_name=None, tls_insecure=false, discovery_seed=None, input_tps_capacity=None))]
     fn new(
         seed: Option<String>,
         pool_config: Option<PathBuf>,
@@ -771,6 +772,7 @@ impl L2Args {
         tls_server_name: Option<String>,
         tls_insecure: bool,
         discovery_seed: Option<String>,
+        input_tps_capacity: Option<f64>,
     ) -> Self {
         Self {
             seed,
@@ -781,6 +783,7 @@ impl L2Args {
             tls_server_name,
             tls_insecure,
             discovery_seed,
+            input_tps_capacity,
         }
     }
 }
@@ -805,6 +808,7 @@ impl L2Args {
             tls_ca_path: self.tls_ca_path.clone(),
             tls_server_name: self.tls_server_name.clone(),
             tls_insecure: self.tls_insecure,
+            input_tps_capacity: self.input_tps_capacity,
         }
         .normalized()
     }

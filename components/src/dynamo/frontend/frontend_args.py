@@ -3,6 +3,7 @@
 
 import argparse
 import json
+import math
 import os
 import pathlib
 from collections.abc import Mapping
@@ -55,6 +56,7 @@ L2_ENV_VARS = {
     "l2_tls_ca_path": "DYN_L2_TLS_CA_PATH",
     "l2_tls_server_name": "DYN_L2_TLS_SERVER_NAME",
     "l2_tls_insecure": "DYN_L2_TLS_INSECURE",
+    "l2_input_tps_capacity": "DYN_L2_INPUT_TPS_CAPACITY",
 }
 
 
@@ -290,6 +292,7 @@ class FrontendConfig(RouterConfigBase, KvRouterConfigBase, AisPerfConfigBase):
     l2_tls_ca_path: Optional[str] = None
     l2_tls_server_name: Optional[str] = None
     l2_tls_insecure: bool = False
+    l2_input_tps_capacity: Optional[float] = None
 
     _VALID_TOKENIZER_BACKENDS = {"default", "fastokens", "basetenkenizer"}
 
@@ -514,6 +517,12 @@ class FrontendConfig(RouterConfigBase, KvRouterConfigBase, AisPerfConfigBase):
                 "--l2-tls-server-name applies to --l2-seed only: each replica of "
                 "the list is dialed with the SNI the list names"
             )
+        capacity = self.l2_input_tps_capacity
+        if capacity is not None and not (capacity > 0 and math.isfinite(capacity)):
+            raise ValueError(
+                "--l2-input-tps-capacity must be a positive, finite number of input "
+                "tokens per second"
+            )
         if self.interactive or self.kserve_grpc_server:
             mode_flag = "--interactive" if self.interactive else "--kserve-grpc-server"
             raise ValueError(
@@ -542,6 +551,7 @@ class FrontendConfig(RouterConfigBase, KvRouterConfigBase, AisPerfConfigBase):
             "tls_ca_path": self.l2_tls_ca_path,
             "tls_server_name": self.l2_tls_server_name,
             "tls_insecure": bool(self.l2_tls_insecure),
+            "input_tps_capacity": self.l2_input_tps_capacity,
         }
 
 
@@ -1254,7 +1264,9 @@ class FrontendArgGroup(ArgGroup):
                 "URL (https://host[:port]) of the L2 environment's Stargate replica "
                 "list (WatchStargates), one per environment. The frontend dials every "
                 "listed Stargate replica. Turns the L2 pool proxy on, together with "
-                "--l2-pool-config; excludes --l2-seed."
+                "--l2-pool-config; excludes --l2-seed. The frontend reports not ready "
+                "until it first joins a Stargate replica, so a replica started while "
+                "Stargate is unreachable stays out of its Service until then."
             ),
             env=self.env,
         )
@@ -1342,6 +1354,21 @@ class FrontendArgGroup(ArgGroup):
                 "development only; excludes --l2-tls-ca-path. With --l2-token-file "
                 "the pool token is sent to an unverified peer. Does not apply to an "
                 "https discovery seed, which is verified against the platform roots."
+            ),
+            env=self.env,
+        )
+        add_argument(
+            l2,
+            flag_name="--l2-input-tps-capacity",
+            env_var="DYN_L2_INPUT_TPS_CAPACITY",
+            default=None,
+            arg_type=float,
+            help=(
+                "This replica's prefill capacity in input tokens per second, published "
+                "to Stargate as max_input_tps (its first-turn placement weight) and as "
+                "the mean input rate until one is measured, like Pylon's "
+                "--initial-input-tps. Unset: unknown, and Stargate weighs the pool by "
+                "the median of the others."
             ),
             env=self.env,
         )
