@@ -565,3 +565,87 @@ async fn https_seed_is_verified_with_the_tunnels_ca() {
     assert_eq!(get(&frontend, "/health").await.0, 503);
     tunnel.stop().await;
 }
+
+// D-PRL-02 (SRD PRL-02, DSC-07), D-DSC-03 (SRD PRL-05): after a withdraw the tunnel set is down;
+// a declaration recreated with a higher generation dials every listed replica again, without a
+// restart.
+#[tokio::test]
+async fn a_higher_generation_redials_every_listed_replica() {
+    const GENERATION: u64 = 1_796_083_200_000;
+    let pool_json = |generation: u64| {
+        format!(r#"{{"generation": {generation}, "models": [{{"name": "{ECHO_MODEL}"}}]}}"#)
+    };
+    let frontend = frontend();
+    let ca = TestCa::new();
+    let a = ListedStargate::start(&ca, SG_A);
+    let b = ListedStargate::start(&ca, SG_B);
+    let seed = TestSeed::start().await;
+    seed.publish(environment(vec![
+        a.info(REPLICA_READY),
+        b.info(REPLICA_READY),
+    ]));
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("pool.json");
+    std::fs::write(&path, pool_json(GENERATION)).unwrap();
+    let shutdown = CancellationToken::new();
+    let tunnel = start_discovery(
+        &frontend.service,
+        discovery_config(&seed),
+        ca.client_config(),
+        PoolDeclaration::parse(&pool_json(GENERATION), BackendKind::Dynamo)
+            .unwrap()
+            .declaration,
+        Some(path.clone()),
+        L2StartOptions {
+            declaration_poll: Duration::from_millis(50),
+            withdraw_timeout: Duration::from_millis(500),
+            ..options(&shutdown)
+        },
+    )
+    .unwrap();
+    let (connection_a, control_a) = a.tunnel(1).await;
+    let (connection_b, control_b) = b.tunnel(1).await;
+    wait_until("both members", || {
+        member(&tunnel, SG_A) && member(&tunnel, SG_B)
+    })
+    .await;
+
+    // Deleted: withdrawn on both streams, every tunnel closed, the follower stopped.
+    std::fs::remove_file(&path).unwrap();
+    for control in [&control_a, &control_b] {
+        control
+            .wait_for("withdraw", |frames| {
+                frames
+                    .iter()
+                    .any(|frame| matches!(frame, ControlFrame::Withdraw(_)))
+            })
+            .await;
+    }
+    within(connection_a.closed()).await;
+    within(connection_b.closed()).await;
+    wait_until("the tunnel set down", || {
+        tunnel.links().tunnels().is_empty()
+    })
+    .await;
+
+    // Recreated with a higher generation: both replicas are dialed again and announce it.
+    std::fs::write(&path, pool_json(GENERATION + 1)).unwrap();
+    let (_, control_a) = a.tunnel(2).await;
+    let (_, control_b) = b.tunnel(2).await;
+    for control in [&control_a, &control_b] {
+        control
+            .wait_for("the new generation", |_| {
+                control
+                    .hellos()
+                    .iter()
+                    .any(|hello| hello.declaration_generation == Some(GENERATION + 1))
+            })
+            .await;
+    }
+    wait_until("both members again", || {
+        member(&tunnel, SG_A) && member(&tunnel, SG_B)
+    })
+    .await;
+    assert_eq!(get(&frontend, "/health").await.0, 200);
+    tunnel.stop().await;
+}

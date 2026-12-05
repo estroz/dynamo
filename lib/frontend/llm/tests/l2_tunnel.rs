@@ -35,6 +35,7 @@ use dynamo_pool_link::client::{ReplicaStatus, TunnelClient};
 use dynamo_pool_link::control::PoolDeclaration;
 use dynamo_pool_link::names::BackendKind;
 use dynamo_pool_link::refusal::RefusalScope;
+use dynamo_pool_link::wire::control::ControlFrame;
 use dynamo_pool_link::wire::{self, RecvBodyFrame};
 use l2_frontend::{
     DEADLINE_MODEL, ECHO_MODEL, Frontend, NOT_FOUND_MODEL, OVERLOADED_MODEL, SILENT_MODEL, Seen,
@@ -1377,4 +1378,148 @@ async fn cached_prompt_tokens_never_count_as_prefill() {
         "a mean counted cached tokens: {means:?}"
     );
     tunnel.stop().await;
+}
+
+/// The declaration of a creation-time `generation` (Unix milliseconds), or of none.
+fn pool_json_of(generation: Option<u64>) -> String {
+    let mut pool = json!({"models": [{"name": ECHO_MODEL}]});
+    if let Some(generation) = generation {
+        pool["generation"] = json!(generation);
+    }
+    pool.to_string()
+}
+
+/// A recreated declaration's generation: the owning resource's creation time in milliseconds.
+const GENERATION: u64 = 1_796_083_200_000;
+
+/// A frontend whose tunnel joined with the declaration of `generation`, then withdrew it when
+/// the file was deleted; the tunnel is down.
+struct Withdrawn {
+    frontend: Frontend,
+    stargate: TestStargate,
+    tunnel: L2Tunnel,
+    path: std::path::PathBuf,
+    _dir: tempfile::TempDir,
+    _shutdown: CancellationToken,
+}
+
+async fn withdrawn(generation: Option<u64>) -> Withdrawn {
+    let frontend = frontend();
+    let stargate = TestStargate::start();
+    let shutdown = CancellationToken::new();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("pool.json");
+    let json = pool_json_of(generation);
+    std::fs::write(&path, &json).unwrap();
+    let tunnel = start_tunnel(
+        &frontend.service,
+        stargate.target(),
+        stargate.client_config(),
+        PoolDeclaration::parse(&json, BackendKind::Dynamo)
+            .unwrap()
+            .declaration,
+        Some(path.clone()),
+        L2StartOptions {
+            declaration_poll: Duration::from_millis(50),
+            withdraw_timeout: Duration::from_millis(500),
+            ..options(&shutdown)
+        },
+    )
+    .unwrap();
+    let connection = stargate.accept().await;
+    let control = ControlPeer::accept(&connection).await;
+    wait_member(&tunnel).await;
+    assert_eq!(control.hellos()[0].declaration_generation, generation);
+
+    std::fs::remove_file(&path).unwrap();
+    control
+        .wait_for("withdraw", |frames| {
+            frames.iter().any(|frame| {
+                matches!(frame, ControlFrame::Withdraw(withdraw)
+                    if withdraw.declaration_generation == generation)
+            })
+        })
+        .await;
+    let mut status = tunnel.replica_status().unwrap();
+    within(status.wait_for(|status| *status == ReplicaStatus::Stopped))
+        .await
+        .unwrap();
+    assert_eq!(get(&frontend, "/health").await.0, 200);
+    Withdrawn {
+        frontend,
+        stargate,
+        tunnel,
+        path,
+        _dir: dir,
+        _shutdown: shutdown,
+    }
+}
+
+// D-PRL-02 (SRD PRL-02, DSC-07), D-PXY-05 (SRD PXY-08): a declaration recreated with a higher
+// generation rejoins without a restart: the tunnel is dialed again, the hello carries the new
+// generation, and readiness waits for the first join again.
+#[tokio::test]
+async fn a_higher_generation_rejoins_after_a_withdraw() {
+    let env = withdrawn(Some(GENERATION)).await;
+
+    std::fs::write(&env.path, pool_json_of(Some(GENERATION + 1))).unwrap();
+    let connection = env.stargate.accept().await;
+    let control = ControlPeer::accept_held(&connection).await;
+    let (status, body) = get(&env.frontend, "/health").await;
+    assert_eq!(status, 503, "the first-join rule applies again: {body}");
+    assert!(body.contains("l2_membership"), "{body}");
+    assert!(!env.tunnel.has_joined());
+
+    control.release();
+    wait_member(&env.tunnel).await;
+    assert_eq!(get(&env.frontend, "/health").await.0, 200);
+    assert_eq!(
+        control.hellos()[0].declaration_generation,
+        Some(GENERATION + 1)
+    );
+    assert_eq!(
+        env.tunnel.role().phase(),
+        dynamo_pool_link::control::RolePhase::Serving
+    );
+    let response = chat(&connection, "req-rejoined", ECHO_MODEL, &[], false).await;
+    assert_eq!(response.status, 200, "{}", response.text());
+    env.tunnel.stop().await;
+}
+
+// D-PRL-02 (SRD PRL-02, DSC-07): a declaration that comes back with the same, a lower or no
+// generation, or after a withdrawal of a declaration without one, leaves the pool withdrawn:
+// nothing is dialed, and the frontend stays ready for direct clients.
+#[tokio::test]
+async fn a_generation_not_above_the_withdrawn_one_stays_withdrawn() {
+    for (withdrawn_generation, recreated) in [
+        (Some(GENERATION), Some(GENERATION)),
+        (Some(GENERATION), Some(GENERATION - 1)),
+        (Some(GENERATION), None),
+        (None, Some(GENERATION)),
+    ] {
+        let env = withdrawn(withdrawn_generation).await;
+        std::fs::write(&env.path, pool_json_of(recreated)).unwrap();
+        let dialed =
+            tokio::time::timeout(Duration::from_millis(500), env.stargate.endpoint.accept()).await;
+        assert!(
+            dialed.is_err(),
+            "withdrawn {withdrawn_generation:?}, recreated {recreated:?}: dialed again"
+        );
+        assert!(
+            matches!(
+                env.tunnel.role().phase(),
+                dynamo_pool_link::control::RolePhase::Withdrawn { .. }
+            ),
+            "{:?}",
+            env.tunnel.role().phase()
+        );
+        assert_eq!(
+            env.tunnel.role().withdrawn_generation(),
+            withdrawn_generation
+        );
+        // The recreated declaration is stored for a restart.
+        assert_eq!(env.tunnel.role().declaration().generation, recreated);
+        assert_eq!(get(&env.frontend, "/health").await.0, 200);
+        env.tunnel.stop().await;
+    }
 }

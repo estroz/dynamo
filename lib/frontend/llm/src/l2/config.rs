@@ -68,9 +68,14 @@
 //!   "routing_key": "team-a",
 //!   "models": [{"name": "Qwen/Qwen3-0.6B", "metadata": {"tier": "standard"}}],
 //!   "desired_state": "active",
-//!   "weight": 100
+//!   "weight": 100,
+//!   "generation": 1796083200000
 //! }
 //! ```
+//!
+//! `generation` is stamped by the automation that delivers the file, never written by the pool's
+//! owner: an opaque number that rises whenever the declaration is created or replaced (on
+//! Kubernetes, the owning resource's creation time in Unix milliseconds).
 //!
 //! pool-link's module docs (`control::declaration`) state the rules; the reader also checks that
 //! the declaration fits one `poolHello` with this replica's ID, so a bad file fails startup. The
@@ -83,6 +88,14 @@
 //! replica's mount). Deleting the whole ConfigMap usually leaves the mounted file in place: nothing
 //! is withdrawn, and the pool leaves Stargate only when its proxies stop, through the lease. A
 //! replica's own shutdown never withdraws the pool.
+//!
+//! Rejoining (D-PRL-02): `withdraw` carries the declaration's `generation`, and Stargate refuses
+//! older generations of a withdrawn pool. The frontend keeps reading the file after a withdraw:
+//! when it comes back with a strictly higher `generation` (the declaration was recreated), the
+//! pool is announced again and the tunnels are dialed again, without a restart. With the same, a
+//! lower or no `generation`, or after withdrawing a declaration without one, the pool stays
+//! withdrawn (logged once per change of the file) until a higher generation arrives or the
+//! process restarts.
 //!
 //! Design note (D-PRL-06): the SDD leaves the file format open; JSON is used because both proxies
 //! already link `serde_json` and a Helm value renders to it with `toJson`.

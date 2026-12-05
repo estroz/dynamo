@@ -1293,7 +1293,8 @@ class FrontendArgGroup(ArgGroup):
                 "routing_key, desired_state, weight). Every replica of the pool mounts "
                 "the same file. Removing the file withdraws the pool from Stargate; "
                 "with a ConfigMap mount, remove the key (deleting the whole ConfigMap "
-                "usually leaves the mounted file in place)."
+                "usually leaves the mounted file in place). The pool rejoins when the "
+                "file comes back with a higher generation (stamped by the automation)."
             ),
             env=self.env,
         )
