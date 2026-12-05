@@ -12,8 +12,13 @@
 //! - SDD 3.6, D-PRL-08 (SRD PRL-03, PRL-07, SEL-04, BKD-04): the frame becomes pool-link's
 //!   `PoolShare` through pool-link's conversion and `RateBaseline` (the `dynamo` feature), written
 //!   once in pool-link. Each share fills `queue_size`, `queued_input_size` and
-//!   `num_running_queries` (Stargate does not offer a model without them) and leaves what the
-//!   frame does not know `None`.
+//!   `num_running_queries` (Stargate does not offer a model without them), the rates
+//!   `output_tps` and `last_mean_input_tps` from the token totals over the baseline's interval,
+//!   and `max_input_tps`, the highest input rate measured, decaying (pool-link `state` documents
+//!   the rule). Stargate's first-turn placement weighs a pool by `max_input_tps`, else
+//!   `last_mean_input_tps`. A rate without a basis stays `None`, never 0: an idle interval has no
+//!   mean, while the maximum keeps an idle replica's weight. Everything the frame does not know
+//!   stays `None`.
 //! - SDD 3.5, D-PXY-04 (SRD PXY-07): per-model requests in flight, awaiting first token and
 //!   generating, and input and output tokens, as the frontend already counts them; tunnel requests
 //!   pass through the same handlers and are counted with everything else.
@@ -38,9 +43,16 @@
 //! # The relay role's load source
 //!
 //! [`FrontendLoadSource`] implements pool-link's `control::LoadSource` (re-exported here as
-//! [`LoadSource`]) and is handed to the relay role by `super::start`, which also calls
-//! `RelayRole::load_changed` when the model watcher reports an update and on a short tick, so
-//! changes reach Stargate within that tick or at once.
+//! [`LoadSource`]) and is handed to the relay role by `super::start`. That task calls
+//! [`FrontendLoadSource::refresh`] on a short tick and when the model watcher reports an update,
+//! and `RelayRole::load_changed` when the shares changed (or at once on an update), so changes
+//! reach Stargate within that tick or at once.
+//!
+//! Design note (D-PRL-03, PRL-10): once refreshed, the source answers every control stream from
+//! the refreshed shares, so one snapshot of the accounting per tick serves every Stargate replica,
+//! and an idle frontend computes one snapshot per tick and wakes no stream. Without a refresh
+//! (and after [`FrontendLoadSource::uncache`], during the drain) every read takes a fresh
+//! snapshot.
 //!
 //! Design note (D-PRL-08, D-PXY-03): the admission state is set only when it is known: `HardFull`
 //! from draining on (the frontend refuses every new request then, `track_inflight_inference` and
@@ -51,7 +63,7 @@ use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use dynamo_http_server::lifecycle::ServiceStage;
-use dynamo_pool_link::state::{Admission, ModelStatus, PoolShare, RateBaseline};
+use dynamo_pool_link::state::{Admission, ModelStats, ModelStatus, PoolShare, RateBaseline};
 use parking_lot::Mutex;
 
 use crate::http::service::l2_tunnel::DeclaredModels;
@@ -70,6 +82,8 @@ pub struct FrontendLoadSource {
     declared: Option<DeclaredModels>,
     /// Rate baselines for `output_tps`; shared by every control stream that reads this source.
     baseline: Mutex<RateBaseline>,
+    /// The shares of the last [`Self::refresh`], answered to every reader until the next one.
+    cached: Mutex<Option<Vec<PoolShare>>>,
 }
 
 impl std::fmt::Debug for FrontendLoadSource {
@@ -90,6 +104,7 @@ impl FrontendLoadSource {
             frontend_instance_id,
             declared: None,
             baseline: Mutex::new(RateBaseline::new()),
+            cached: Mutex::new(None),
         }
     }
 
@@ -101,10 +116,27 @@ impl FrontendLoadSource {
         self.declared = Some(declared);
         self
     }
-}
 
-impl LoadSource for FrontendLoadSource {
-    fn shares(&self) -> Vec<PoolShare> {
+    // D-PRL-03 (SRD PRL-03, PRL-10): one snapshot per tick for every control stream.
+    /// Takes a snapshot of the shares and answers every read with it until the next refresh;
+    /// returns whether the shares changed since the last refresh (timestamps aside), that is,
+    /// whether the relay role should be told the load changed.
+    pub fn refresh(&self) -> bool {
+        let shares = self.snapshot();
+        let mut cached = self.cached.lock();
+        let changed = cached
+            .as_deref()
+            .is_none_or(|previous| !same_shares(previous, &shares));
+        *cached = Some(shares);
+        changed
+    }
+
+    /// Stops answering from the last refresh: every read takes a fresh snapshot again.
+    pub fn uncache(&self) {
+        *self.cached.lock() = None;
+    }
+
+    fn snapshot(&self) -> Vec<PoolShare> {
         // D-PXY-05 (SRD PXY-08, MDL-02), D-PXY-06 (SRD PXY-09, MDL-08): a draining frontend still
         // serves its in-flight requests, so its models are draining, not inactive; once stopping
         // they are inactive.
@@ -155,6 +187,27 @@ impl LoadSource for FrontendLoadSource {
         }
         shares
     }
+}
+
+impl LoadSource for FrontendLoadSource {
+    fn shares(&self) -> Vec<PoolShare> {
+        if let Some(shares) = self.cached.lock().as_ref() {
+            return shares.clone();
+        }
+        self.snapshot()
+    }
+}
+
+/// Whether two snapshots report the same state and counters, observation times aside.
+fn same_shares(a: &[PoolShare], b: &[PoolShare]) -> bool {
+    let values = |share: &PoolShare| {
+        let stats = ModelStats {
+            stats_observed_at_unix_ms: None,
+            ..share.stats.clone()
+        };
+        (share.model.clone(), share.status, share.admission, stats)
+    };
+    a.len() == b.len() && a.iter().zip(b).all(|(a, b)| values(a) == values(b))
 }
 
 #[cfg(test)]
@@ -248,6 +301,28 @@ mod tests {
         source.shares();
         let metrics = service.state().metrics_clone();
         assert_eq!(metrics.frontend_load(7, true, Vec::new()).sequence, 1);
+    }
+
+    // D-PRL-03 (SRD PRL-03, PRL-10): a refresh reports a change only when the shares changed,
+    // and every read answers from it until the next refresh.
+    #[tokio::test]
+    async fn refresh_reports_changes_and_serves_every_reader() {
+        let service = service_with_model("model-a");
+        let source = FrontendLoadSource::new(service.state_clone(), 7);
+        assert!(source.refresh(), "the first refresh is a change");
+        assert!(!source.refresh(), "nothing changed");
+
+        // Draining changes the status and the admission: a change, and the cached shares show it.
+        service.state().start_draining();
+        assert_eq!(source.shares()[0].status, Some(ModelStatus::Active));
+        assert!(source.refresh());
+        assert_eq!(source.shares()[0].status, Some(ModelStatus::Draining));
+        assert!(!source.refresh());
+
+        // Without the cache every read is fresh again.
+        service.state().start_stopping();
+        source.uncache();
+        assert_eq!(source.shares()[0].status, Some(ModelStatus::Inactive));
     }
 
     // D-PXY-13 (SRD PXY-12, PRC-03): no committed model, no share; the source invents nothing.

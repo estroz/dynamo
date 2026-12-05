@@ -32,8 +32,9 @@
 //!
 //! D-DSC-02 (SRD DSC-02), D-SEC-02 (SRD SEC-L2-02): the discovery seed is the environment's, never
 //! the pool's: adding a Stargate replica or region changes no pool setting. An `https` seed is
-//! verified against the same CA bundle as the tunnels (pool-link's `SeedTrust::from_pem` on the
-//! bundle's bytes). The insecure mode does not reach the seed: with it, an `https` seed is
+//! verified against the configured CA bundle when one is given (the tunnels' bundle, through
+//! pool-link's `SeedTrust::from_pem`), else against the platform's roots, as Pylon does. The
+//! insecure mode is the tunnels' only and never reaches the seed: with it, an `https` seed is
 //! verified against the platform's roots (logged), and an `http` seed (development only) is read
 //! without TLS.
 //!
@@ -57,8 +58,16 @@
 //! ```
 //!
 //! pool-link's module docs (`control::declaration`) state the rules; the reader also checks that
-//! the declaration fits one `poolHello` with this replica's ID, so a bad file fails startup. The running tunnel
-//! watches the file and announces changes (`super::start`).
+//! the declaration fits one `poolHello` with this replica's ID, so a bad file fails startup. The
+//! running tunnel watches the file and announces changes (`super::start`).
+//!
+//! Withdrawing a pool (D-PRL-02, SRD PRL-02): a declaration file that disappears (missing on two
+//! polls in a row, about 10 s) is a deleted declaration, and every replica sends `withdraw`, which
+//! removes the pool from Stargate at once. When the file is mounted from a ConfigMap, delete the
+//! declaration by removing its key from the ConfigMap (the kubelet then removes the file from every
+//! replica's mount). Deleting the whole ConfigMap usually leaves the mounted file in place: nothing
+//! is withdrawn, and the pool leaves Stargate only when its proxies stop, through the lease. A
+//! replica's own shutdown never withdraws the pool.
 //!
 //! Design note (D-PRL-06): the SDD leaves the file format open; JSON is used because both proxies
 //! already link `serde_json` and a Helm value renders to it with `toJson`.
@@ -294,8 +303,9 @@ impl L2Settings {
             }
         };
 
-        // D-SEC-02 (SRD SEC-L2-02, PSA-01): the trust is explicit; the seed's comes from the
-        // same bundle.
+        // D-SEC-02 (SRD SEC-L2-02, PSA-01): the tunnels' trust is explicit. D-DSC-02 (SRD
+        // DSC-02): the seed is verified against the CA bundle when one is given, else against the
+        // platform's roots, as Pylon does.
         let (tls, seed_trust) = match (&self.tls_ca_path, self.tls_insecure) {
             (Some(path), false) => {
                 let pem = std::fs::read(path).map_err(|source| L2ConfigError::Read {

@@ -857,6 +857,59 @@ async fn join_member_then_ready() {
     tunnel.stop().await;
 }
 
+// D-PRL-01 (SRD PRL-01): scrapes that run at once, on several threads, each report the role's
+// counters exactly: no scrape adds what another already added.
+#[tokio::test]
+async fn concurrent_scrapes_report_the_role_counters() {
+    let frontend = frontend();
+    let stargate = TestStargate::start();
+    let shutdown = CancellationToken::new();
+    let (tunnel, _connection, _control) = connect(&frontend, &stargate, &shutdown).await;
+    let stats = tunnel.role().stats();
+    assert!(stats.hellos > 0);
+    let registry = frontend.service.prometheus_registry();
+    // The first scrapes since the hello: every counter is behind the role's.
+    let hellos: Vec<f64> = std::thread::scope(|scope| {
+        let scrapes: Vec<_> = (0..8)
+            .map(|_| {
+                scope.spawn(|| {
+                    registry
+                        .gather()
+                        .iter()
+                        .find(|family| family.name() == "dynamo_frontend_l2_relay_events_total")
+                        .and_then(|family| {
+                            family
+                                .get_metric()
+                                .iter()
+                                .find(|metric| metric.get_label()[0].value() == "hello")
+                        })
+                        .map(|metric| metric.get_counter().value())
+                        .unwrap()
+                })
+            })
+            .collect();
+        scrapes
+            .into_iter()
+            .map(|scrape| scrape.join().unwrap())
+            .collect()
+    });
+    let expected = tunnel.role().stats().hellos as f64;
+    for scraped in hellos {
+        assert!(
+            scraped <= expected,
+            "scraped {scraped} hellos, the role sent {expected}"
+        );
+    }
+    let (_, metrics) = get(&frontend, "/metrics").await;
+    assert!(
+        metrics.contains(&format!(
+            "dynamo_frontend_l2_relay_events_total{{event=\"hello\"}} {expected}"
+        )),
+        "{metrics}"
+    );
+    tunnel.stop().await;
+}
+
 // D-PRL-03 (SRD PRL-03, PRL-07): load changes reach Stargate without waiting for a heartbeat.
 #[tokio::test]
 async fn load_changes_are_published() {
@@ -994,5 +1047,219 @@ async fn declaration_file_changes_are_announced_and_deletion_withdraws() {
         .await
         .unwrap();
     assert!(!tunnel.is_member());
-    assert_eq!(get(&frontend, "/health").await.0, 503);
+    // D-PXY-05 (SRD PXY-08): after the withdraw the frontend stays ready for direct clients.
+    assert_eq!(get(&frontend, "/health").await.0, 200);
+}
+
+// D-PXY-05 (SRD PXY-08, MDL-02), D-PRL-02 (SRD PRL-02): a declaration deleted before this replica
+// ever joined still leaves it ready: the withdraw opens the membership gate.
+#[tokio::test]
+async fn a_withdraw_opens_the_readiness_gate() {
+    let frontend = frontend();
+    let stargate = TestStargate::start();
+    let shutdown = CancellationToken::new();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("pool.json");
+    std::fs::write(&path, pool_json()).unwrap();
+    let tunnel = start_tunnel(
+        &frontend.service,
+        stargate.target(),
+        stargate.client_config(),
+        pool(),
+        Some(path.clone()),
+        L2StartOptions {
+            declaration_poll: Duration::from_millis(50),
+            withdraw_timeout: Duration::from_millis(200),
+            ..options(&shutdown)
+        },
+    )
+    .unwrap();
+    let connection = stargate.accept().await;
+    // Stargate never answers: the replica never becomes a member.
+    let _control = ControlPeer::accept_held(&connection).await;
+    wait_connected(&tunnel).await;
+    let (status, body) = get(&frontend, "/health").await;
+    assert_eq!(status, 503, "{body}");
+    assert!(!tunnel.has_joined());
+
+    std::fs::remove_file(&path).unwrap();
+    let mut replica = tunnel.replica_status().unwrap();
+    within(replica.wait_for(|status| *status == ReplicaStatus::Stopped))
+        .await
+        .unwrap();
+    assert!(tunnel.has_joined());
+    let (status, body) = get(&frontend, "/health").await;
+    assert_eq!(status, 200, "{body}");
+}
+
+// D-PXY-05 (SRD PXY-08, MDL-02), D-DSC-04 (SRD DSC-09, RES-03): once joined, a Stargate outage
+// leaves the frontend ready; the membership metric shows the outage.
+#[tokio::test]
+async fn a_stargate_outage_after_joining_keeps_the_frontend_ready() {
+    let frontend = frontend();
+    let stargate = TestStargate::start();
+    let shutdown = CancellationToken::new();
+    let (tunnel, connection, _control) = connect(&frontend, &stargate, &shutdown).await;
+    assert!(tunnel.has_joined());
+    assert_eq!(get(&frontend, "/health").await.0, 200);
+
+    // Stargate goes away: the connection closes, and redials go unanswered.
+    connection.close(0u32.into(), b"stargate outage");
+    within(async {
+        while tunnel.is_member() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    let (status, body) = get(&frontend, "/health").await;
+    assert_eq!(status, 200, "{body}");
+    assert!(tunnel.has_joined());
+    let (_, metrics) = get(&frontend, "/metrics").await;
+    assert!(
+        metrics.contains("dynamo_frontend_l2_stargate_replicas{state=\"member\"} 0"),
+        "{metrics}"
+    );
+    tunnel.stop().await;
+}
+
+// D-PRL-06 (SRD DSC-11), D-PXY-06 (SRD PXY-09): a declaration read that hangs (a FIFO stands in for
+// a stuck network mount) delays neither the shutdown nor the draining report.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_hung_declaration_read_never_delays_the_shutdown() {
+    let frontend = frontend();
+    let stargate = TestStargate::start();
+    let shutdown = CancellationToken::new();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("pool.json");
+    std::fs::write(&path, pool_json()).unwrap();
+    let tunnel = start_tunnel(
+        &frontend.service,
+        stargate.target(),
+        stargate.client_config(),
+        pool(),
+        Some(path.clone()),
+        L2StartOptions {
+            declaration_poll: Duration::from_millis(50),
+            ..options(&shutdown)
+        },
+    )
+    .unwrap();
+    let connection = stargate.accept().await;
+    let control = ControlPeer::accept(&connection).await;
+    wait_member(&tunnel).await;
+
+    // The next read opens a FIFO no one writes to, and blocks. The guard releases it when the
+    // test ends, also on a failure, so the runtime's blocking pool can shut down.
+    std::fs::remove_file(&path).unwrap();
+    let made = std::process::Command::new("mkfifo")
+        .arg(&path)
+        .status()
+        .unwrap();
+    assert!(made.success());
+    let _release = ReleaseFifo(path.clone());
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let started = std::time::Instant::now();
+    shutdown.cancel();
+    control
+        .wait_for("the draining report", |_| {
+            control.updates().iter().any(|update| {
+                !update.models.is_empty()
+                    && update
+                        .models
+                        .iter()
+                        .all(|m| m.status == Some(dynamo_pool_link::state::ModelStatus::Draining))
+            })
+        })
+        .await;
+    within(connection.closed()).await;
+    tunnel.stop().await;
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "the shutdown took {:?}",
+        started.elapsed()
+    );
+}
+
+/// Opens a FIFO for writing, so a reader blocked on it gets end of file.
+#[cfg(unix)]
+struct ReleaseFifo(std::path::PathBuf);
+
+#[cfg(unix)]
+impl Drop for ReleaseFifo {
+    fn drop(&mut self) {
+        let path = self.0.clone();
+        // Opening blocks until a reader is there; a detached thread never holds the test up.
+        std::thread::spawn(move || drop(std::fs::OpenOptions::new().write(true).open(path)));
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+/// The echo model's input rates in a `stateUpdate`, if it has stats.
+fn input_rates(
+    update: &dynamo_pool_link::wire::control::StateUpdate,
+) -> Option<(Option<f64>, Option<f64>)> {
+    update
+        .models
+        .iter()
+        .find(|model| model.model == ECHO_MODEL)
+        .and_then(|model| model.stats.as_ref())
+        .map(|stats| (stats.last_mean_input_tps, stats.max_input_tps))
+}
+
+// D-PRL-08 (SRD PRL-07, SEL-04), D-SG-12 (SRD SEL-06): prompts arriving at the frontend are
+// published as an input rate and its maximum, the weight Stargate's first-turn placement needs;
+// once idle the mean is unknown (never 0) and the maximum stays.
+#[tokio::test]
+async fn input_rate_is_published_under_load_and_kept_as_a_maximum_when_idle() {
+    let frontend = frontend();
+    let stargate = TestStargate::start();
+    let shutdown = CancellationToken::new();
+    let (tunnel, _connection, control) = connect(&frontend, &stargate, &shutdown).await;
+
+    // Load: prompts of 2,000 tokens, counted when tokenized as the preprocessor counts them (the
+    // test's echo engine has no tokenizer).
+    let metrics = frontend.service.state().metrics_clone();
+    for index in 0..6 {
+        let mut request = metrics.clone().create_inflight_guard(
+            ECHO_MODEL,
+            dynamo_metrics::request::Endpoint::ChatCompletions,
+            false,
+            &format!("req-load-{index}"),
+        );
+        request.request_metrics().add_input_tokens(2_000);
+        request.mark_ok();
+        drop(request);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    control
+        .wait_for("a non-zero input rate", |_| {
+            control.updates().iter().any(|update| {
+                matches!(input_rates(update), Some((Some(mean), Some(max))) if mean > 0.0 && max > 0.0)
+            })
+        })
+        .await;
+
+    // Idle: the mean becomes unknown, never 0; the maximum stays as the pool's weight.
+    control
+        .wait_for("an idle update", |_| {
+            control
+                .updates()
+                .iter()
+                .rev()
+                .take(1)
+                .any(|update| matches!(input_rates(update), Some((None, Some(max))) if max > 0.0))
+        })
+        .await;
+    assert!(
+        control
+            .updates()
+            .iter()
+            .filter_map(input_rates)
+            .all(|(mean, max)| mean != Some(0.0) && max != Some(0.0)),
+        "an input rate of 0 was published: {:?}",
+        control.updates()
+    );
+    tunnel.stop().await;
 }

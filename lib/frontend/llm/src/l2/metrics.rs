@@ -76,7 +76,7 @@ pub const DISCOVERY_STATUSES: [&str; 6] = [
     "stopped",
 ];
 
-fn event_counts(stats: &RelayStats) -> [u64; 11] {
+fn event_counts(stats: &RelayStats) -> [u64; RELAY_EVENTS.len()] {
     [
         stats.sessions,
         stats.hellos,
@@ -141,28 +141,17 @@ struct DiscoveryMetrics {
     listed: IntGauge,
 }
 
-// D-PRL-01 (SRD PRL-01), D-PXY-05 (SRD PXY-08), D-DSC-03 (SRD PRL-05), D-DSC-04 (SRD DSC-09):
-// the role's, the tunnels' and the follower's state, observable.
-/// Prometheus collector reading a [`RelayRole`] and the [`L2Links`] at scrape time.
-pub struct RelayMetrics {
-    role: RelayRole,
-    links: L2Links,
+/// Every series of the collector, each at zero.
+struct Families {
     events: IntCounterVec,
     replicas: IntGaugeVec,
     tunnels: IntGaugeVec,
     discovery: Option<DiscoveryMetrics>,
 }
 
-impl std::fmt::Debug for RelayMetrics {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("RelayMetrics").finish_non_exhaustive()
-    }
-}
-
-impl RelayMetrics {
-    /// A collector for `role` and `links`; every series exists, at zero, from the start (the
-    /// discovery series only when `links` follows a replica list).
-    pub fn new(role: RelayRole, links: L2Links) -> prometheus::Result<Self> {
+impl Families {
+    /// Every family, with every series at zero; the discovery ones only `with_discovery`.
+    fn new(with_discovery: bool) -> prometheus::Result<Self> {
         let events = IntCounterVec::new(
             Opts::new(
                 metric_name(frontend_service::L2_RELAY_EVENTS_TOTAL),
@@ -193,29 +182,26 @@ impl RelayMetrics {
         for state in TUNNEL_STATES {
             tunnels.with_label_values(&[state]);
         }
-        let discovery = match links.discovery() {
-            None => None,
-            Some(_) => {
-                let status = IntGaugeVec::new(
-                    Opts::new(
-                        metric_name(frontend_service::L2_DISCOVERY_STATUS),
-                        "Where the L2 replica-list follower stands: 1 for the current status",
-                    ),
-                    &[labels::L2_DISCOVERY_STATUS],
-                )?;
-                for value in DISCOVERY_STATUSES {
-                    status.with_label_values(&[value]);
-                }
-                let listed = IntGauge::new(
-                    metric_name(frontend_service::L2_DISCOVERY_LISTED_REPLICAS),
-                    "Stargate replicas in the followed L2 replica list",
-                )?;
-                Some(DiscoveryMetrics { status, listed })
+        let discovery = if with_discovery {
+            let status = IntGaugeVec::new(
+                Opts::new(
+                    metric_name(frontend_service::L2_DISCOVERY_STATUS),
+                    "Where the L2 replica-list follower stands: 1 for the current status",
+                ),
+                &[labels::L2_DISCOVERY_STATUS],
+            )?;
+            for value in DISCOVERY_STATUSES {
+                status.with_label_values(&[value]);
             }
+            let listed = IntGauge::new(
+                metric_name(frontend_service::L2_DISCOVERY_LISTED_REPLICAS),
+                "Stargate replicas in the followed L2 replica list",
+            )?;
+            Some(DiscoveryMetrics { status, listed })
+        } else {
+            None
         };
         Ok(Self {
-            role,
-            links,
             events,
             replicas,
             tunnels,
@@ -223,58 +209,6 @@ impl RelayMetrics {
         })
     }
 
-    /// Registers a collector for `role` and `links` into `registry`.
-    pub fn register(
-        registry: &Registry,
-        role: RelayRole,
-        links: L2Links,
-    ) -> prometheus::Result<()> {
-        registry.register(Box::new(Self::new(role, links)?))
-    }
-
-    fn refresh(&self) {
-        let counts = event_counts(&self.role.stats());
-        for (event, count) in RELAY_EVENTS.into_iter().zip(counts) {
-            let counter = self.events.with_label_values(&[event]);
-            let current = counter.get();
-            if count > current {
-                counter.inc_by(count - current);
-            }
-        }
-        let status = self.role.status();
-        for state in MEMBER_STATES {
-            let count = status
-                .values()
-                .filter(|member| state_label(member) == state)
-                .count();
-            self.replicas
-                .with_label_values(&[state])
-                .set(gauge_count(count));
-        }
-        let tunnels = self.links.tunnels();
-        for state in TUNNEL_STATES {
-            let count = tunnels
-                .values()
-                .filter(|tunnel| tunnel_label(tunnel) == state)
-                .count();
-            self.tunnels
-                .with_label_values(&[state])
-                .set(gauge_count(count));
-        }
-        if let (Some(metrics), Some(discovery)) = (&self.discovery, self.links.discovery()) {
-            let current = discovery_label(&discovery.status());
-            for value in DISCOVERY_STATUSES {
-                metrics
-                    .status
-                    .with_label_values(&[value])
-                    .set(i64::from(value == current));
-            }
-            metrics.listed.set(gauge_count(discovery.list().len()));
-        }
-    }
-}
-
-impl Collector for RelayMetrics {
     fn desc(&self) -> Vec<&Desc> {
         let mut descs = self.events.desc();
         descs.extend(self.replicas.desc());
@@ -287,7 +221,6 @@ impl Collector for RelayMetrics {
     }
 
     fn collect(&self) -> Vec<MetricFamily> {
-        self.refresh();
         let mut families = self.events.collect();
         families.extend(self.replicas.collect());
         families.extend(self.tunnels.collect());
@@ -296,6 +229,110 @@ impl Collector for RelayMetrics {
             families.extend(discovery.listed.collect());
         }
         families
+    }
+
+    /// Sets the event counters to `counts` (they start at zero: no earlier scrape is added).
+    fn set_events(&self, counts: [u64; RELAY_EVENTS.len()]) {
+        for (event, count) in RELAY_EVENTS.into_iter().zip(counts) {
+            self.events.with_label_values(&[event]).inc_by(count);
+        }
+    }
+}
+
+// D-PRL-01 (SRD PRL-01), D-PXY-05 (SRD PXY-08), D-DSC-03 (SRD PRL-05), D-DSC-04 (SRD DSC-09):
+// the role's, the tunnels' and the follower's state, observable.
+/// Prometheus collector reading a [`RelayRole`] and the [`L2Links`] at scrape time.
+///
+/// Every scrape builds its families afresh from the role's counters and status, so the collector
+/// keeps no state of its own: concurrent scrapes cannot add an increment twice, and a counter
+/// always equals the role's.
+pub struct RelayMetrics {
+    role: RelayRole,
+    links: L2Links,
+    /// The families' descriptions, for registration.
+    template: Families,
+}
+
+impl std::fmt::Debug for RelayMetrics {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RelayMetrics").finish_non_exhaustive()
+    }
+}
+
+impl RelayMetrics {
+    /// A collector for `role` and `links`; every series exists, at zero, from the start (the
+    /// discovery series only when `links` follows a replica list).
+    pub fn new(role: RelayRole, links: L2Links) -> prometheus::Result<Self> {
+        let template = Families::new(links.discovery().is_some())?;
+        Ok(Self {
+            role,
+            links,
+            template,
+        })
+    }
+
+    /// Registers a collector for `role` and `links` into `registry`.
+    pub fn register(
+        registry: &Registry,
+        role: RelayRole,
+        links: L2Links,
+    ) -> prometheus::Result<()> {
+        registry.register(Box::new(Self::new(role, links)?))
+    }
+
+    /// This scrape's families.
+    fn scrape(&self) -> prometheus::Result<Families> {
+        let families = Families::new(self.template.discovery.is_some())?;
+        families.set_events(event_counts(&self.role.stats()));
+        let status = self.role.status();
+        for state in MEMBER_STATES {
+            let count = status
+                .values()
+                .filter(|member| state_label(member) == state)
+                .count();
+            families
+                .replicas
+                .with_label_values(&[state])
+                .set(gauge_count(count));
+        }
+        let tunnels = self.links.tunnels();
+        for state in TUNNEL_STATES {
+            let count = tunnels
+                .values()
+                .filter(|tunnel| tunnel_label(tunnel) == state)
+                .count();
+            families
+                .tunnels
+                .with_label_values(&[state])
+                .set(gauge_count(count));
+        }
+        if let (Some(metrics), Some(discovery)) = (&families.discovery, self.links.discovery()) {
+            let current = discovery_label(&discovery.status());
+            for value in DISCOVERY_STATUSES {
+                metrics
+                    .status
+                    .with_label_values(&[value])
+                    .set(i64::from(value == current));
+            }
+            metrics.listed.set(gauge_count(discovery.list().len()));
+        }
+        Ok(families)
+    }
+}
+
+impl Collector for RelayMetrics {
+    fn desc(&self) -> Vec<&Desc> {
+        self.template.desc()
+    }
+
+    fn collect(&self) -> Vec<MetricFamily> {
+        match self.scrape() {
+            Ok(families) => families.collect(),
+            Err(error) => {
+                tracing::warn!(%error, "L2 relay metrics not collected");
+                Vec::new()
+            }
+        }
     }
 }
 
