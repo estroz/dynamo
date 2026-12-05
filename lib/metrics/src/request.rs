@@ -509,8 +509,9 @@ pub struct Metrics {
 }
 
 /// One request's prompt and its time to first output, reported to an
-/// [`InputIntervalSink`]: at the first output, and again when the engine
-/// reports how many prompt tokens its prefix cache served.
+/// [`InputIntervalSink`]: at the first output, then once more when the engine
+/// reports how many prompt tokens its prefix cache served, or when the request
+/// ends without that report.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InputIntervalSample {
     /// The model label of the request.
@@ -525,14 +526,18 @@ pub struct InputIntervalSample {
     pub prompt_tokens: u64,
     /// Prompt tokens the engine served from its prefix cache, once reported.
     pub cached_tokens: Option<u64>,
+    /// No later sample follows for this request: the engine reported its cached
+    /// tokens, or the request ended without the report.
+    pub final_observation: bool,
 }
 
 /// Receives [`InputIntervalSample`]s. The L2 pool proxy measures its input
 /// rate from them (dynamo-pool-link `state::InputIntervalWindow`); nothing
 /// else sets one, so without L2 no sample is built.
 pub trait InputIntervalSink: Send + Sync {
-    /// Called once per request at its first output, and once more with the
-    /// engine's cached-token count when it arrives later.
+    /// Called once per request at its first output and, unless that sample was
+    /// final (it carried the engine's cached-token count), once more: with the
+    /// count when it arrives later, or without it when the request ends.
     fn observe(&self, sample: InputIntervalSample);
 }
 
@@ -2448,12 +2453,26 @@ impl ResponseMetricCollector {
             self.cached_tokens_reported = Some(tokens as u64);
             // The L2 input rate counts uncached prompt tokens once the engine reports them.
             if let Some(sample) = self.input_interval.as_mut()
-                && sample.cached_tokens.is_none()
+                && !sample.final_observation
                 && let Some(sink) = self.metrics.input_interval_sink.get()
             {
                 sample.cached_tokens = Some(tokens as u64);
+                sample.final_observation = true;
                 sink.observe(sample.clone());
             }
+        }
+    }
+
+    /// Observe a cached-token count that is an estimate (the KV router's), not
+    /// the engine's report: it fills the histogram like
+    /// [`Self::observe_cached_tokens`] but never reaches the L2 input rate,
+    /// which counts only what the engine reports.
+    pub fn observe_estimated_cached_tokens(&mut self, cached_tokens: Option<usize>) {
+        if let Some(tokens) = cached_tokens
+            && !self.cached_tokens_observed
+        {
+            self.cached_tokens_observed = true;
+            self.cached_tokens.observe(tokens as f64);
         }
     }
 
@@ -2557,6 +2576,7 @@ impl ResponseMetricCollector {
                     first_output_at,
                     prompt_tokens: isl as u64,
                     cached_tokens: self.cached_tokens_reported,
+                    final_observation: self.cached_tokens_reported.is_some(),
                 };
                 sink.observe(sample.clone());
                 self.input_interval = Some(sample);
@@ -2643,6 +2663,18 @@ impl Drop for ResponseMetricCollector {
     fn drop(&mut self) {
         if let Some(histogram) = &self.inter_token_latency {
             histogram.flush();
+        }
+
+        // The L2 input rate holds a request whose cache report it expects; none
+        // will come now.
+        if let Some(sample) = self.input_interval.take()
+            && !sample.final_observation
+            && let Some(sink) = self.metrics.input_interval_sink.get()
+        {
+            sink.observe(InputIntervalSample {
+                final_observation: true,
+                ..sample
+            });
         }
 
         if !self.detokenize_latency_total.is_zero() && self.detokenize_count_total > 0 {
@@ -4513,19 +4545,48 @@ mod tests {
         collector.observe_response(100, 3);
         collector.observe_cached_tokens(Some(60));
         collector.observe_cached_tokens(Some(60));
-        let samples = sink.0.lock().unwrap().clone();
+        drop(collector);
+        let samples = std::mem::take(&mut *sink.0.lock().unwrap());
         assert_eq!(samples.len(), 2, "{samples:?}");
         let first = &samples[0];
         assert_eq!(first.model, model);
         assert_eq!(first.prompt_tokens, 100);
-        assert_eq!(first.cached_tokens, None);
+        assert_eq!(
+            (first.cached_tokens, first.final_observation),
+            (None, false)
+        );
         assert!(first.first_output_at > first.submitted_at);
         assert_eq!(
             samples[1],
             InputIntervalSample {
                 cached_tokens: Some(60),
+                final_observation: true,
                 ..first.clone()
             }
+        );
+
+        // The count on the first chunk: one final sample.
+        let mut collector = response_collector(&metrics, model);
+        collector.observe_cached_tokens(Some(40));
+        collector.observe_response(100, 1);
+        drop(collector);
+        let samples = std::mem::take(&mut *sink.0.lock().unwrap());
+        assert_eq!(samples.len(), 1, "{samples:?}");
+        assert_eq!(
+            (samples[0].cached_tokens, samples[0].final_observation),
+            (Some(40), true)
+        );
+
+        // No report: the request's end resolves it without one. An estimate never counts.
+        let mut collector = response_collector(&metrics, model);
+        collector.observe_response(100, 1);
+        collector.observe_estimated_cached_tokens(Some(90));
+        drop(collector);
+        let samples = std::mem::take(&mut *sink.0.lock().unwrap());
+        assert_eq!(samples.len(), 2, "{samples:?}");
+        assert_eq!(
+            (samples[1].cached_tokens, samples[1].final_observation),
+            (None, true)
         );
     }
 }

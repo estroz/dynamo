@@ -6692,6 +6692,18 @@ impl OpenAIPreprocessor {
                         .map(|d| d.finish_reason.is_some())
                         .unwrap_or(false);
 
+                    // The engine's prefix-cache hits, when this chunk carries its usage
+                    // (vLLM sends it on the first chunk). Passed on at once so the frontend's
+                    // metrics know the uncached prompt size at the first output, which an L2 pool
+                    // proxy's input rate needs (D-PRL-08); the final usage chunk repeats it.
+                    let chunk_cached_tokens = response
+                        .data
+                        .as_ref()
+                        .and_then(|output| output.completion_usage.as_ref())
+                        .and_then(|usage| usage.prompt_tokens_details.as_ref())
+                        .and_then(|details| details.cached_tokens)
+                        .map(|tokens| tokens as usize);
+
                     let (chunk_tokens, isl) = if let Some(ref backend_output) = response.data {
                         let chunk_tokens = backend_output.token_ids.len();
                         self.cumulative_output_tokens += chunk_tokens;
@@ -6747,7 +6759,7 @@ impl OpenAIPreprocessor {
                         isl.unwrap_or(0),
                         current_osl,
                         chunk_tokens,
-                        None,
+                        chunk_cached_tokens,
                         self.mm_counts,
                         self.image_tokens,
                     );

@@ -1151,6 +1151,54 @@ async fn test_multimodal_counts_on_every_metrics_frame() {
     }
 }
 
+// D-PRL-08 (SRD PRL-07, BKD-08): an engine that reports its prefix-cache hits with the first
+// chunk (Dynamo's vLLM handler) has them on that chunk's metrics frame, so the frontend's metrics
+// know the uncached prompt size at the first output (the L2 pool proxy's input rate needs it).
+#[tokio::test]
+async fn test_first_chunk_cached_tokens_reach_its_metrics_frame() {
+    let request = create_chat_request(Some(true), None);
+    let mut response_generator = Box::new(request.response_generator("cached-first".into()));
+    response_generator.update_isl(10);
+    let ctx = Arc::new(MockContext::new());
+    let mut outputs = build_backend_outputs_with_cached_tokens(None);
+    outputs[0].completion_usage = Some(AoaiCompletionUsage {
+        prompt_tokens: 10,
+        completion_tokens: 1,
+        total_tokens: 11,
+        prompt_tokens_details: Some(PromptTokensDetails {
+            cached_tokens: Some(6),
+            ..Default::default()
+        }),
+        completion_tokens_details: None,
+    });
+    let stream = stream::iter(outputs.into_iter().map(Annotated::from_data));
+    let backend_stream = dynamo_runtime::engine::ResponseStream::new(Box::pin(stream), ctx.clone());
+
+    let chunks: Vec<_> = OpenAIPreprocessor::transform_postprocessor_stream(
+        backend_stream,
+        response_generator,
+        ctx,
+        false,
+        false,
+        None,
+        Default::default(),
+    )
+    .collect()
+    .await;
+    let frames: Vec<_> = chunks
+        .iter()
+        .filter_map(|chunk| {
+            chunk
+                .data
+                .as_ref()
+                .and_then(|data| data.llm_metrics.as_ref())
+        })
+        .collect();
+    assert!(frames.len() >= 3, "{} metrics frames", frames.len());
+    assert_eq!(frames[0].cached_tokens, Some(6), "the first chunk's frame");
+    assert_eq!(frames[1].cached_tokens, None, "a chunk without usage");
+}
+
 /// The chunks a chat request with usage gets, as `(event, content, finish_reason)`.
 async fn chat_chunks_with_usage(
     backend_stream: Pin<Box<dyn AsyncEngineStream<Annotated<BackendOutput>>>>,

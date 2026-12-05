@@ -37,7 +37,8 @@
 //! frontend publishes `max_input_tps` only from `--l2-input-tps-capacity` (a measured peak of
 //! arriving prompts is demand, not capacity, and would over-weight the pool), and, as Pylon's
 //! `--initial-input-tps` does, also starts `last_mean_input_tps` at it until a rate is measured.
-//! The value must be positive and finite.
+//! Unset, the pool gets the median weight until its first measured mean, then that live mean. The
+//! value must be positive and finite.
 //!
 //! D-PXY-05 (SRD PXY-08): `/health`, the readiness probe, reports not ready until the replica first
 //! becomes a member of a Stargate replica. A replica that starts while Stargate is unreachable (a

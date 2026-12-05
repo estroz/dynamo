@@ -549,6 +549,14 @@ fn start_links(
             .with_declared_models(declared.clone())
             .with_input_tps_capacity(options.input_tps_capacity),
     );
+    // D-SG-12 (SRD SEL-06): without a capacity the placement weight follows load.
+    if options.input_tps_capacity.is_none() {
+        tracing::info!(
+            "no L2 input TPS capacity (--l2-input-tps-capacity): Stargate weighs this pool for \
+             new conversations by the median of the others until its input rate is measured, \
+             then by that live rate"
+        );
+    }
     // D-PRL-08 (SRD PRL-07, BKD-08): every request's prefill interval, for the input rate.
     if !service
         .state()

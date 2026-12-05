@@ -256,9 +256,10 @@ impl Drop for GenerateMetricCollector {
     fn drop(&mut self) {
         // Matching backend usage is authoritative when present. The response
         // collector latches it during streaming; this logical-request router
-        // estimate fills missing or mismatched usage.
+        // estimate fills missing or mismatched usage, in the histogram only:
+        // the L2 input rate counts the engine's report alone.
         self.response
-            .observe_cached_tokens(self.tracker.cached_tokens());
+            .observe_estimated_cached_tokens(self.tracker.cached_tokens());
     }
 }
 

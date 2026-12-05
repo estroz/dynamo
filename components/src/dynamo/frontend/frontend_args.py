@@ -1368,7 +1368,8 @@ class FrontendArgGroup(ArgGroup):
                 "to Stargate as max_input_tps (its first-turn placement weight) and as "
                 "the mean input rate until one is measured, like Pylon's "
                 "--initial-input-tps. Unset: unknown, and Stargate weighs the pool by "
-                "the median of the others."
+                "the median of the others until its input rate is first measured, then "
+                "by that live rate, which moves with load; set it next to Pylon pools."
             ),
             env=self.env,
         )
