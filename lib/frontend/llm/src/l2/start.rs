@@ -42,8 +42,13 @@
 //!   changed, valid file is announced (`RelayRole::set_declaration`) and replaces the declared
 //!   models of the handler and the load source; an invalid one is logged and the last good
 //!   declaration kept. A file missing on two polls in a row is a deleted declaration: the role
-//!   sends `withdraw`, the tunnels shut down, and the process keeps serving direct HTTP clients
-//!   (and is ready for them, see D-PXY-05 below). A declaration mounted from a ConfigMap is
+//!   sends `withdraw` with the declaration's generation, the tunnels shut down, and the process
+//!   keeps serving direct HTTP clients (and is ready for them, see D-PXY-05 below). The file is
+//!   still read afterwards, as pool-link's `control` docs ask of an embedder: a declaration that
+//!   comes back with a strictly higher generation ends the withdrawal (`RelayRole::set_declaration`
+//!   returns the role to serving) and the tunnels are dialed again (a new run of the replica
+//!   tunnel, or of the follower and the tunnel set); one with the same, a lower or no generation
+//!   is stored for a restart and the pool stays withdrawn, logged once per change of the file. A declaration mounted from a ConfigMap is
 //!   deleted by removing its key from the ConfigMap: the kubelet then removes the file. Deleting
 //!   the whole ConfigMap usually leaves the mounted file in place, so nothing is withdrawn and
 //!   the pool leaves Stargate only when its proxies stop, through the lease.
@@ -54,7 +59,8 @@
 //!   least one Stargate replica (`RelayRole::status`), so a rollout waits for a new replica to
 //!   join. The gate is sticky: once passed, readiness follows the frontend's own state only, so a
 //!   Stargate or discovery outage never makes the pool NotReady (D-DSC-04). A withdraw (the
-//!   declaration deleted) opens it too, so the frontend is ready for direct clients. Membership
+//!   declaration deleted) opens it too, so the frontend is ready for direct clients; a rejoin
+//!   after it (a higher generation) closes it again until the first join. Membership
 //!   per Stargate replica stays observable as a metric (`super::metrics`).
 //! - SDD 3.5, D-PXY-06 (SRD PXY-09, MDL-08) and D-PRL-02 (SRD PRL-02): on the frontend's shutdown
 //!   (SIGTERM cancels the runtime's endpoint token, the same token the HTTP listener drains on),
@@ -87,12 +93,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use dynamo_pool_link::client::{
-    ConnectedStargates, ReplicaStatus, ReplicaTarget, ReplicaTunnel, TunnelClient,
-    TunnelClientConfig,
+    ConnectedStargates, ReplicaStatus, ReplicaTarget, TunnelClient, TunnelClientConfig,
 };
 use dynamo_pool_link::control::{
     DeclarationFileError, MemberState, PoolDeclaration, ReadDeclaration, RelayRole, RelayTiming,
-    read_declaration,
+    RolePhase, read_declaration,
 };
 use dynamo_pool_link::discovery::{Discovery, DiscoveryConfig, ReplicaKey, TunnelSet, TunnelState};
 use dynamo_pool_link::names::BackendKind;
@@ -323,7 +328,7 @@ impl L2Tunnel {
 
     /// Whether the `/health` membership gate is open: this replica has been a member of at least
     /// one Stargate replica at some point, or its declaration was withdrawn. Once open it stays
-    /// open (D-PXY-05).
+    /// open (D-PXY-05), except that a rejoin after a withdraw closes it until the next first join.
     pub fn has_joined(&self) -> bool {
         self.joined.is_open(&self.role)
     }
@@ -364,7 +369,8 @@ fn any_member(status: &BTreeMap<String, MemberState>) -> bool {
 // D-PXY-05 (SRD PXY-08, MDL-02): readiness waits for the first membership only.
 /// The `/health` membership gate: closed until this replica first becomes a member of a Stargate
 /// replica, then open for good, so a Stargate or discovery outage never makes the pool NotReady.
-/// A withdraw opens it too. Cheap to clone; clones share the state.
+/// A withdraw opens it too; a rejoin after the withdraw closes it until the next first join.
+/// Cheap to clone; clones share the state.
 #[derive(Clone, Debug, Default)]
 struct MembershipGate(Arc<AtomicBool>);
 
@@ -372,6 +378,11 @@ impl MembershipGate {
     /// Opens the gate.
     fn open(&self) {
         self.0.store(true, Ordering::Release);
+    }
+
+    /// Closes the gate again, for a rejoin after a withdraw: the first-join rule applies anew.
+    fn close(&self) {
+        self.0.store(false, Ordering::Release);
     }
 
     /// Whether the gate is open, opening it if `role` counts as a member now (a probe can see the
@@ -504,8 +515,14 @@ enum Peers {
 }
 
 /// What the tunnels' task runs.
+/// Every run dials afresh, so the tunnels can be dialed again after a withdraw (D-PRL-02).
 enum Links {
-    Replica(ReplicaTunnel<FrontendTunnelHandler>),
+    Replica {
+        client: TunnelClient<FrontendTunnelHandler>,
+        target: ReplicaTarget,
+        /// The status [`L2Links::Replica`] shows, across runs.
+        status: watch::Sender<ReplicaStatus>,
+    },
     Discovery {
         discovery: Discovery,
         tunnels: TunnelSet<FrontendTunnelHandler>,
@@ -515,11 +532,39 @@ enum Links {
 impl Links {
     // D-DSC-04 (SRD DSC-09, RES-03): the follower and the tunnel set run side by side; a seed
     // outage changes no tunnel. On `shutdown` the set drains every tunnel.
-    /// Runs until `shutdown` is cancelled and every tunnel has drained.
-    async fn run(self, shutdown: CancellationToken) {
+    /// Runs until `shutdown` is cancelled and every tunnel has drained. Can run again afterwards.
+    async fn run(&self, shutdown: CancellationToken) {
         match self {
-            Self::Replica(replica) => {
-                replica.run(shutdown).await;
+            Self::Replica {
+                client,
+                target,
+                status,
+            } => {
+                let (replica, mut current) = match client.replica(target.clone()) {
+                    Ok(created) => created,
+                    // Validated when the tunnel started; cannot fail now.
+                    Err(error) => {
+                        tracing::error!(%error, "cannot dial the L2 seed replica");
+                        return;
+                    }
+                };
+                let run = replica.run(shutdown);
+                tokio::pin!(run);
+                let mut forwarding = true;
+                loop {
+                    tokio::select! {
+                        _ = &mut run => break,
+                        changed = current.changed(), if forwarding => {
+                            if changed.is_err() {
+                                forwarding = false;
+                                continue;
+                            }
+                            status.send_replace(current.borrow_and_update().clone());
+                        }
+                    }
+                }
+                // The final status (`Stopped`).
+                status.send_replace(current.borrow().clone());
             }
             Self::Discovery { discovery, tunnels } => {
                 tokio::join!(discovery.run(shutdown.clone()), tunnels.run(shutdown));
@@ -587,8 +632,17 @@ fn start_links(
                 region: String::new(),
                 id: target.server_name.clone(),
             };
-            let (replica, status) = client.replica(target)?;
-            (Links::Replica(replica), L2Links::Replica { key, status })
+            // Checks the target now, so a bad one fails the start.
+            client.replica(target.clone())?;
+            let (status, shown) = watch::channel(ReplicaStatus::Idle);
+            (
+                Links::Replica {
+                    client,
+                    target,
+                    status,
+                },
+                L2Links::Replica { key, status: shown },
+            )
         }
         Peers::Discovery(config) => {
             let discovery = Discovery::new(config)?;
@@ -672,7 +726,7 @@ enum DeclarationEvent {
     Changed(PoolDeclaration),
     /// New contents that are not a valid declaration; the last good one stays.
     Invalid(String),
-    /// Missing on [`DELETION_POLLS`] polls in a row.
+    /// Missing on [`DELETION_POLLS`] polls in a row (reported once per disappearance).
     Deleted,
 }
 
@@ -724,7 +778,9 @@ impl DeclarationWatcher {
         match read {
             Err(error) if error.is_not_found() => {
                 self.missing += 1;
-                if self.missing >= DELETION_POLLS {
+                if self.missing == DELETION_POLLS {
+                    // Once per disappearance; a file that comes back is new, even if identical.
+                    self.last = None;
                     DeclarationEvent::Deleted
                 } else {
                     DeclarationEvent::Unchanged
@@ -785,15 +841,74 @@ async fn read_done(
     }
 }
 
+/// What a declaration read means for the tunnels, while they run.
+enum Applied {
+    /// Nothing to do, or done.
+    Continue,
+    /// The declaration was deleted: withdraw the pool.
+    Withdraw,
+}
+
+/// Announces a changed declaration (`RelayRole::set_declaration`) and keeps the handler's and the
+/// load source's declared models in step; logs an invalid one.
+fn apply_declaration(
+    event: DeclarationEvent,
+    watcher: &DeclarationWatcher,
+    role: &RelayRole,
+    declared: &DeclaredModels,
+    load: &FrontendLoadSource,
+) -> Applied {
+    match event {
+        DeclarationEvent::Unchanged => Applied::Continue,
+        DeclarationEvent::Changed(declaration) => {
+            let names: Vec<String> = declaration
+                .models
+                .iter()
+                .map(|model| model.name.clone())
+                .collect();
+            match role.set_declaration(declaration) {
+                Ok(()) => {
+                    if names != declared.names() {
+                        tracing::info!(models = ?names, "L2 pool declaration changed");
+                    }
+                    declared.replace(names);
+                    load.refresh();
+                    role.load_changed();
+                }
+                Err(error) => tracing::warn!(
+                    %error,
+                    "L2 pool declaration refused; keeping the last good one"
+                ),
+            }
+            Applied::Continue
+        }
+        DeclarationEvent::Invalid(message) => {
+            tracing::warn!(
+                path = %watcher.path.display(),
+                %message,
+                "invalid L2 pool declaration; keeping the last good one"
+            );
+            Applied::Continue
+        }
+        DeclarationEvent::Deleted => Applied::Withdraw,
+    }
+}
+
 // D-PXY-06 (SRD PXY-09, MDL-08), D-PRL-02 (SRD PRL-02), D-PRL-03 (SRD PRL-03), D-PRL-06 (SRD
 // DSC-11), D-PXY-05 (SRD PXY-08): the tunnels, the role's triggers, the declaration watch and the
 // membership gate, in one task.
 /// Runs the tunnels until the frontend shuts down or [`L2Tunnel::stop`] is called (then: the
-/// draining report, then `tunnel_shutdown` and the drain), until the declaration is deleted
-/// (`withdraw`, then `tunnel_shutdown`), or until the [`L2Tunnel`] is dropped (`tunnel_shutdown`
-/// at once); holds the graceful guard until the tunnels have drained. Before dialing (or reading
-/// the discovery seed) it waits for the first model discovery sync ([`hold_for_initial_sync`]);
-/// a shutdown during that wait ends the task without dialing.
+/// draining report, then `tunnel_shutdown` and the drain), or until the [`L2Tunnel`] is dropped
+/// (`tunnel_shutdown` at once); holds the graceful guard until the tunnels have drained. Before
+/// dialing (or reading the discovery seed) it waits for the first model discovery sync
+/// ([`hold_for_initial_sync`]); a shutdown during that wait ends the task without dialing.
+///
+/// When the declaration is deleted it withdraws the pool and closes the tunnels, then keeps
+/// reading the declaration file: a declaration with a higher generation than the withdrawn one
+/// ends the withdrawal (`RelayRole::set_declaration`), and the tunnels are dialed again, with the
+/// readiness gate closed until the first join (D-PRL-02, the embedder steps of pool-link's
+/// `control` docs). An equal, lower or missing generation leaves the pool withdrawn (logged once
+/// per change of the file).
 async fn run_tunnel(task: TunnelTask) {
     let TunnelTask {
         links,
@@ -815,8 +930,6 @@ async fn run_tunnel(task: TunnelTask) {
         () = hold_for_initial_sync(options.initial_sync.take(), options.initial_sync_hold) => {}
     }
 
-    let run = links.run(tunnel_shutdown.clone());
-    tokio::pin!(run);
     let mut load_tick = tokio::time::interval(options.load_tick);
     load_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut declaration_poll = tokio::time::interval(options.declaration_poll);
@@ -825,68 +938,52 @@ async fn run_tunnel(task: TunnelTask) {
     let mut membership = role.status_watch();
     let mut reading: Option<JoinHandle<DeclarationRead>> = None;
     loop {
-        tokio::select! {
-            () = &mut run => return,
-            () = frontend_shutdown.cancelled() => break,
-            () = stop_requested.cancelled() => break,
-            () = tunnel_shutdown.cancelled() => {
-                run.await;
-                return;
-            }
-            // D-PXY-05 (SRD PXY-08, MDL-02): the first membership opens the readiness gate.
-            status = membership.changed() => {
-                if any_member(&status) {
-                    joined.open();
+        // One run of the tunnels: until the frontend shuts down, or the declaration is deleted.
+        let session = tunnel_shutdown.child_token();
+        let run = links.run(session.clone());
+        tokio::pin!(run);
+        let withdrawn = loop {
+            tokio::select! {
+                () = &mut run => return,
+                () = frontend_shutdown.cancelled() => break false,
+                () = stop_requested.cancelled() => break false,
+                () = tunnel_shutdown.cancelled() => {
+                    run.await;
+                    return;
                 }
-            }
-            // D-PXY-05 (SRD PXY-08): a model update reaches Stargate at once.
-            () = notified(model_updates.as_deref()) => {
-                load.refresh();
-                role.load_changed();
-            }
-            // D-PRL-03 (SRD PRL-03, PRL-10): counter and readiness changes, one snapshot per
-            // tick, and the role woken only when the shares changed.
-            _ = load_tick.tick() => {
-                if load.refresh() {
+                // D-PXY-05 (SRD PXY-08, MDL-02): the first membership opens the readiness gate.
+                status = membership.changed() => {
+                    if any_member(&status) {
+                        joined.open();
+                    }
+                }
+                // D-PXY-05 (SRD PXY-08): a model update reaches Stargate at once.
+                () = notified(model_updates.as_deref()) => {
+                    load.refresh();
                     role.load_changed();
                 }
-            }
-            _ = declaration_poll.tick(), if watcher.is_some() && reading.is_none() => {
-                reading = watcher.as_ref().map(DeclarationWatcher::start_read);
-            }
-            // D-PRL-06 (SRD DSC-11): applied when the read is done, never awaited in the loop.
-            read = read_done(&mut reading) => {
-                reading = None;
-                let Some(watcher) = watcher.as_mut() else { continue };
-                match watcher.apply(read) {
-                    DeclarationEvent::Unchanged => {}
-                    DeclarationEvent::Changed(declaration) => {
-                        let names: Vec<String> =
-                            declaration.models.iter().map(|model| model.name.clone()).collect();
-                        match role.set_declaration(declaration) {
-                            Ok(()) => {
-                                if names != declared.names() {
-                                    tracing::info!(models = ?names, "L2 pool declaration changed");
-                                }
-                                declared.replace(names);
-                                load.refresh();
-                                role.load_changed();
-                            }
-                            Err(error) => tracing::warn!(
-                                %error,
-                                "L2 pool declaration refused; keeping the last good one"
-                            ),
-                        }
+                // D-PRL-03 (SRD PRL-03, PRL-10): counter and readiness changes, one snapshot per
+                // tick, and the role woken only when the shares changed.
+                _ = load_tick.tick() => {
+                    if load.refresh() {
+                        role.load_changed();
                     }
-                    DeclarationEvent::Invalid(message) => tracing::warn!(
-                        path = %watcher.path.display(),
-                        %message,
-                        "invalid L2 pool declaration; keeping the last good one"
-                    ),
-                    DeclarationEvent::Deleted => {
+                }
+                _ = declaration_poll.tick(), if watcher.is_some() && reading.is_none() => {
+                    reading = watcher.as_ref().map(DeclarationWatcher::start_read);
+                }
+                // D-PRL-06 (SRD DSC-11): applied when the read is done, never awaited in the loop.
+                read = read_done(&mut reading) => {
+                    reading = None;
+                    let Some(watcher) = watcher.as_mut() else { continue };
+                    let event = watcher.apply(read);
+                    if let Applied::Withdraw =
+                        apply_declaration(event, watcher, &role, &declared, &load)
+                    {
                         // D-PRL-02 (SRD PRL-02, DSC-07): the pool's declaration is gone.
                         tracing::warn!(
                             path = %watcher.path.display(),
+                            generation = ?role.declaration().generation,
                             "L2 pool declaration deleted; withdrawing the pool and closing the \
                              L2 tunnels; the frontend keeps serving direct HTTP clients"
                         );
@@ -900,36 +997,90 @@ async fn run_tunnel(task: TunnelTask) {
                             () = &mut run => return,
                             _ = &mut withdraw => {}
                         }
-                        load.uncache();
-                        tunnel_shutdown.cancel();
-                        run.await;
-                        return;
+                        break true;
                     }
                 }
             }
-        }
-    }
+        };
 
-    // D-PRL-02 (SRD PRL-02), D-PXY-06 (SRD PXY-09, MDL-08): report draining while the tunnels
-    // still serve, and wait for Stargate's answer (bounded), then drain them. Nothing else
-    // cancels the tunnels before this report is answered or its bound passed.
-    tracing::info!("L2 pool proxy shutting down; reporting draining, then draining the tunnels");
-    // The accounting changes during the drain: every stream reads it fresh from now on.
-    load.uncache();
-    let report = role.report_replica_draining(options.draining_report_timeout);
-    tokio::pin!(report);
-    tokio::select! {
-        () = &mut run => return,
-        () = tunnel_shutdown.cancelled() => {}
-        answered = &mut report => {
-            if !answered {
-                tracing::warn!(
-                    timeout_ms = options.draining_report_timeout.as_millis() as u64,
-                    "not every Stargate replica answered the draining report in time"
-                );
+        if !withdrawn {
+            // D-PRL-02 (SRD PRL-02), D-PXY-06 (SRD PXY-09, MDL-08): report draining while the
+            // tunnels still serve, and wait for Stargate's answer (bounded), then drain them.
+            // Nothing else cancels the tunnels before this report is answered or its bound passed.
+            tracing::info!(
+                "L2 pool proxy shutting down; reporting draining, then draining the tunnels"
+            );
+            // The accounting changes during the drain: every stream reads it fresh from now on.
+            load.uncache();
+            let report = role.report_replica_draining(options.draining_report_timeout);
+            tokio::pin!(report);
+            tokio::select! {
+                () = &mut run => return,
+                () = tunnel_shutdown.cancelled() => {}
+                answered = &mut report => {
+                    if !answered {
+                        tracing::warn!(
+                            timeout_ms = options.draining_report_timeout.as_millis() as u64,
+                            "not every Stargate replica answered the draining report in time"
+                        );
+                    }
+                }
             }
+            session.cancel();
+            run.await;
+            return;
         }
+
+        // Withdrawn: close the tunnels, and keep reading the declaration file.
+        load.uncache();
+        session.cancel();
+        run.await;
+        // D-PRL-02 (SRD PRL-02, DSC-07): a recreated declaration (a higher generation) rejoins.
+        let rejoin = loop {
+            tokio::select! {
+                () = frontend_shutdown.cancelled() => break false,
+                () = stop_requested.cancelled() => break false,
+                () = tunnel_shutdown.cancelled() => break false,
+                _ = declaration_poll.tick(), if watcher.is_some() && reading.is_none() => {
+                    reading = watcher.as_ref().map(DeclarationWatcher::start_read);
+                }
+                read = read_done(&mut reading) => {
+                    reading = None;
+                    let Some(watcher) = watcher.as_mut() else { continue };
+                    let event = watcher.apply(read);
+                    let changed = matches!(event, DeclarationEvent::Changed(_));
+                    let offered = match &event {
+                        DeclarationEvent::Changed(declaration) => declaration.generation,
+                        _ => None,
+                    };
+                    apply_declaration(event, watcher, &role, &declared, &load);
+                    if !changed {
+                        continue;
+                    }
+                    if !matches!(role.phase(), RolePhase::Withdrawn { .. }) {
+                        tracing::info!(
+                            generation = ?offered,
+                            "L2 pool declaration recreated with a higher generation; rejoining \
+                             Stargate"
+                        );
+                        break true;
+                    }
+                    // Once per change of the file: an unchanged file is not reported again.
+                    tracing::info!(
+                        generation = ?offered,
+                        withdrawn_generation = ?role.withdrawn_generation(),
+                        "L2 pool declaration is back, but not with a higher generation than the \
+                         withdrawn one; the pool stays withdrawn until a higher generation or a \
+                         restart"
+                    );
+                }
+            }
+        };
+        if !rejoin {
+            return;
+        }
+        // D-PXY-05 (SRD PXY-08, MDL-02): the first-join rule applies again.
+        joined.close();
+        load.refresh();
     }
-    tunnel_shutdown.cancel();
-    run.await;
 }
