@@ -1279,7 +1279,9 @@ class FrontendArgGroup(ArgGroup):
             help=(
                 "Path of the L2 pool declaration file (JSON: models, features, "
                 "routing_key, desired_state, weight). Every replica of the pool mounts "
-                "the same file."
+                "the same file. Removing the file withdraws the pool from Stargate; "
+                "with a ConfigMap mount, remove the key (deleting the whole ConfigMap "
+                "usually leaves the mounted file in place)."
             ),
             env=self.env,
         )

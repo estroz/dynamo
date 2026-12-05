@@ -47,7 +47,7 @@
 //!
 //! | # | Field | From `FrontendLoadFrame` |
 //! |---|---|---|
-//! | 1 | `last_mean_input_tps` | `None`: the frame has token totals, not prefill throughput |
+//! | 1 | `last_mean_input_tps` | Growth of `totals.input_tokens` (prompt tokens, counted when tokenized) over the monotonic time since the previous frame of the same frontend incarnation, at least 1 s apart. `None` without one, if the total went backwards, or if it did not grow (an idle interval publishes no rate, never 0) |
 //! | 2 | `output_tps` | Growth of `totals.output_tokens` over the monotonic time since the previous frame of the same frontend incarnation, at least 1 s apart; `None` without one, or if the total went backwards |
 //! | 3 | `queue_size` | `gauges.requests_awaiting_first_token` (same meaning as Pylon: includes prefilling requests) |
 //! | 4 | `queued_input_size` | `gauges.awaiting_first_token_input_tokens` |
@@ -62,7 +62,17 @@
 //! | 15 | `stats_observed_at_unix_ms` | `None`: there is no separate engine time; the frame's collection time is the share's `stats_observed_at_unix_ms` |
 //! | 16 | `stats_capabilities` | `None` |
 //! | 17 | `stats_sources` | `["frontend_load"]` |
-//! | 18 | `max_input_tps` | `None` |
+//! | 18 | `max_input_tps` | With [`RateBaseline`] only: the highest `last_mean_input_tps` it measured, decaying (below). `None` until a rate was measured, and once forgotten |
+//!
+//! Rule for `max_input_tps` (D-PRL-08, D-SG-12): Stargate weighs a pool for first-turn
+//! placement by its most stable capacity signal, `max_input_tps` before `last_mean_input_tps`,
+//! and skips a pool with neither. [`RateBaseline`] keeps, per model, the highest input rate it
+//! measured and publishes it while the replica is idle, so an idle pool keeps a weight. So that a
+//! burst cannot count as capacity forever, the maximum halves every
+//! [`MAX_INPUT_TPS_HALF_LIFE`] (15 min) after it was measured, in steps of
+//! [`MAX_INPUT_TPS_DECAY_STEP`] (1 min, so an idle replica's value changes at most once a minute),
+//! and is forgotten ([`None`]) [`MAX_INPUT_TPS_FORGET`] (2 h) after it was measured. A higher
+//! rate replaces it at once; a new frontend instance or incarnation forgets it.
 //!
 //! Status is `Inactive` when the frontend or the model is not ready, else `Draining` when the
 //! frontend drains, else `Active`. The admission state is not in the frame and stays `None` (the
@@ -299,20 +309,33 @@ impl PoolShare {
 /// Source label for shares built from the Dynamo frontend's load frame.
 pub const FRONTEND_LOAD_SOURCE: &str = "frontend_load";
 
-/// Shortest interval over which an output rate is computed from two load frames. Shorter
-/// intervals (the relay coalesces state to 10 ms) give spiky rates, so they yield `None`.
+/// Shortest interval over which an output or input rate is computed from two load frames.
+/// Shorter intervals (the relay coalesces state to 10 ms) give spiky rates, so they yield `None`.
 pub const MIN_RATE_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Half-life of the `max_input_tps` a [`RateBaseline`] publishes (see the module docs).
+pub const MAX_INPUT_TPS_HALF_LIFE: Duration = Duration::from_secs(15 * 60);
+
+/// Step in which `max_input_tps` decays: its value changes at most this often.
+pub const MAX_INPUT_TPS_DECAY_STEP: Duration = Duration::from_secs(60);
+
+/// Age at which a measured `max_input_tps` is forgotten (eight half-lives).
+pub const MAX_INPUT_TPS_FORGET: Duration = Duration::from_secs(2 * 60 * 60);
 
 #[cfg(feature = "dynamo")]
 pub use dynamo_conversion::{PreviousFrontendLoad, RateBaseline, pool_shares_from_frontend_load};
 
 #[cfg(feature = "dynamo")]
 mod dynamo_conversion {
+    use std::collections::HashMap;
     use std::time::{Duration, Instant};
 
     use dynamo_metrics::load::{FrontendLoadFrame, FrontendModelLoad};
 
-    use super::{FRONTEND_LOAD_SOURCE, MIN_RATE_INTERVAL, ModelStats, ModelStatus, PoolShare};
+    use super::{
+        FRONTEND_LOAD_SOURCE, MAX_INPUT_TPS_DECAY_STEP, MAX_INPUT_TPS_FORGET,
+        MAX_INPUT_TPS_HALF_LIFE, MIN_RATE_INTERVAL, ModelStats, ModelStatus, PoolShare,
+    };
 
     /// The relay role's previous frame, for rates. It must be at least [`MIN_RATE_INTERVAL`]
     /// old, so passing the immediately previous frame of a 10 ms coalescing loop gives no rate;
@@ -335,10 +358,29 @@ mod dynamo_conversion {
     /// against (so it is between one and two intervals old). A frame from another frontend
     /// instance or incarnation resets both. The caller passes monotonic `Instant`s; nothing here
     /// reads a clock.
+    ///
+    /// It also keeps each model's highest measured input rate and publishes it, decaying, as
+    /// `max_input_tps` (the rule is in the module docs); the stateless
+    /// [`pool_shares_from_frontend_load`] leaves that field unknown.
     #[derive(Clone, Debug, Default)]
     pub struct RateBaseline {
         newest: Option<(FrontendLoadFrame, Instant)>,
         older: Option<(FrontendLoadFrame, Instant)>,
+        /// Per model: the highest input rate measured and when.
+        max_input: HashMap<String, (f64, Instant)>,
+    }
+
+    /// `peak`, measured at `at`, decayed to `now` in whole [`MAX_INPUT_TPS_DECAY_STEP`]s; `None`
+    /// once [`MAX_INPUT_TPS_FORGET`] old.
+    fn decayed(peak: f64, at: Instant, now: Instant) -> Option<f64> {
+        let age = now.saturating_duration_since(at);
+        if age >= MAX_INPUT_TPS_FORGET {
+            return None;
+        }
+        let steps = (age.as_secs_f64() / MAX_INPUT_TPS_DECAY_STEP.as_secs_f64()).floor();
+        let half_lives =
+            steps * MAX_INPUT_TPS_DECAY_STEP.as_secs_f64() / MAX_INPUT_TPS_HALF_LIFE.as_secs_f64();
+        Some(peak * 0.5f64.powf(half_lives))
     }
 
     impl RateBaseline {
@@ -363,6 +405,7 @@ mod dynamo_conversion {
             if !self.newest.as_ref().is_some_and(same_source) {
                 self.older = None;
                 self.newest = Some((frame.clone(), now));
+                self.max_input.clear();
             }
             let previous = self
                 .older
@@ -371,14 +414,48 @@ mod dynamo_conversion {
                     frame: baseline,
                     elapsed: now.saturating_duration_since(*at),
                 });
-            let shares =
+            let mut shares =
                 pool_shares_from_frontend_load(frame, collected_at_unix_ms, draining, previous);
+            // D-PRL-08 (SRD PRL-07, SEL-04), D-SG-12 (SRD SEL-06): the input capacity seen, kept
+            // while idle, decaying so a burst does not count forever.
+            self.max_input
+                .retain(|model, _| frame.models.iter().any(|load| load.model == *model));
+            for share in &mut shares {
+                share.stats.max_input_tps =
+                    self.max_input_tps(&share.model, share.stats.last_mean_input_tps, now);
+            }
             if let Some((_, at)) = &self.newest
                 && now.saturating_duration_since(*at) >= MIN_RATE_INTERVAL
             {
                 self.older = self.newest.replace((frame.clone(), now));
             }
             shares
+        }
+
+        /// `model`'s `max_input_tps` at `now`, after taking `measured` (a positive rate or
+        /// `None`) into account.
+        fn max_input_tps(
+            &mut self,
+            model: &str,
+            measured: Option<f64>,
+            now: Instant,
+        ) -> Option<f64> {
+            let current = self
+                .max_input
+                .get(model)
+                .and_then(|(peak, at)| decayed(*peak, *at, now));
+            match measured {
+                Some(rate) if rate > current.unwrap_or(0.0) => {
+                    self.max_input.insert(model.to_owned(), (rate, now));
+                    Some(rate)
+                }
+                _ => {
+                    if current.is_none() {
+                        self.max_input.remove(model);
+                    }
+                    current
+                }
+            }
         }
     }
 
@@ -389,9 +466,11 @@ mod dynamo_conversion {
     /// observation times). `draining` is the frontend's own state (`ServiceStage::Draining`),
     /// which the frame does not carry. `previous` gives `output_tps` when it is from the same
     /// frontend instance and incarnation, at least [`MIN_RATE_INTERVAL`] old, and the model's
-    /// output total did not go backwards; otherwise `output_tps` is `None`. The module docs list
-    /// which `ModelStats` fields this fills. Only the relay role calls this (D-PXY-13); the
-    /// existing `frontend_load` publisher is untouched.
+    /// output total did not go backwards; otherwise `output_tps` is `None`. It gives
+    /// `last_mean_input_tps` on the same terms, and only when the input total grew (an idle
+    /// interval has no input rate, never 0). `max_input_tps` stays `None`: it needs the history
+    /// [`RateBaseline`] keeps. The module docs list which `ModelStats` fields this fills. Only the
+    /// relay role calls this (D-PXY-13); the existing `frontend_load` publisher is untouched.
     pub fn pool_shares_from_frontend_load(
         frame: &FrontendLoadFrame,
         collected_at_unix_ms: u64,
@@ -443,6 +522,13 @@ mod dynamo_conversion {
             // A total that went backwards (an alias unregistered) gives no rate, not a fake 0.
             (current >= before).then(|| (current - before) as f64 / elapsed.as_secs_f64())
         });
+        // D-PRL-08 (SRD PRL-07, SEL-04), D-SG-12 (SRD SEL-06): the input rate Stargate weighs a
+        // pool by; unknown rather than 0 when no prompt arrived in the interval.
+        let last_mean_input_tps = previous.and_then(|(previous, elapsed)| {
+            let current = model.totals.input_tokens;
+            let before = previous.totals.input_tokens;
+            (current > before).then(|| (current - before) as f64 / elapsed.as_secs_f64())
+        });
         let collected_at = Some(collected_at_unix_ms);
         PoolShare {
             model: model.model.clone(),
@@ -450,6 +536,7 @@ mod dynamo_conversion {
             admission: None,
             state_observed_at_unix_ms: collected_at,
             stats: ModelStats {
+                last_mean_input_tps,
                 output_tps,
                 queue_size: Some(gauges.requests_awaiting_first_token),
                 queued_input_size: Some(gauges.awaiting_first_token_input_tokens),
@@ -475,6 +562,15 @@ mod dynamo_conversion {
         use super::*;
 
         fn frame(incarnation: u64, output_tokens: u64, ready: bool) -> FrontendLoadFrame {
+            input_frame(incarnation, output_tokens, 0, ready)
+        }
+
+        fn input_frame(
+            incarnation: u64,
+            output_tokens: u64,
+            input_tokens: u64,
+            ready: bool,
+        ) -> FrontendLoadFrame {
             FrontendLoadFrame {
                 frontend_instance_id: 7,
                 incarnation,
@@ -491,6 +587,7 @@ mod dynamo_conversion {
                     },
                     totals: RequestTotals {
                         output_tokens,
+                        input_tokens,
                         ..RequestTotals::default()
                     },
                 }],
@@ -597,6 +694,97 @@ mod dynamo_conversion {
             let restarted = frame(2, 10, true);
             let shares = baseline.pool_shares(&restarted, at(3_010), 3_010, false);
             assert_eq!(shares[0].stats.output_tps, None);
+        }
+
+        // D-PRL-08 (SRD PRL-07, SEL-04): the input rate comes from the input totals; an interval
+        // without input has no rate, never 0, and the stateless conversion has no maximum.
+        #[test]
+        fn frontend_load_input_rate_from_the_input_totals() {
+            let before = input_frame(1, 0, 1_000, true);
+            let current = input_frame(1, 0, 5_000, true);
+            let stats =
+                &pool_shares_from_frontend_load(&current, 1, false, previous(&before, 2))[0].stats;
+            assert_eq!(stats.last_mean_input_tps, Some(2_000.0));
+            assert_eq!(stats.max_input_tps, None);
+
+            let idle = input_frame(1, 0, 1_000, true);
+            let stats =
+                &pool_shares_from_frontend_load(&idle, 1, false, previous(&before, 2))[0].stats;
+            assert_eq!(stats.last_mean_input_tps, None);
+            assert_eq!(stats.output_tps, Some(0.0));
+
+            let shrunk = input_frame(1, 0, 500, true);
+            let stats =
+                &pool_shares_from_frontend_load(&shrunk, 1, false, previous(&before, 2))[0].stats;
+            assert_eq!(stats.last_mean_input_tps, None);
+            assert_eq!(
+                pool_shares_from_frontend_load(&current, 1, false, None)[0]
+                    .stats
+                    .last_mean_input_tps,
+                None
+            );
+        }
+
+        // D-PRL-08 (SRD PRL-07, SEL-04), D-SG-12 (SRD SEL-06): the maximum input rate is kept
+        // while idle, halves every 15 minutes in one-minute steps, is forgotten after two hours,
+        // is replaced by a higher rate, and is forgotten on a new incarnation.
+        #[test]
+        fn rate_baseline_keeps_a_decaying_maximum_input_rate() {
+            let start = Instant::now();
+            let mut baseline = RateBaseline::new();
+            let at = |ms: u64| start + Duration::from_millis(ms);
+            let publish = |baseline: &mut RateBaseline, ms: u64, input: u64| {
+                let shares =
+                    baseline.pool_shares(&input_frame(1, 0, input, true), at(ms), ms, false);
+                (
+                    shares[0].stats.last_mean_input_tps,
+                    shares[0].stats.max_input_tps,
+                )
+            };
+            let close = |value: Option<f64>, expected: f64| {
+                value.is_some_and(|value| (value - expected).abs() < 1e-6)
+            };
+            // No basis yet: both unknown.
+            assert_eq!(publish(&mut baseline, 0, 0), (None, None));
+            // 10,000 prompt tokens per second for 3 s, published every 100 ms.
+            let mut last = (None, None);
+            for step in 1..=30u64 {
+                last = publish(&mut baseline, step * 100, step * 1_000);
+            }
+            assert!(close(last.0, 10_000.0), "{last:?}");
+            assert!(close(last.1, 10_000.0), "{last:?}");
+            // Idle: once the baseline is past the load, no mean (never 0); the maximum stays.
+            let idle = 30_000;
+            for ms in (3_100..=6_000).step_by(100) {
+                last = publish(&mut baseline, ms, idle);
+            }
+            assert_eq!(last.0, None);
+            assert!(close(last.1, 10_000.0), "{last:?}");
+            // Under a minute after the measurement: unchanged (it decays in one-minute steps).
+            assert!(close(publish(&mut baseline, 61_000, idle).1, 10_000.0));
+            // Fifteen minutes after it: half.
+            let (mean, max) = publish(&mut baseline, 3_000 + 15 * 60_000, idle);
+            assert_eq!(mean, None);
+            assert!(close(max, 5_000.0), "{max:?}");
+            // Two hours after it: forgotten, unknown, never 0.
+            assert_eq!(
+                publish(&mut baseline, 3_000 + 120 * 60_000, idle),
+                (None, None)
+            );
+
+            // A new measurement sets it again at once.
+            let base = 3_000 + 121 * 60_000;
+            publish(&mut baseline, base, idle);
+            publish(&mut baseline, base + 1_000, idle);
+            let (mean, max) = publish(&mut baseline, base + 2_000, idle + 4_000);
+            assert!(
+                close(mean, 2_000.0) && close(max, 2_000.0),
+                "{mean:?} {max:?}"
+            );
+            // A new incarnation forgets it.
+            let restarted = input_frame(2, 0, idle + 4_000, true);
+            let shares = baseline.pool_shares(&restarted, at(base + 3_000), 0, false);
+            assert_eq!(shares[0].stats.max_input_tps, None);
         }
 
         // D-PRL-08 (SRD PRL-03): draining never hides a model that cannot serve.

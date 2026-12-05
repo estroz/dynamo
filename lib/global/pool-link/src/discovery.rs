@@ -76,7 +76,9 @@
 //! tokio::join!(discovery.run(shutdown.clone()), tunnels.run(shutdown.clone()));
 //! ```
 //!
-//! Readiness (D-PXY-05): ready while at least one entry of `RelayRole::status` is `Member`.
+//! Readiness (D-PXY-05): unready until an entry of `RelayRole::status` first becomes `Member`,
+//! then the proxy's own state only (a sticky gate), so an outage of the list or of Stargate never
+//! makes the pool NotReady.
 //!
 //! TLS provider: the seed's channel uses the process's default rustls provider when one is
 //! installed, else ring (tonic's `tls-ring`, as this crate's QUIC client). In Pylon, whose tonic

@@ -503,9 +503,12 @@ impl RelayRole {
     /// opens or the tunnel to it ends for good (its `ReplicaTunnel::run` returns, for example
     /// when discovery drops the replica; [`ControlStreamHook::forget`]).
     ///
-    /// Readiness rule (D-PXY-05): ready while at least one entry is `Member`. A replica that is a
-    /// `Member` of no Stargate replica receives no requests. Do not require every entry to be
-    /// `Member`: Stargate replicas restart, drain and refuse independently.
+    /// Readiness rule (D-PXY-05): a replica that is a `Member` of no Stargate replica receives no
+    /// requests, so a proxy reports itself unready (Kubernetes readiness) until at least one entry
+    /// first becomes `Member`. The gate is sticky: after that, readiness follows the proxy's own
+    /// state only, so a Stargate or discovery outage never makes a whole pool NotReady (D-DSC-04).
+    /// Never require every entry to be `Member`: Stargate replicas restart, drain and refuse
+    /// independently. Export the entries as a metric instead.
     pub fn status(&self) -> BTreeMap<String, MemberState> {
         status_view(&self.shared.status.borrow())
     }
