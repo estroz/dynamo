@@ -18,7 +18,13 @@
 //!   when the declaration is deleted ([`RelayRole::withdraw`]); a replica's own shutdown reports
 //!   its models as draining and finishes the stream after the in-flight work
 //!   ([`RelayRole::report_replica_draining`]), never `withdraw` or a draining desired state. A
-//!   restarted process presents a new incarnation (the client's handshake).
+//!   restarted process presents a new incarnation (the client's handshake). Withdrawal is fenced
+//!   by declaration generation: the declaration's `generation` (an opaque rising number set by
+//!   the automation, D-DEP-03; see [`PoolDeclaration::generation`]) is sent in every `poolHello`
+//!   and in `withdraw`, so Stargate can refuse a sibling replica's late announcement of a
+//!   withdrawn declaration; a declaration with a higher generation ends the withdrawal
+//!   ([`RelayRole::set_declaration`]) and every stream announces the pool again, without a
+//!   restart. Without a generation, a withdrawal lasts until the process restarts.
 //! - SDD 3.6, D-PRL-03 (SRD PRL-03, PRL-06, PRL-10): a full `stateUpdate` after each
 //!   `poolHello`, then change-driven updates at most once per coalescing window (10 ms) with only
 //!   the models that changed, and an update at least every `heartbeatMs` (an empty one renews
@@ -96,7 +102,10 @@
 //! - The same `TokenProvider` the tunnel client uses, and the same `ConnectedStargates`.
 //! - Lifecycle calls: on SIGTERM, `report_replica_draining(timeout)` and then cancel the tunnel
 //!   client's shutdown token; when the declaration is deleted, `withdraw(reason, timeout)` and
-//!   then shut the tunnels down.
+//!   then shut the tunnels down, but keep reading the declaration file: when it comes back with
+//!   a higher generation, `set_declaration` returns the role to `Serving` (to `ReplicaDraining`
+//!   if the replica reported draining; [`RelayRole::phase_watch`],
+//!   [`RelayRole::withdrawn_generation`]), and the embedder dials its tunnels again.
 //!
 //! # Design notes
 //!
@@ -107,8 +116,12 @@
 //! - Design note (D-PRL-03): a change is a change of value (status, admission, stats);
 //!   observation times alone are not, since every heartbeat refreshes them.
 //! - Design note (D-PRL-02): after [`RelayRole::withdraw`] the process announces nothing, also on
-//!   new connections; Stargate then closes those after its hello timeout. The embedder is
-//!   expected to shut its tunnels down.
+//!   new connections, until a declaration with a higher generation arrives; Stargate then closes
+//!   those connections after its hello timeout (one lease after a withdraw). The embedder is
+//!   expected to shut its tunnels down, and to dial them again on a rejoin. A rejoin within the
+//!   lease on still-open streams announces on them at once. A declaration whose generation is
+//!   not higher, or that has none, is stored and announced only after a restart: Stargate would
+//!   refuse it (its tombstone for the withdrawn generation, or the incarnation fence).
 //! - Design note (D-SEC-03): `tokenRefresh` is sent only when the provider returns a token that
 //!   expires later than the one the stream presented; a token without a known expiry is never
 //!   refreshed in band (projected service-account tokens always carry `exp`).
@@ -143,7 +156,7 @@ pub use declaration::{
 };
 pub use role::{
     LoadSource, MemberState, RelayRole, RelayRoleBuilder, RelayStats, RelayStatusWatch,
-    RelayTiming, RolePhase, SystemClock, WallClock,
+    RelayTiming, RolePhase, RolePhaseWatch, SystemClock, WallClock,
 };
 pub use session::MAX_UNANSWERED_FRAMES;
 

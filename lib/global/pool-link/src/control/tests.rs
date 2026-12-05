@@ -1776,6 +1776,234 @@ async fn withdraw_is_sent_once_then_nothing() {
     within(serving).await.unwrap();
 }
 
+/// The declaration at `generation`.
+fn declaration_at(generation: Option<u64>) -> PoolDeclaration {
+    let mut declaration = declaration();
+    declaration.generation = generation;
+    declaration
+}
+
+/// Withdraws through `harness`'s role and returns the `withdraw` frame the stream sent.
+async fn withdraw_and_read<H: TunnelHandler>(
+    harness: &Harness<H>,
+    acceptor: &mut Acceptor,
+) -> crate::wire::control::Withdraw {
+    let (answered, received) = tokio::join!(
+        harness
+            .role
+            .withdraw("pool declaration deleted", Duration::from_secs(5)),
+        async {
+            loop {
+                let received = acceptor.frame().await;
+                if matches!(received.frame, ControlFrame::Withdraw(_)) {
+                    return received;
+                }
+            }
+        }
+    );
+    assert!(answered);
+    let ControlFrame::Withdraw(withdraw) = received.frame else {
+        unreachable!();
+    };
+    withdraw
+}
+
+// D-PRL-02 (SRD PRL-02, DSC-07), D-API-05 (SRD DSC-07): the declaration's generation is sent in
+// every poolHello and in withdraw, and the role remembers what it withdrew.
+#[tokio::test]
+async fn the_generation_is_sent_in_the_hello_and_the_withdraw() {
+    let harness = harness_with(Echo, declaration_at(Some(5)), |builder| builder);
+    let (mut acceptor, shutdown, serving) = open(&harness, ack_with_heartbeat(60_000)).await;
+    let (first, _) = opening(&mut acceptor).await;
+    assert_eq!(hello(&first).declaration_generation, Some(5));
+    assert_eq!(harness.role.withdrawn_generation(), None);
+
+    let withdraw = withdraw_and_read(&harness, &mut acceptor).await;
+    assert_eq!(withdraw.declaration_generation, Some(5));
+    assert_eq!(
+        harness.role.phase(),
+        RolePhase::Withdrawn {
+            reason: "pool declaration deleted".to_owned(),
+            generation: Some(5),
+        }
+    );
+    assert_eq!(harness.role.withdrawn_generation(), Some(5));
+
+    shutdown.cancel();
+    within(serving).await.unwrap();
+}
+
+// D-PRL-02 (SRD PRL-02, DSC-07): a recreated declaration (generation N+1) ends the withdrawal
+// without a restart: the open stream announces it again with a full poolHello and full state, a
+// stream opened afterwards (the embedder dialing again) announces it too, and a later withdraw
+// sends the new generation. Lower and equal generations, before it, change nothing.
+#[tokio::test]
+async fn a_higher_generation_rejoins_after_a_withdraw() {
+    let harness = harness_with(Echo, declaration_at(Some(5)), |builder| builder);
+    let (mut acceptor, shutdown, serving) = open(&harness, ack_with_heartbeat(60_000)).await;
+    opening(&mut acceptor).await;
+    withdraw_and_read(&harness, &mut acceptor).await;
+    let mut phases = harness.role.phase_watch();
+
+    for stale in [Some(4), Some(5)] {
+        harness.role.set_declaration(declaration_at(stale)).unwrap();
+        assert!(
+            matches!(harness.role.phase(), RolePhase::Withdrawn { .. }),
+            "{stale:?}"
+        );
+    }
+    assert!(
+        acceptor
+            .collect_for(Duration::from_millis(300))
+            .await
+            .is_empty(),
+        "nothing announced for an equal or lower generation"
+    );
+
+    harness
+        .role
+        .set_declaration(declaration_at(Some(6)))
+        .unwrap();
+    assert_eq!(within(phases.changed()).await, RolePhase::Serving);
+    assert_eq!(harness.role.withdrawn_generation(), None);
+    let (again, full) = opening(&mut acceptor).await;
+    assert_eq!(again.rejected, None);
+    assert_eq!(hello(&again).declaration_generation, Some(6));
+    assert_eq!(models(&full), [MODEL_A, MODEL_B], "the full state");
+    assert!(acceptor.state().member);
+    let role = harness.role.clone();
+    wait_until("membership again", move || {
+        role.status() == member_of(STARGATE_ID, MemberState::Member)
+    })
+    .await;
+
+    // A stream opened after the rejoin (the embedder dialed again) announces at once.
+    let (mut second, second_shutdown, second_serving) =
+        open(&harness, ack_with_heartbeat(60_000)).await;
+    let (second_hello, _) = opening(&mut second).await;
+    assert_eq!(hello(&second_hello).declaration_generation, Some(6));
+    second_shutdown.cancel();
+    within(second_serving).await.unwrap();
+
+    // The next deletion withdraws the new generation.
+    let withdraw = withdraw_and_read(&harness, &mut acceptor).await;
+    assert_eq!(withdraw.declaration_generation, Some(6));
+    assert_eq!(harness.role.stats().withdraws, 2);
+
+    shutdown.cancel();
+    within(serving).await.unwrap();
+}
+
+// D-PRL-02 (SRD PRL-02, DSC-07), D-PXY-06 (SRD PXY-09, MDL-08): a replica that drains does not
+// return to serving: when the declaration is recreated, it rejoins draining, whether it reported
+// draining before the withdraw or while withdrawn.
+#[tokio::test]
+async fn a_draining_replica_rejoins_draining() {
+    for draining_first in [true, false] {
+        let harness = harness_with(Echo, declaration_at(Some(5)), |builder| builder);
+        let (mut acceptor, shutdown, serving) = open(&harness, ack_with_heartbeat(60_000)).await;
+        opening(&mut acceptor).await;
+        if draining_first {
+            let (reported, _) = tokio::join!(
+                harness.role.report_replica_draining(Duration::from_secs(5)),
+                next_with_models(&mut acceptor)
+            );
+            assert!(reported);
+            withdraw_and_read(&harness, &mut acceptor).await;
+        } else {
+            withdraw_and_read(&harness, &mut acceptor).await;
+            // Nothing to send while withdrawn; only remembered.
+            harness
+                .role
+                .report_replica_draining(Duration::from_millis(50))
+                .await;
+        }
+        let mut phases = harness.role.phase_watch();
+
+        harness
+            .role
+            .set_declaration(declaration_at(Some(6)))
+            .unwrap();
+        assert_eq!(
+            within(phases.changed()).await,
+            RolePhase::ReplicaDraining,
+            "draining first: {draining_first}"
+        );
+        let (again, full) = opening(&mut acceptor).await;
+        assert_eq!(hello(&again).declaration_generation, Some(6));
+        assert_eq!(models(&full), [MODEL_A, MODEL_B]);
+        assert!(
+            update(&full)
+                .models
+                .iter()
+                .all(|state| state.status == Some(ModelStatus::Draining)),
+            "draining first: {draining_first}"
+        );
+
+        shutdown.cancel();
+        within(serving).await.unwrap();
+    }
+}
+
+// D-PRL-02 (SRD PRL-02, DSC-07): without a generation a withdrawal lasts until the process
+// restarts, as before: the withdraw carries none, and no declaration, with or without a
+// generation, announces the pool again.
+#[tokio::test]
+async fn without_a_generation_a_withdrawal_lasts_until_restart() {
+    let harness = harness();
+    let (mut acceptor, shutdown, serving) = open(&harness, ack_with_heartbeat(60_000)).await;
+    let (first, _) = opening(&mut acceptor).await;
+    assert_eq!(hello(&first).declaration_generation, None);
+    let withdraw = withdraw_and_read(&harness, &mut acceptor).await;
+    assert_eq!(withdraw.declaration_generation, None);
+    assert_eq!(harness.role.withdrawn_generation(), None);
+
+    let mut changed = declaration_at(Some(1));
+    changed.weight = Some(10);
+    harness.role.set_declaration(changed.clone()).unwrap();
+    harness.role.set_declaration(declaration_at(None)).unwrap();
+    assert!(matches!(
+        harness.role.phase(),
+        RolePhase::Withdrawn {
+            generation: None,
+            ..
+        }
+    ));
+    assert!(
+        acceptor
+            .collect_for(Duration::from_millis(300))
+            .await
+            .is_empty(),
+        "nothing announced"
+    );
+    assert_eq!(
+        harness.role.declaration(),
+        declaration_at(None),
+        "stored, not announced"
+    );
+
+    // A connection made while withdrawn announces nothing: its control stream sends no byte,
+    // so Stargate never even sees it.
+    let (connection, peer, _) = connect(
+        &harness.stargate,
+        &harness.client,
+        ack_with_heartbeat(60_000),
+    )
+    .await;
+    let (second_shutdown, second_serving) = serve(connection);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), peer.connection.accept_bi())
+            .await
+            .is_err(),
+        "no control frame"
+    );
+    second_shutdown.cancel();
+    within(second_serving).await.unwrap();
+
+    shutdown.cancel();
+    within(serving).await.unwrap();
+}
+
 // D-PXY-13 (SRD PXY-12, PRC-03): the lifecycle calls return at once without streams; building a
 // role and calling it spawns nothing.
 #[tokio::test]

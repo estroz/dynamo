@@ -509,6 +509,8 @@ const V2_SCHEMA_FIELDS: &[(&str, &str)] = &[
     ("HandshakeAck", "leaseMs @4 :UInt32;"),
     ("HandshakeAck", "heartbeatMs @5 :UInt32;"),
     ("StateUpdate", "observedAtUnixMs @2 :UInt64;"),
+    ("PoolHello", "declarationGeneration @12 :UInt64;"),
+    ("Withdraw", "declarationGeneration @1 :UInt64;"),
     ("ControlFrame.union", "poolHello @0 :PoolHello;"),
     ("ControlFrame.union", "stateUpdate @1 :StateUpdate;"),
     ("ControlFrame.union", "withdraw @2 :Withdraw;"),

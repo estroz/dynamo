@@ -22,7 +22,8 @@
 //!   "routing_key": "team-a",
 //!   "models": [{"name": "Qwen/Qwen3-0.6B", "metadata": {"tier": "standard"}}],
 //!   "desired_state": "active",
-//!   "weight": 100
+//!   "weight": 100,
+//!   "generation": 1796083200000
 //! }
 //! ```
 //!
@@ -39,6 +40,16 @@
 //!   plus [`DEFAULT_POOL_DRAIN`], so every replica announces the same deadline (D-SG-23); an
 //!   active one may have neither.
 //! - `weight`: optional, 0 to 100 (D-SG-25).
+//! - `generation`: optional, at least 1 (D-PRL-02, D-DEP-03). Set by the automation that
+//!   delivers the declaration, never written by the pool's owner (SRD MDL-12: the declaration
+//!   carries no L2 internals the owner must supply). An opaque number that rises whenever the
+//!   declaration is created or replaced; only its order is compared, and any value up to
+//!   `u64::MAX` is accepted. On Kubernetes the automation stamps the owning resource's creation
+//!   time in Unix milliseconds (about 1.8e12), not its `metadata.generation`, which restarts at
+//!   1 when the resource is recreated. Every replica sends it in `poolHello` and `withdraw`, so
+//!   Stargate can refuse a sibling's late announcement of a withdrawn declaration, and a
+//!   recreated declaration (a higher generation) rejoins without a restart
+//!   ([`crate::control::RelayRole::set_declaration`]).
 //!
 //! A file is read with a bound of [`MAX_DECLARATION_FILE_BYTES`] (256 KiB, the control-frame cap:
 //! a declaration must fit one `poolHello` anyway, and its JSON is no smaller than the frame's
@@ -185,6 +196,8 @@ struct DeclarationFile {
     drain_deadline_unix_ms: Option<u64>,
     #[serde(default)]
     weight: Option<u8>,
+    #[serde(default)]
+    generation: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -236,6 +249,14 @@ pub struct PoolDeclaration {
     pub drain_deadline_unix_ms: Option<u64>,
     /// Ramp weight in percent, 0 to 100 (D-SG-25); `None` is unknown (Stargate reads 100).
     pub weight: Option<u8>,
+    /// Generation of the declaration, at least 1 (D-PRL-02): set by the automation that
+    /// delivers it, never written by the pool's owner (SRD MDL-12). An opaque number that rises
+    /// whenever the declaration is created or replaced (D-DEP-03), compared only by order; on
+    /// Kubernetes, the owning resource's creation time in Unix milliseconds (not
+    /// `metadata.generation`, which restarts at 1 on recreation). Sent in every `poolHello` and
+    /// in `withdraw`. `None` when the declaration carries none: a withdrawal then lasts until the
+    /// process restarts, and Stargate fences by incarnation.
+    pub generation: Option<u64>,
 }
 
 impl PoolDeclaration {
@@ -260,6 +281,7 @@ impl PoolDeclaration {
             desired_state: DesiredState::Active,
             drain_deadline_unix_ms: None,
             weight: None,
+            generation: None,
         }
     }
 
@@ -313,6 +335,10 @@ impl PoolDeclaration {
         }
         if self.weight.is_some_and(|weight| weight > MAX_POOL_WEIGHT) {
             return invalid(format!("weight must be at most {MAX_POOL_WEIGHT}"));
+        }
+        // D-PRL-02 (SRD PRL-02, DSC-07): 0 is the wire's "no generation".
+        if self.generation == Some(0) {
+            return invalid("generation must be at least 1".to_owned());
         }
         Ok(())
     }
@@ -381,6 +407,7 @@ impl PoolDeclaration {
             desired_state,
             drain_deadline_unix_ms,
             weight: file.weight,
+            generation: file.generation,
         };
         declaration.validate().map_err(|error| match error {
             RelayError::InvalidDeclaration(message) => message,
@@ -396,8 +423,9 @@ impl PoolDeclaration {
     // `poolHello`, checked when it is read instead of at the first announcement.
     /// Checks that a `poolHello` carrying this declaration fits one control frame
     /// ([`MAX_CONTROL_FRAME_BYTES`], 256 KiB) with `replica_id`, the largest incarnation and
-    /// revision, and [`MAX_CONNECTED_STARGATES`] connected Stargate IDs of
-    /// [`ANNOUNCEMENT_STARGATE_ID_BYTES`] bytes each. Fails with the encoder's message otherwise.
+    /// revision, the declaration's generation, and [`MAX_CONNECTED_STARGATES`] connected
+    /// Stargate IDs of [`ANNOUNCEMENT_STARGATE_ID_BYTES`] bytes each. Fails with the encoder's
+    /// message otherwise.
     pub fn check_announcement_size(&self, replica_id: &str) -> Result<(), String> {
         let connected = vec!["s".repeat(ANNOUNCEMENT_STARGATE_ID_BYTES); MAX_CONNECTED_STARGATES];
         let hello = self.hello(replica_id, u64::MAX, u64::MAX, connected);
@@ -445,6 +473,7 @@ impl PoolDeclaration {
             drain_deadline_unix_ms: self.drain_deadline_unix_ms,
             weight: self.weight,
             connected_stargates,
+            declaration_generation: self.generation,
         }
     }
 }
@@ -464,6 +493,7 @@ mod tests {
         declaration.features = vec![Feature::StatefulResponses, Feature::KvAwareSelection];
         declaration.routing_key = Some("team-a".to_owned());
         declaration.weight = Some(40);
+        declaration.generation = Some(7);
         let hello = declaration.hello("pod-1", 9, 3, vec!["us-east/sg-0".to_owned()]);
         assert_eq!(hello.replica_id, "pod-1");
         assert_eq!((hello.incarnation, hello.revision), (9, 3));
@@ -475,6 +505,8 @@ mod tests {
         assert_eq!(hello.drain_deadline_unix_ms, None);
         assert_eq!(hello.weight, Some(40));
         assert_eq!(hello.connected_stargates, ["us-east/sg-0"]);
+        // D-PRL-02 (SRD PRL-02, DSC-07): the generation is announced.
+        assert_eq!(hello.declaration_generation, Some(7));
 
         let many = (0..300).map(|index| format!("r/{index}")).collect();
         assert_eq!(
@@ -504,7 +536,7 @@ mod tests {
     #[test]
     fn validate_rejects_each_broken_rule() {
         type Break = fn(&mut PoolDeclaration);
-        let cases: [(&str, Break); 7] = [
+        let cases: [(&str, Break); 8] = [
             ("routing_key", |d| d.routing_key = Some(String::new())),
             ("must not be empty", |d| d.models[0].name.clear()),
             ("declared twice", |d| {
@@ -520,6 +552,7 @@ mod tests {
             ("metadata", |d| {
                 d.models[0].metadata = vec![(String::new(), String::new()); 65]
             }),
+            ("generation must be at least 1", |d| d.generation = Some(0)),
         ];
         for (expected, break_rule) in cases {
             let mut declaration = declaration();
@@ -552,7 +585,8 @@ mod tests {
                 ],
                 "desired_state": "draining",
                 "drain_started_unix_ms": 1000,
-                "weight": 40
+                "weight": 40,
+                "generation": 1796083200000
             }"#,
             BackendKind::Dynamo,
         )
@@ -576,8 +610,14 @@ mod tests {
         assert_eq!(declaration.desired_state, DesiredState::Draining);
         assert_eq!(declaration.drain_deadline_unix_ms, Some(1000 + 300_000));
         assert_eq!(declaration.weight, Some(40));
+        // D-PRL-02 (SRD PRL-02, DSC-07): a creation time in Unix milliseconds, not capped low.
+        assert_eq!(declaration.generation, Some(1_796_083_200_000));
 
         let minimal = PoolDeclaration::parse(MINIMAL, BackendKind::Dynamo).unwrap();
+        assert_eq!(
+            minimal.declaration.generation, None,
+            "no generation stamped"
+        );
         assert_eq!(minimal.declaration.backend_kind, BackendKind::Dynamo);
         assert_eq!(minimal.declaration.desired_state, DesiredState::Active);
         assert_eq!(minimal.declaration.drain_deadline_unix_ms, None);
@@ -619,6 +659,14 @@ mod tests {
                 "need desired_state draining",
             ),
             (r#"{"weight": 101, "models": [{"name": "a"}]}"#, "weight"),
+            (
+                r#"{"generation": 0, "models": [{"name": "a"}]}"#,
+                "generation must be at least 1",
+            ),
+            (
+                r#"{"generation": -1, "models": [{"name": "a"}]}"#,
+                "invalid value",
+            ),
             (
                 r#"{"models": [{"name": "a"}], "extra": 1}"#,
                 "unknown field",
@@ -704,5 +752,43 @@ mod tests {
             error.to_string().contains("does not fit one poolHello"),
             "{error}"
         );
+    }
+
+    // D-PRL-02 (SRD PRL-02, DSC-07), D-API-05 (SRD PRL-01): the size check announces the
+    // generation too: the largest declaration that passes it, with the largest generation,
+    // still fits one frame with every connected Stargate ID.
+    #[test]
+    fn the_announcement_check_counts_the_generation() {
+        let declaration_of = |name_len: usize| {
+            let mut declaration = PoolDeclaration::new(
+                BackendKind::Dynamo,
+                (0..1024).map(|index| format!("{index:04}{}", "n".repeat(name_len))),
+            );
+            declaration.generation = Some(u64::MAX);
+            declaration
+        };
+        // The longest model names that pass.
+        let (mut fits, mut too_long) = (0, 512);
+        assert!(
+            declaration_of(too_long)
+                .check_announcement_size("pod-1")
+                .is_err()
+        );
+        while too_long - fits > 1 {
+            let middle = (fits + too_long) / 2;
+            if declaration_of(middle)
+                .check_announcement_size("pod-1")
+                .is_ok()
+            {
+                fits = middle;
+            } else {
+                too_long = middle;
+            }
+        }
+        let largest = declaration_of(fits);
+        let connected = vec!["s".repeat(ANNOUNCEMENT_STARGATE_ID_BYTES); MAX_CONNECTED_STARGATES];
+        let hello = largest.hello("pod-1", u64::MAX, u64::MAX, connected);
+        assert_eq!(hello.declaration_generation, Some(u64::MAX));
+        encode_control_frame(&ControlFrame::PoolHello(hello)).unwrap();
     }
 }

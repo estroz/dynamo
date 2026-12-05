@@ -140,6 +140,13 @@ struct PoolHello {
     # Stargate replica IDs this proxy replica currently holds tunnels to (D-DSC-05).
     presence            @11 :UInt8;
     # Bit 0: `weight` is set. Without it the weight is unknown and Stargate uses 100.
+    declarationGeneration @12 :UInt64;
+    # Generation of the pool declaration this replica announces (D-PRL-02): set by the
+    # automation, an opaque number rising whenever the declaration is created or replaced
+    # (D-DEP-03; on Kubernetes the owning resource's creation time in Unix milliseconds).
+    # Stargate refuses an announcement at or below the generation of a withdraw it holds a
+    # tombstone for. 0 means the declaration carries no generation (an older writer, or none
+    # stamped); Stargate then fences by incarnation.
 }
 
 struct ModelAnnouncement {
@@ -226,6 +233,10 @@ struct PriorityQueueTime {
 struct Withdraw {
     # Ends this pool's membership at once (D-SG-08, D-PRL-02).
     reason @0 :Text;
+    declarationGeneration @1 :UInt64;
+    # Generation of the deleted declaration (D-PRL-02): Stargate tombstones (pool, generation)
+    # and refuses announcements at or below it. 0 means none (an older writer, or a declaration
+    # without a generation): Stargate then fences by incarnation.
 }
 
 struct TokenRefresh {
