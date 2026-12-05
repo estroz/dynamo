@@ -132,6 +132,8 @@ struct SeedState {
     requests: Vec<WatchStargatesRequest>,
     /// New streams are refused with `UNAVAILABLE`.
     down: bool,
+    /// How long a new stream waits before it answers.
+    delay: std::time::Duration,
 }
 
 #[derive(Clone)]
@@ -201,6 +203,8 @@ impl tonic::server::ServerStreamingService<WatchStargatesRequest> for WatchStarg
     fn call(&mut self, request: Request<WatchStargatesRequest>) -> Self::Future {
         let seed = self.0.clone();
         Box::pin(async move {
+            let delay = seed.state.lock().unwrap().delay;
+            tokio::time::sleep(delay).await;
             seed.watch(request.into_inner())
                 .map(Response::new)
                 .ok_or_else(|| Status::unavailable("the test seed is down"))
@@ -384,6 +388,11 @@ impl TestSeed {
         if down {
             self.seed.epoch.send_modify(|epoch| *epoch += 1);
         }
+    }
+
+    /// Makes every new stream wait `delay` before it answers.
+    pub fn set_delay(&self, delay: std::time::Duration) {
+        self.seed.state.lock().unwrap().delay = delay;
     }
 
     /// Every request received so far.

@@ -1456,8 +1456,9 @@ async fn withdrawn(generation: Option<u64>) -> Withdrawn {
 }
 
 // D-PRL-02 (SRD PRL-02, DSC-07), D-PXY-05 (SRD PXY-08): a declaration recreated with a higher
-// generation rejoins without a restart: the tunnel is dialed again, the hello carries the new
-// generation, and readiness waits for the first join again.
+// generation rejoins without a restart: the tunnel is dialed again and the hello carries the new
+// generation. Readiness stays: the frontend kept serving direct clients through the withdrawal,
+// and every replica of the pool rejoins at once.
 #[tokio::test]
 async fn a_higher_generation_rejoins_after_a_withdraw() {
     let env = withdrawn(Some(GENERATION)).await;
@@ -1465,10 +1466,12 @@ async fn a_higher_generation_rejoins_after_a_withdraw() {
     std::fs::write(&env.path, pool_json_of(Some(GENERATION + 1))).unwrap();
     let connection = env.stargate.accept().await;
     let control = ControlPeer::accept_held(&connection).await;
+    // Not a member yet (Stargate holds its answer), and still ready.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!env.tunnel.is_member());
     let (status, body) = get(&env.frontend, "/health").await;
-    assert_eq!(status, 503, "the first-join rule applies again: {body}");
-    assert!(body.contains("l2_membership"), "{body}");
-    assert!(!env.tunnel.has_joined());
+    assert_eq!(status, 200, "the rejoin keeps the frontend ready: {body}");
+    assert!(env.tunnel.has_joined());
 
     control.release();
     wait_member(&env.tunnel).await;
@@ -1522,4 +1525,54 @@ async fn a_generation_not_above_the_withdrawn_one_stays_withdrawn() {
         assert_eq!(get(&env.frontend, "/health").await.0, 200);
         env.tunnel.stop().await;
     }
+}
+
+// D-PRL-02 (SRD PRL-02), D-PXY-06 (SRD PXY-09): SIGTERM while the withdraw waits for Stargate's
+// answer ends the wait at once; the shutdown is not held for the withdraw timeout.
+#[tokio::test]
+async fn shutdown_during_the_withdraw_handshake_is_not_held() {
+    let frontend = frontend();
+    let stargate = TestStargate::start();
+    let shutdown = CancellationToken::new();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("pool.json");
+    let json = pool_json_of(Some(GENERATION));
+    std::fs::write(&path, &json).unwrap();
+    let tunnel = start_tunnel(
+        &frontend.service,
+        stargate.target(),
+        stargate.client_config(),
+        PoolDeclaration::parse(&json, BackendKind::Dynamo)
+            .unwrap()
+            .declaration,
+        Some(path.clone()),
+        L2StartOptions {
+            declaration_poll: Duration::from_millis(50),
+            withdraw_timeout: Duration::from_secs(30),
+            ..options(&shutdown)
+        },
+    )
+    .unwrap();
+    let connection = stargate.accept().await;
+    let control = ControlPeer::accept(&connection).await;
+    wait_member(&tunnel).await;
+
+    // Stargate stops answering; the declaration is deleted.
+    control.delay_acks(Duration::from_secs(60));
+    std::fs::remove_file(&path).unwrap();
+    control
+        .wait_for("withdraw", |frames| {
+            frames
+                .iter()
+                .any(|frame| matches!(frame, ControlFrame::Withdraw(_)))
+        })
+        .await;
+    let started = std::time::Instant::now();
+    shutdown.cancel();
+    tunnel.stop().await;
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "the shutdown waited {:?} for the withdraw's answer",
+        started.elapsed()
+    );
 }
