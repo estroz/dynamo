@@ -152,6 +152,10 @@ pub struct L2StartOptions {
     pub withdraw_timeout: Duration,
     /// The relay role's timing (coalescing, heartbeat default, liveness).
     pub relay_timing: RelayTiming,
+    /// This replica's prefill capacity in input tokens per second, published as
+    /// `max_input_tps` (`--l2-input-tps-capacity`); `None` leaves it unknown. [`start`] takes it
+    /// from the configuration.
+    pub input_tps_capacity: Option<f64>,
 }
 
 impl L2StartOptions {
@@ -172,6 +176,7 @@ impl L2StartOptions {
             draining_report_timeout: DEFAULT_DRAINING_REPORT_TIMEOUT,
             withdraw_timeout: DEFAULT_WITHDRAW_TIMEOUT,
             relay_timing: RelayTiming::default(),
+            input_tps_capacity: None,
         }
     }
 }
@@ -395,6 +400,10 @@ pub fn start(
     options: L2StartOptions,
 ) -> anyhow::Result<L2Tunnel> {
     let client_config = config.client_config(options.drain_timeout);
+    let options = L2StartOptions {
+        input_tps_capacity: config.input_tps_capacity.or(options.input_tps_capacity),
+        ..options
+    };
     let models: Vec<&str> = config
         .pool
         .models
@@ -537,8 +546,20 @@ fn start_links(
     let handler = FrontendTunnelHandler::new(service).with_declared_models(declared.clone());
     let load = Arc::new(
         FrontendLoadSource::new(service.state_clone(), options.frontend_instance_id)
-            .with_declared_models(declared.clone()),
+            .with_declared_models(declared.clone())
+            .with_input_tps_capacity(options.input_tps_capacity),
     );
+    // D-PRL-08 (SRD PRL-07, BKD-08): every request's prefill interval, for the input rate.
+    if !service
+        .state()
+        .metrics_clone()
+        .set_input_interval_sink(load.input_interval_sink())
+    {
+        tracing::warn!(
+            "the frontend's metrics already report request intervals to another L2 start; this \
+             tunnel publishes no measured input rate"
+        );
+    }
 
     // D-PRL-01..03 (SRD PRL-01, PRL-03), D-DSC-05 (SRD DSC-05): the relay role, sharing the
     // token provider and the connected-Stargates registry with the client.

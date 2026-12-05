@@ -1208,48 +1208,81 @@ fn input_rates(
         .map(|stats| (stats.last_mean_input_tps, stats.max_input_tps))
 }
 
-// D-PRL-08 (SRD PRL-07, SEL-04), D-SG-12 (SRD SEL-06): prompts arriving at the frontend are
-// published as an input rate and its maximum, the weight Stargate's first-turn placement needs;
-// once idle the mean is unknown (never 0) and the maximum stays.
+/// One request through the frontend's metrics: its prompt of `prompt_tokens`, then its first
+/// output after `prefill`, as the HTTP path reports them (the test's echo engine reports no
+/// prompt size of its own).
+async fn prefill(frontend: &Frontend, request_id: &str, prompt_tokens: usize, prefill: Duration) {
+    let metrics = frontend.service.state().metrics_clone();
+    let mut request = metrics.create_inflight_guard(
+        ECHO_MODEL,
+        dynamo_metrics::request::Endpoint::ChatCompletions,
+        true,
+        request_id,
+    );
+    let mut response = request.response_collector();
+    tokio::time::sleep(prefill).await;
+    response.observe_response(prompt_tokens, 1);
+    request.mark_ok();
+}
+
+// D-SG-12 (SRD SEL-06), D-PRL-08 (SRD PRL-07, BKD-08): the configured capacity is the published
+// maximum and the mean until a rate is measured; then the mean is Pylon's measured prefill rate
+// (tokens over the time to first output) and the maximum stays the capacity.
 #[tokio::test]
-async fn input_rate_is_published_under_load_and_kept_as_a_maximum_when_idle() {
+async fn configured_capacity_and_measured_input_rate_are_published() {
+    let frontend = frontend();
+    let stargate = TestStargate::start();
+    let shutdown = CancellationToken::new();
+    let tunnel = start_tunnel(
+        &frontend.service,
+        stargate.target(),
+        stargate.client_config(),
+        pool(),
+        None,
+        L2StartOptions {
+            input_tps_capacity: Some(8_000.0),
+            ..options(&shutdown)
+        },
+    )
+    .unwrap();
+    let connection = stargate.accept().await;
+    let control = ControlPeer::accept(&connection).await;
+    control
+        .wait_for("the configured capacity", |_| {
+            control
+                .updates()
+                .iter()
+                .any(|update| input_rates(update) == Some((Some(8_000.0), Some(8_000.0))))
+        })
+        .await;
+
+    // 2,000 prompt tokens with a first output after 100 ms: at most 20,000 tokens per second.
+    prefill(&frontend, "req-prefill", 2_000, Duration::from_millis(100)).await;
+    control
+        .wait_for("the measured mean", |_| {
+            control.updates().iter().any(|update| {
+                matches!(input_rates(update), Some((Some(mean), Some(max)))
+                    if mean != 8_000.0 && mean > 0.0 && mean <= 20_000.0 && max == 8_000.0)
+            })
+        })
+        .await;
+    tunnel.stop().await;
+}
+
+// D-SG-12 (SRD SEL-06), D-PRL-08 (SRD PRL-07, SEL-04): without a configured capacity both rates
+// are unknown, never 0, until a request is measured; the maximum stays unknown after it.
+#[tokio::test]
+async fn input_rates_are_unknown_without_capacity_until_measured() {
     let frontend = frontend();
     let stargate = TestStargate::start();
     let shutdown = CancellationToken::new();
     let (tunnel, _connection, control) = connect(&frontend, &stargate, &shutdown).await;
-
-    // Load: prompts of 2,000 tokens, counted when tokenized as the preprocessor counts them (the
-    // test's echo engine has no tokenizer).
-    let metrics = frontend.service.state().metrics_clone();
-    for index in 0..6 {
-        let mut request = metrics.clone().create_inflight_guard(
-            ECHO_MODEL,
-            dynamo_metrics::request::Endpoint::ChatCompletions,
-            false,
-            &format!("req-load-{index}"),
-        );
-        request.request_metrics().add_input_tokens(2_000);
-        request.mark_ok();
-        drop(request);
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    }
     control
-        .wait_for("a non-zero input rate", |_| {
-            control.updates().iter().any(|update| {
-                matches!(input_rates(update), Some((Some(mean), Some(max))) if mean > 0.0 && max > 0.0)
-            })
-        })
-        .await;
-
-    // Idle: the mean becomes unknown, never 0; the maximum stays as the pool's weight.
-    control
-        .wait_for("an idle update", |_| {
+        .wait_for("the full state", |_| {
             control
                 .updates()
                 .iter()
-                .rev()
-                .take(1)
-                .any(|update| matches!(input_rates(update), Some((None, Some(max))) if max > 0.0))
+                .any(|update| input_rates(update).is_some())
         })
         .await;
     assert!(
@@ -1257,8 +1290,27 @@ async fn input_rate_is_published_under_load_and_kept_as_a_maximum_when_idle() {
             .updates()
             .iter()
             .filter_map(input_rates)
-            .all(|(mean, max)| mean != Some(0.0) && max != Some(0.0)),
-        "an input rate of 0 was published: {:?}",
+            .all(|rates| rates == (None, None)),
+        "{:?}",
+        control.updates()
+    );
+
+    prefill(&frontend, "req-prefill", 2_000, Duration::from_millis(100)).await;
+    control
+        .wait_for("the measured mean", |_| {
+            control
+                .updates()
+                .iter()
+                .any(|update| matches!(input_rates(update), Some((Some(mean), None)) if mean > 0.0))
+        })
+        .await;
+    assert!(
+        control
+            .updates()
+            .iter()
+            .filter_map(input_rates)
+            .all(|(mean, max)| mean != Some(0.0) && max.is_none()),
+        "{:?}",
         control.updates()
     );
     tunnel.stop().await;

@@ -12,13 +12,21 @@
 //! - SDD 3.6, D-PRL-08 (SRD PRL-03, PRL-07, SEL-04, BKD-04): the frame becomes pool-link's
 //!   `PoolShare` through pool-link's conversion and `RateBaseline` (the `dynamo` feature), written
 //!   once in pool-link. Each share fills `queue_size`, `queued_input_size` and
-//!   `num_running_queries` (Stargate does not offer a model without them), the rates
-//!   `output_tps` and `last_mean_input_tps` from the token totals over the baseline's interval,
-//!   and `max_input_tps`, the highest input rate measured, decaying (pool-link `state` documents
-//!   the rule). Stargate's first-turn placement weighs a pool by `max_input_tps`, else
-//!   `last_mean_input_tps`. A rate without a basis stays `None`, never 0: an idle interval has no
-//!   mean, while the maximum keeps an idle replica's weight. Everything the frame does not know
-//!   stays `None`.
+//!   `num_running_queries` (Stargate does not offer a model without them) and `output_tps`, and
+//!   leaves what the frame does not know `None`.
+//! - SDD 3.6, D-PRL-08 (SRD PRL-07, BKD-08) and SDD 3.2, D-SG-12 (SRD SEL-06): the input rates
+//!   Stargate weighs pools by, meaning what Pylon's mean, since Stargate sums them across a pool's
+//!   replicas whatever their proxy:
+//!   - `last_mean_input_tps` is Pylon's measured prefill throughput: pool-link's
+//!     `state::InputIntervalWindow` (ported from Pylon) over each request's prompt tokens
+//!     (uncached ones once the engine reports its cache hits) and its time from the start of its
+//!     time to first token to its first output, which the frontend's metrics report through an
+//!     input-interval sink ([`FrontendLoadSource::input_interval_sink`]). The last rate stays
+//!     until the next. Before the first, it is the configured capacity, as Pylon's
+//!     `--initial-input-tps` seed, else unknown.
+//!   - `max_input_tps` is the configured capacity only (`--l2-input-tps-capacity`), else
+//!     unknown: a peak of arriving prompts measures demand, not capacity. Stargate gives a pool
+//!     without a capacity the median of the others' weights.
 //! - SDD 3.5, D-PXY-04 (SRD PXY-07): per-model requests in flight, awaiting first token and
 //!   generating, and input and output tokens, as the frontend already counts them; tunnel requests
 //!   pass through the same handlers and are counted with everything else.
@@ -59,11 +67,16 @@
 //! the tunnel's `draining` refusal), else `None`. The frontend's other refusals are decided per
 //! request (all workers busy, queue deadline), and the frame carries no coarse admission state.
 
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use dynamo_http_server::lifecycle::ServiceStage;
-use dynamo_pool_link::state::{Admission, ModelStats, ModelStatus, PoolShare, RateBaseline};
+use dynamo_metrics::request::{InputIntervalSample, InputIntervalSink};
+use dynamo_pool_link::state::{
+    Admission, InputIntervalWindow, ModelStats, ModelStatus, PoolShare, RateBaseline,
+    RequestInputInterval,
+};
 use parking_lot::Mutex;
 
 use crate::http::service::l2_tunnel::DeclaredModels;
@@ -84,6 +97,63 @@ pub struct FrontendLoadSource {
     baseline: Mutex<RateBaseline>,
     /// The shares of the last [`Self::refresh`], answered to every reader until the next one.
     cached: Mutex<Option<Vec<PoolShare>>>,
+    /// This replica's configured prefill capacity, input tokens per second.
+    input_tps_capacity: Option<f64>,
+    /// The measured input rates.
+    input_rates: Arc<InputRates>,
+}
+
+/// Most request samples kept between two snapshots; older ones are dropped first.
+const MAX_PENDING_INPUT_SAMPLES: usize = 4_096;
+
+// D-PRL-08 (SRD PRL-07, BKD-08): Pylon's measured input rate, per served model.
+/// The input rates measured from the frontend's requests.
+#[derive(Default)]
+struct InputRates {
+    /// Samples since the last snapshot, oldest first.
+    pending: Mutex<VecDeque<InputIntervalSample>>,
+    /// Per model label: its window and the last rate it measured.
+    models: Mutex<HashMap<String, (InputIntervalWindow, Option<f64>)>>,
+}
+
+impl InputIntervalSink for InputRates {
+    fn observe(&self, sample: InputIntervalSample) {
+        let mut pending = self.pending.lock();
+        if pending.len() >= MAX_PENDING_INPUT_SAMPLES {
+            pending.pop_front();
+        }
+        pending.push_back(sample);
+    }
+}
+
+impl InputRates {
+    /// Applies the samples received since the last call; returns each model's last rate, for
+    /// the models in `served` (the others' windows are dropped).
+    fn rates(&self, served: &[PoolShare]) -> HashMap<String, f64> {
+        let samples: Vec<InputIntervalSample> = self.pending.lock().drain(..).collect();
+        let mut models = self.models.lock();
+        for sample in samples {
+            let (window, last) = models.entry(sample.model.clone()).or_default();
+            // Cached tokens above the prompt total are inconsistent: count the total, as Pylon.
+            let uncached_tokens = sample
+                .cached_tokens
+                .and_then(|cached| sample.prompt_tokens.checked_sub(cached));
+            if let Some(rate) = window.observe(RequestInputInterval {
+                request: sample.request,
+                submitted_at: sample.submitted_at,
+                first_output_at: sample.first_output_at,
+                prompt_tokens: sample.prompt_tokens,
+                uncached_tokens,
+            }) {
+                *last = Some(rate);
+            }
+        }
+        models.retain(|model, _| served.iter().any(|share| share.model == *model));
+        models
+            .iter()
+            .filter_map(|(model, (_, last))| last.map(|rate| (model.clone(), rate)))
+            .collect()
+    }
 }
 
 impl std::fmt::Debug for FrontendLoadSource {
@@ -105,7 +175,24 @@ impl FrontendLoadSource {
             declared: None,
             baseline: Mutex::new(RateBaseline::new()),
             cached: Mutex::new(None),
+            input_tps_capacity: None,
+            input_rates: Arc::default(),
         }
+    }
+
+    // D-SG-12 (SRD SEL-06), D-PRL-08 (SRD PRL-07): a capacity is configured, never measured.
+    /// Publish `capacity` (input tokens per second) as every served model's `max_input_tps`,
+    /// and as its `last_mean_input_tps` until a rate is measured; `None` leaves both unknown
+    /// until then.
+    pub fn with_input_tps_capacity(mut self, capacity: Option<f64>) -> Self {
+        self.input_tps_capacity = capacity;
+        self
+    }
+
+    /// The sink the frontend's metrics report every request's prompt interval to
+    /// (`Metrics::set_input_interval_sink`); this source measures `last_mean_input_tps` from them.
+    pub fn input_interval_sink(&self) -> Arc<dyn InputIntervalSink> {
+        self.input_rates.clone()
     }
 
     // D-PRL-01 (SRD PRL-01, DSC-04): one share per declared name, aliases resolved.
@@ -152,12 +239,20 @@ impl FrontendLoadSource {
         let collected_at_unix_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |since| since.as_millis() as u64);
-        let served = self.baseline.lock().pool_shares(
+        let mut served = self.baseline.lock().pool_shares(
             &frame,
             Instant::now(),
             collected_at_unix_ms,
             draining,
         );
+        // D-PRL-08 (SRD PRL-07, BKD-08), D-SG-12 (SRD SEL-06): Pylon's measured mean, seeded by
+        // the configured capacity; the maximum is the capacity only.
+        let rates = self.input_rates.rates(&served);
+        for share in &mut served {
+            share.stats.last_mean_input_tps =
+                rates.get(&share.model).copied().or(self.input_tps_capacity);
+            share.stats.max_input_tps = self.input_tps_capacity;
+        }
         let mut shares = match &self.declared {
             None => served,
             Some(declared) => declared
@@ -323,6 +418,77 @@ mod tests {
         service.state().start_stopping();
         source.uncache();
         assert_eq!(source.shares()[0].status, Some(ModelStatus::Inactive));
+    }
+
+    fn interval(
+        request: u64,
+        prompt_tokens: u64,
+        cached_tokens: Option<u64>,
+    ) -> InputIntervalSample {
+        let submitted_at = Instant::now();
+        InputIntervalSample {
+            model: "model-a".to_owned(),
+            request,
+            submitted_at,
+            first_output_at: submitted_at + std::time::Duration::from_millis(100),
+            prompt_tokens,
+            cached_tokens,
+        }
+    }
+
+    // D-SG-12 (SRD SEL-06), D-PRL-08 (SRD PRL-07): a configured capacity is the maximum, and the
+    // mean until one is measured; without one both are unknown, never 0.
+    #[tokio::test]
+    async fn capacity_is_the_maximum_and_seeds_the_mean() {
+        let service = service_with_model("model-a");
+        let source = FrontendLoadSource::new(service.state_clone(), 7);
+        let stats = source.shares().remove(0).stats;
+        assert_eq!(
+            (stats.last_mean_input_tps, stats.max_input_tps),
+            (None, None)
+        );
+
+        let source = FrontendLoadSource::new(service.state_clone(), 7)
+            .with_input_tps_capacity(Some(5_000.0));
+        let stats = source.shares().remove(0).stats;
+        assert_eq!(
+            (stats.last_mean_input_tps, stats.max_input_tps),
+            (Some(5_000.0), Some(5_000.0))
+        );
+    }
+
+    // D-PRL-08 (SRD PRL-07, BKD-08): the mean is Pylon's measured prefill rate: prompt tokens over
+    // the time to first output, uncached ones once the engine reports its cache hits; it stays
+    // until the next rate, and the maximum stays the capacity.
+    #[tokio::test]
+    async fn the_mean_follows_the_requests() {
+        let service = service_with_model("model-a");
+        let source = FrontendLoadSource::new(service.state_clone(), 7)
+            .with_input_tps_capacity(Some(5_000.0));
+        let sink = source.input_interval_sink();
+        let first = interval(1, 4_000, None);
+        sink.observe(first.clone());
+        let stats = source.shares().remove(0).stats;
+        let close = |value: Option<f64>, expected: f64| {
+            value.is_some_and(|value| (value - expected).abs() < 1e-6)
+        };
+        assert!(close(stats.last_mean_input_tps, 40_000.0), "{stats:?}");
+        assert_eq!(stats.max_input_tps, Some(5_000.0));
+
+        // The engine reports 3,000 cached tokens: 1,000 uncached in 100 ms.
+        sink.observe(InputIntervalSample {
+            cached_tokens: Some(3_000),
+            ..first
+        });
+        assert!(close(
+            source.shares().remove(0).stats.last_mean_input_tps,
+            10_000.0
+        ));
+        // Idle: the last rate stays.
+        assert!(close(
+            source.shares().remove(0).stats.last_mean_input_tps,
+            10_000.0
+        ));
     }
 
     // D-PXY-13 (SRD PXY-12, PRC-03): no committed model, no share; the source invents nothing.

@@ -37,6 +37,7 @@ def test_native_binding_accepts_l2_args() -> None:
             discovery_seed="https://stargate.l2.example",
             pool_config="/pool.json",
             tls_ca_path="/ca.pem",
+            input_tps_capacity=8000.0,
         ),
         L2Args,
     )

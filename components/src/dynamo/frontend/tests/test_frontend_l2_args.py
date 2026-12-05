@@ -60,6 +60,7 @@ NO_L2 = {
     "tls_ca_path": None,
     "tls_server_name": None,
     "tls_insecure": False,
+    "input_tps_capacity": None,
 }
 
 
@@ -94,6 +95,7 @@ def test_l2_cli_flags_become_binding_args() -> None:
         "tls_ca_path": "/etc/dynamo/l2/ca.pem",
         "tls_server_name": "stargate-0.us-east.l2.example",
         "tls_insecure": False,
+        "input_tps_capacity": None,
     }
 
 
@@ -212,3 +214,19 @@ def test_blank_l2_values_are_unset(monkeypatch: pytest.MonkeyPatch) -> None:
     assert not config.l2_requested()
     with pytest.raises(ValueError, match="needs --l2-discovery-seed or --l2-seed"):
         parse_frontend_config(["--l2-pool-config", "/pool.json", "--l2-tls-insecure"])
+
+
+# D-SG-12 (SRD SEL-06): the configured prefill capacity, positive and finite.
+def test_l2_input_tps_capacity(monkeypatch: pytest.MonkeyPatch) -> None:
+    config = parse_frontend_config(
+        [*L2_ARGS, "--l2-tls-insecure", "--l2-input-tps-capacity", "12500.5"]
+    )
+    assert config.l2_args()["input_tps_capacity"] == 12500.5
+    monkeypatch.setenv("DYN_L2_INPUT_TPS_CAPACITY", "8000")
+    config = parse_frontend_config([*L2_ARGS, "--l2-tls-insecure"])
+    assert config.l2_args()["input_tps_capacity"] == 8000.0
+    for invalid in ["0", "-1", "nan", "inf"]:
+        with pytest.raises(ValueError, match="--l2-input-tps-capacity"):
+            parse_frontend_config(
+                [*L2_ARGS, "--l2-tls-insecure", "--l2-input-tps-capacity", invalid]
+            )

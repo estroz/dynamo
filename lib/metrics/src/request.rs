@@ -503,7 +503,41 @@ pub struct Metrics {
     model_migration_max_seq_len_exceeded_total: IntCounterVec,
     model_cancellation_total: IntCounterVec,
     model_rejection_total: IntCounterVec,
+    /// Receives every request's prompt interval; set only by an L2 pool proxy
+    /// (see [`Metrics::set_input_interval_sink`]).
+    input_interval_sink: OnceLock<Arc<dyn InputIntervalSink>>,
 }
+
+/// One request's prompt and its time to first output, reported to an
+/// [`InputIntervalSink`]: at the first output, and again when the engine
+/// reports how many prompt tokens its prefix cache served.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InputIntervalSample {
+    /// The model label of the request.
+    pub model: String,
+    /// Identifies the request among this process's samples.
+    pub request: u64,
+    /// The start of the request's time to first token.
+    pub submitted_at: Instant,
+    /// When its first output arrived.
+    pub first_output_at: Instant,
+    /// Its prompt tokens.
+    pub prompt_tokens: u64,
+    /// Prompt tokens the engine served from its prefix cache, once reported.
+    pub cached_tokens: Option<u64>,
+}
+
+/// Receives [`InputIntervalSample`]s. The L2 pool proxy measures its input
+/// rate from them (dynamo-pool-link `state::InputIntervalWindow`); nothing
+/// else sets one, so without L2 no sample is built.
+pub trait InputIntervalSink: Send + Sync {
+    /// Called once per request at its first output, and once more with the
+    /// engine's cached-token count when it arrives later.
+    fn observe(&self, sample: InputIntervalSample);
+}
+
+/// Request identities for [`InputIntervalSample::request`].
+static NEXT_INPUT_INTERVAL_REQUEST: AtomicU64 = AtomicU64::new(1);
 
 // Inflight tracks requests from HTTP handler start until complete response is finished.
 // HTTP queue tracks requests from HTTP handler start until first token generation begins (including prefill time).
@@ -893,6 +927,11 @@ pub struct ResponseMetricCollector {
     itl_count: u64,
     // we track if cached_tokens has been observed to ensure we only increment once per request
     cached_tokens_observed: bool,
+    // The sample sent to the input interval sink at the first output, if any,
+    // so the engine's cached-token count can follow it.
+    input_interval: Option<InputIntervalSample>,
+    // The engine's cached-token count, when it arrived before the first output.
+    cached_tokens_reported: Option<u64>,
     // we track if tokenize latency has been observed to ensure we only increment once per request
     tokenize_latency_observed: bool,
     // latest accumulated detokenize latency and sample count reported by tracker
@@ -1433,6 +1472,7 @@ impl Metrics {
             model_migration_max_seq_len_exceeded_total,
             model_cancellation_total,
             model_rejection_total,
+            input_interval_sink: OnceLock::new(),
         };
         initialize_model_load(
             &metrics.awaiting_first_token_requests,
@@ -1441,6 +1481,13 @@ impl Metrics {
             "unknown_model",
         );
         metrics
+    }
+
+    /// Sends every later request's prompt interval to `sink` (see
+    /// [`InputIntervalSink`]). Set once; returns `false`, keeping the first
+    /// sink, when one is already set.
+    pub fn set_input_interval_sink(&self, sink: Arc<dyn InputIntervalSink>) -> bool {
+        self.input_interval_sink.set(sink).is_ok()
     }
 
     /// Get the number of successful requests for the given dimensions:
@@ -2287,6 +2334,8 @@ impl ResponseMetricCollector {
             itl_sum_secs: 0.0,
             itl_count: 0,
             cached_tokens_observed: false,
+            input_interval: None,
+            cached_tokens_reported: None,
             tokenize_latency_observed: false,
             detokenize_latency_total: Duration::ZERO,
             detokenize_count_total: 0,
@@ -2396,6 +2445,15 @@ impl ResponseMetricCollector {
         {
             self.cached_tokens_observed = true;
             self.cached_tokens.observe(tokens as f64);
+            self.cached_tokens_reported = Some(tokens as u64);
+            // The L2 input rate counts uncached prompt tokens once the engine reports them.
+            if let Some(sample) = self.input_interval.as_mut()
+                && sample.cached_tokens.is_none()
+                && let Some(sink) = self.metrics.input_interval_sink.get()
+            {
+                sample.cached_tokens = Some(tokens as u64);
+                sink.observe(sample.clone());
+            }
         }
     }
 
@@ -2483,9 +2541,26 @@ impl ResponseMetricCollector {
             self.is_first_token = false;
 
             // Publish TTFT and store for span recording
-            let ttft = self.start_time.elapsed().as_secs_f64();
+            let first_output_at = Instant::now();
+            let ttft = first_output_at
+                .saturating_duration_since(self.start_time)
+                .as_secs_f64();
             self.ttft_ms = Some(ttft * 1000.0);
             self.time_to_first_token.observe(ttft);
+
+            // The L2 pool proxy's input rate (only when one is configured).
+            if let Some(sink) = self.metrics.input_interval_sink.get() {
+                let sample = InputIntervalSample {
+                    model: self.model.clone(),
+                    request: NEXT_INPUT_INTERVAL_REQUEST.fetch_add(1, Relaxed),
+                    submitted_at: self.start_time,
+                    first_output_at,
+                    prompt_tokens: isl as u64,
+                    cached_tokens: self.cached_tokens_reported,
+                };
+                sink.observe(sample.clone());
+                self.input_interval = Some(sample);
+            }
 
             // Update per-worker TTFT and input sequence tokens gauges - attributed to prefill worker.
             // Both gauges are updated atomically from the same request to correlate latency with input size.
@@ -4402,5 +4477,55 @@ mod tests {
             let histogram = metric.get_histogram();
             histogram.sample_count() == 1 && histogram.sample_sum() == 0.125
         }));
+    }
+
+    /// Collects the samples an L2 pool proxy would receive.
+    #[derive(Default)]
+    struct RecordingSink(Mutex<Vec<InputIntervalSample>>);
+
+    impl InputIntervalSink for RecordingSink {
+        fn observe(&self, sample: InputIntervalSample) {
+            self.0.lock().unwrap().push(sample);
+        }
+    }
+
+    // D-PRL-08 (SRD PRL-07, BKD-08): the L2 input rate's samples. Only a configured sink
+    // receives them: once at the first output, once more with the engine's cache report.
+    #[test]
+    fn input_interval_samples_reach_only_a_configured_sink() {
+        let metrics = Arc::new(Metrics::new());
+        let model = "test-model";
+
+        // No sink: nothing is built.
+        let mut collector = response_collector(&metrics, model);
+        collector.observe_response(100, 1);
+        assert!(collector.input_interval.is_none());
+        drop(collector);
+
+        let sink = Arc::new(RecordingSink::default());
+        assert!(metrics.set_input_interval_sink(sink.clone()));
+        assert!(!metrics.set_input_interval_sink(Arc::new(RecordingSink::default())));
+        let mut collector = response_collector(&metrics, model);
+        std::thread::sleep(Duration::from_millis(5));
+        collector.observe_response(100, 0);
+        assert!(sink.0.lock().unwrap().is_empty(), "no output yet");
+        collector.observe_response(100, 2);
+        collector.observe_response(100, 3);
+        collector.observe_cached_tokens(Some(60));
+        collector.observe_cached_tokens(Some(60));
+        let samples = sink.0.lock().unwrap().clone();
+        assert_eq!(samples.len(), 2, "{samples:?}");
+        let first = &samples[0];
+        assert_eq!(first.model, model);
+        assert_eq!(first.prompt_tokens, 100);
+        assert_eq!(first.cached_tokens, None);
+        assert!(first.first_output_at > first.submitted_at);
+        assert_eq!(
+            samples[1],
+            InputIntervalSample {
+                cached_tokens: Some(60),
+                ..first.clone()
+            }
+        );
     }
 }
