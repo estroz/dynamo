@@ -1271,7 +1271,6 @@ async fn relay_status_entries_go_with_their_replica() {
         "east/sg-0",
         Some(Rules {
             routing_key: Some("another-key".to_owned()),
-            hello_timeout: None,
         }),
     );
     let serving = FakeReplica::start("east/sg-1", true);

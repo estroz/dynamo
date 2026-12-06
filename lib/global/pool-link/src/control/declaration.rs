@@ -254,8 +254,9 @@ pub struct PoolDeclaration {
     /// whenever the declaration is created or replaced (D-DEP-03), compared only by order; on
     /// Kubernetes, the owning resource's creation time in Unix milliseconds (not
     /// `metadata.generation`, which restarts at 1 on recreation). Sent in every `poolHello` and
-    /// in `withdraw`. `None` when the declaration carries none: a withdrawal then lasts until the
-    /// process restarts, and Stargate fences by incarnation.
+    /// in `withdraw`. `None` when the declaration carries none: Stargate then fences by
+    /// incarnation, and a withdrawal lasts until the process restarts or a declaration with a
+    /// generation arrives.
     pub generation: Option<u64>,
 }
 
