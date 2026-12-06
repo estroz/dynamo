@@ -407,6 +407,9 @@ pub struct ControlPeer {
     received: watch::Receiver<usize>,
     release: watch::Sender<bool>,
     ack_delay: watch::Sender<Duration>,
+    /// A refusal every `poolHello` gets instead of membership (for example Stargate's tombstone
+    /// refusal, `pool withdrawn at generation N`).
+    hello_refusal: watch::Sender<Option<String>>,
     /// Frames answered so far.
     acked: Arc<std::sync::atomic::AtomicUsize>,
     /// `Some(frames answered)` once the stream from the replica ended.
@@ -443,6 +446,7 @@ impl ControlPeer {
         let (received_tx, received) = watch::channel(0usize);
         let (release, mut released) = watch::channel(false);
         let (ack_delay, delay) = watch::channel(Duration::ZERO);
+        let (hello_refusal, refusal) = watch::channel(None::<String>);
         let log = frames.clone();
         let answered = acked.clone();
         tokio::spawn(async move {
@@ -452,11 +456,17 @@ impl ControlPeer {
             let (mut member, mut revision) = (false, 0u64);
             while let Some(frame) = frames_rx.recv().await {
                 let rejected = match &frame {
-                    ControlFrame::PoolHello(hello) => {
-                        member = true;
-                        revision = revision.max(hello.revision);
-                        None
-                    }
+                    ControlFrame::PoolHello(hello) => match refusal.borrow().clone() {
+                        Some(reason) => {
+                            member = false;
+                            Some(reason)
+                        }
+                        None => {
+                            member = true;
+                            revision = revision.max(hello.revision);
+                            None
+                        }
+                    },
                     ControlFrame::StateUpdate(update) if member => {
                         revision = revision.max(update.revision);
                         None
@@ -495,9 +505,15 @@ impl ControlPeer {
             received,
             release,
             ack_delay,
+            hello_refusal,
             acked,
             ended,
         }
+    }
+
+    /// Refuses every later `poolHello` with `reason` (`None`: accept them again).
+    pub fn refuse_hellos(&self, reason: Option<&str>) {
+        self.hello_refusal.send_replace(reason.map(str::to_owned));
     }
 
     /// Answers every later frame only after `delay`.

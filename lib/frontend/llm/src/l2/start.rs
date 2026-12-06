@@ -45,13 +45,19 @@
 //!   sends `withdraw` with the declaration's generation, the tunnels shut down, and the process
 //!   keeps serving direct HTTP clients (and is ready for them, see D-PXY-05 below). The file is
 //!   still read afterwards, as pool-link's `control` docs ask of an embedder: a declaration that
-//!   comes back with a strictly higher generation ends the withdrawal (`RelayRole::set_declaration`
-//!   returns the role to serving) and the tunnels are dialed again (a new run of the replica
-//!   tunnel, or of the follower and the tunnel set, which waits up to [`REJOIN_LIST_WAIT`] for
-//!   the seed's fresh replica list before dialing, rather than the list from before the
-//!   withdraw); one with the same, a lower or no generation is stored for a restart and the pool
-//!   stays withdrawn, logged once per change of the file (a file the role refuses is logged with
-//!   the reason). A declaration mounted from a ConfigMap is
+//!   comes back with a higher generation (strictly higher; after withdrawing a declaration
+//!   without one, any generation) ends the withdrawal (`RelayRole::set_declaration` returns the
+//!   role to serving, and every stream announces in full) and the tunnels are dialed again (a new
+//!   run of the replica tunnel, or of the follower and the tunnel set, which waits up to
+//!   [`REJOIN_LIST_WAIT`] for the seed's fresh replica list before dialing, rather than the list
+//!   from before the withdraw); one with the same, a lower or no generation is stored for a
+//!   restart and the pool stays withdrawn, logged once per change of the file (a file the role
+//!   refuses is logged with the reason). The role also withdraws on its own when a Stargate
+//!   replica refuses its announcement with `pool withdrawn` (a sibling replica read the deletion
+//!   first, and that Stargate replica holds the pool's tombstone; pool-link sends `withdraw` on
+//!   the other streams): the task sees it on `RelayRole::phase_watch` and handles it as a
+//!   deletion, closing the tunnels instead of letting them redial and go quiet every lease, so
+//!   nothing loops. A declaration mounted from a ConfigMap is
 //!   deleted by removing its key from the ConfigMap: the kubelet then removes the file. Deleting
 //!   the whole ConfigMap usually leaves the mounted file in place, so nothing is withdrawn and
 //!   the pool leaves Stargate only when its proxies stop, through the lease.
@@ -958,6 +964,7 @@ async fn run_tunnel(task: TunnelTask) {
     declaration_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let model_updates = options.model_updates.clone();
     let mut membership = role.status_watch();
+    let mut phase = role.phase_watch();
     let mut reading: Option<JoinHandle<DeclarationRead>> = None;
     // A rejoin dials the seed's fresh replica list, not the one from before the withdraw.
     let mut fresh_list = false;
@@ -980,6 +987,33 @@ async fn run_tunnel(task: TunnelTask) {
                     if any_member(&status) {
                         joined.open();
                     }
+                }
+                // D-PRL-02 (SRD PRL-02, DSC-07): a Stargate replica refused the pool as withdrawn
+                // (a sibling replica withdrew it first); the role withdrew on its own. Handled as
+                // a deletion: wait for the answers to the `withdraw` the role sent on its other
+                // streams (it sends nothing more), then close the tunnels and keep reading the
+                // declaration file.
+                now = phase.changed() => {
+                    let RolePhase::Withdrawn { reason, generation } = now else { continue };
+                    tracing::warn!(
+                        %reason,
+                        ?generation,
+                        "a Stargate replica refuses this pool as withdrawn; closing the L2 \
+                         tunnels until the declaration comes back with a higher generation; the \
+                         frontend keeps serving direct HTTP clients"
+                    );
+                    // D-PXY-05 (SRD PXY-08): as after a withdraw, the frontend is ready for its
+                    // direct clients: there is no membership left to wait for.
+                    joined.open();
+                    let withdraw = role.withdraw(reason, options.withdraw_timeout);
+                    tokio::pin!(withdraw);
+                    tokio::select! {
+                        () = &mut run => return,
+                        _ = &mut withdraw => {}
+                        () = frontend_shutdown.cancelled() => {}
+                        () = stop_requested.cancelled() => {}
+                    }
+                    break true;
                 }
                 // D-PXY-05 (SRD PXY-08): a model update reaches Stargate at once.
                 () = notified(model_updates.as_deref()) => {
@@ -1046,17 +1080,21 @@ async fn run_tunnel(task: TunnelTask) {
             );
             // The accounting changes during the drain: every stream reads it fresh from now on.
             load.uncache();
-            let report = role.report_replica_draining(options.draining_report_timeout);
-            tokio::pin!(report);
-            tokio::select! {
-                () = &mut run => return,
-                () = tunnel_shutdown.cancelled() => {}
-                answered = &mut report => {
-                    if !answered {
-                        tracing::warn!(
-                            timeout_ms = options.draining_report_timeout.as_millis() as u64,
-                            "not every Stargate replica answered the draining report in time"
-                        );
+            // D-PRL-02 (SRD PRL-02, DSC-07): a role that withdrew on its own (a `pool withdrawn`
+            // refusal) just before the shutdown announces nothing: there is no report to wait for.
+            if !matches!(role.phase(), RolePhase::Withdrawn { .. }) {
+                let report = role.report_replica_draining(options.draining_report_timeout);
+                tokio::pin!(report);
+                tokio::select! {
+                    () = &mut run => return,
+                    () = tunnel_shutdown.cancelled() => {}
+                    answered = &mut report => {
+                        if !answered {
+                            tracing::warn!(
+                                timeout_ms = options.draining_report_timeout.as_millis() as u64,
+                                "not every Stargate replica answered the draining report in time"
+                            );
+                        }
                     }
                 }
             }

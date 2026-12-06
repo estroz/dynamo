@@ -91,12 +91,14 @@
 //!
 //! Rejoining (D-PRL-02): `withdraw` carries the declaration's `generation`, and Stargate refuses
 //! older generations of a withdrawn pool. The frontend keeps reading the file after a withdraw:
-//! when it comes back with a strictly higher `generation` (the declaration was recreated), the
-//! pool is announced again and the tunnels are dialed again, without a restart, and `/health`
+//! when it comes back with a higher `generation` (strictly higher; after withdrawing a
+//! declaration without one, any generation), the declaration was recreated: the pool is
+//! announced again in full and the tunnels are dialed again, without a restart, and `/health`
 //! stays ready throughout (the first-join gate applies only to a new process). With the same, a
-//! lower or no `generation`, or after withdrawing a declaration without one, the pool stays
-//! withdrawn (logged once per change of the file) until a higher generation arrives or the
-//! process restarts.
+//! lower or no `generation`, the pool stays withdrawn (logged once per change of the file) until
+//! a higher generation arrives or the process restarts. A replica also withdraws when Stargate
+//! refuses its announcement with `pool withdrawn` (a sibling replica read the deletion first);
+//! it then closes its tunnels and follows the same rule.
 //!
 //! Design note (D-PRL-06): the SDD leaves the file format open; JSON is used because both proxies
 //! already link `serde_json` and a Helm value renders to it with `toJson`.
