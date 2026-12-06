@@ -1490,15 +1490,15 @@ async fn a_higher_generation_rejoins_after_a_withdraw() {
 }
 
 // D-PRL-02 (SRD PRL-02, DSC-07): a declaration that comes back with the same, a lower or no
-// generation, or after a withdrawal of a declaration without one, leaves the pool withdrawn:
-// nothing is dialed, and the frontend stays ready for direct clients.
+// generation leaves the pool withdrawn: nothing is dialed, and the frontend stays ready for
+// direct clients.
 #[tokio::test]
 async fn a_generation_not_above_the_withdrawn_one_stays_withdrawn() {
     for (withdrawn_generation, recreated) in [
         (Some(GENERATION), Some(GENERATION)),
         (Some(GENERATION), Some(GENERATION - 1)),
         (Some(GENERATION), None),
-        (None, Some(GENERATION)),
+        (None, None),
     ] {
         let env = withdrawn(withdrawn_generation).await;
         std::fs::write(&env.path, pool_json_of(recreated)).unwrap();
@@ -1575,4 +1575,125 @@ async fn shutdown_during_the_withdraw_handshake_is_not_held() {
         "the shutdown waited {:?} for the withdraw's answer",
         started.elapsed()
     );
+}
+
+/// The update that follows a hello: the full state, with a share of the echo model.
+fn has_full_state(control: &ControlPeer) -> bool {
+    control.updates().iter().any(|update| {
+        update.models.len() == 1
+            && update.models[0].model == ECHO_MODEL
+            && update.models[0].stats.is_some()
+    })
+}
+
+// D-PRL-02 (SRD PRL-02, DSC-07), D-PXY-05 (SRD PXY-08): a Stargate replica that holds the pool's
+// tombstone refuses the announcement with `pool withdrawn`: the pool is withdrawn without being
+// announced again, the tunnel closes and is not redialed (no loop), and the frontend stays ready
+// for direct clients. The declaration recreated at N+1 rejoins and announces in full.
+#[tokio::test]
+async fn a_pool_withdrawn_refusal_withdraws_until_a_higher_generation() {
+    let frontend = frontend();
+    let stargate = TestStargate::start();
+    let shutdown = CancellationToken::new();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("pool.json");
+    let json = pool_json_of(Some(GENERATION));
+    std::fs::write(&path, &json).unwrap();
+    let tunnel = start_tunnel(
+        &frontend.service,
+        stargate.target(),
+        stargate.client_config(),
+        PoolDeclaration::parse(&json, BackendKind::Dynamo)
+            .unwrap()
+            .declaration,
+        Some(path.clone()),
+        L2StartOptions {
+            declaration_poll: Duration::from_millis(50),
+            withdraw_timeout: Duration::from_millis(500),
+            ..options(&shutdown)
+        },
+    )
+    .unwrap();
+    let connection = stargate.accept().await;
+    let control = ControlPeer::accept_held(&connection).await;
+    control.refuse_hellos(Some(&format!("pool withdrawn at generation {GENERATION}")));
+    control.release();
+
+    within(connection.closed()).await;
+    assert!(
+        matches!(
+            tunnel.role().phase(),
+            dynamo_pool_link::control::RolePhase::Withdrawn {
+                generation: Some(GENERATION),
+                ..
+            }
+        ),
+        "{:?}",
+        tunnel.role().phase()
+    );
+    let mut status = tunnel.replica_status().unwrap();
+    within(status.wait_for(|status| *status == ReplicaStatus::Stopped))
+        .await
+        .unwrap();
+    // Not redialed, and announced once only; the refusing stream sends no `withdraw`.
+    let dialed = tokio::time::timeout(Duration::from_millis(500), stargate.endpoint.accept()).await;
+    assert!(
+        dialed.is_err(),
+        "the frontend dialed again after the refusal"
+    );
+    assert_eq!(control.hellos().len(), 1, "{:?}", control.frames());
+    assert!(
+        !control
+            .frames()
+            .iter()
+            .any(|frame| matches!(frame, ControlFrame::Withdraw(_)))
+    );
+    assert_eq!(get(&frontend, "/health").await.0, 200);
+
+    // Recreated at N+1: dialed again, announced at N+1 and followed by the full state.
+    std::fs::write(&path, pool_json_of(Some(GENERATION + 1))).unwrap();
+    let connection = stargate.accept().await;
+    let control = ControlPeer::accept(&connection).await;
+    wait_member(&tunnel).await;
+    control
+        .wait_for("the full state", |_| has_full_state(&control))
+        .await;
+    assert_eq!(
+        control.hellos()[0].declaration_generation,
+        Some(GENERATION + 1)
+    );
+    assert_eq!(
+        tunnel.role().phase(),
+        dynamo_pool_link::control::RolePhase::Serving
+    );
+    assert_eq!(get(&frontend, "/health").await.0, 200);
+    tunnel.stop().await;
+}
+
+// D-PRL-02 (SRD PRL-02, DSC-07): after withdrawing a declaration without a generation, a
+// declaration still without one stays withdrawn; the first one with a generation (any is higher
+// than none) rejoins and announces in full.
+#[tokio::test]
+async fn a_generationless_withdrawal_waits_for_a_generation() {
+    let env = withdrawn(None).await;
+    std::fs::write(&env.path, pool_json_of(None)).unwrap();
+    let dialed =
+        tokio::time::timeout(Duration::from_millis(500), env.stargate.endpoint.accept()).await;
+    assert!(dialed.is_err(), "dialed again without a generation");
+    assert_eq!(env.tunnel.role().withdrawn_generation(), None);
+    assert!(matches!(
+        env.tunnel.role().phase(),
+        dynamo_pool_link::control::RolePhase::Withdrawn { .. }
+    ));
+
+    std::fs::write(&env.path, pool_json_of(Some(GENERATION))).unwrap();
+    let connection = env.stargate.accept().await;
+    let control = ControlPeer::accept(&connection).await;
+    wait_member(&env.tunnel).await;
+    control
+        .wait_for("the full state", |_| has_full_state(&control))
+        .await;
+    assert_eq!(control.hellos()[0].declaration_generation, Some(GENERATION));
+    assert_eq!(get(&env.frontend, "/health").await.0, 200);
+    env.tunnel.stop().await;
 }
