@@ -21,7 +21,6 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tokio::time::Instant;
@@ -29,7 +28,7 @@ use tracing::{debug, info, warn};
 
 use crate::auth::refresh_time;
 use crate::client::{BackoffConfig, ControlContext, jittered_delay, random_unit};
-use crate::control::role::{Counters, MemberState, RolePhase, Shared};
+use crate::control::role::{Counters, MemberState, RolePhase, Shared, is_higher_generation};
 use crate::state::PoolShare;
 use crate::wire::ProtocolError;
 use crate::wire::control::{
@@ -84,6 +83,21 @@ fn is_permanent_refusal(reason: &str) -> bool {
 /// prefix of Stargate's refusals of an announcement of a withdrawn pool (`pool withdrawn at
 /// generation N`, `pool withdrawn without a generation after this replica started`).
 const POOL_WITHDRAWN: &str = "pool withdrawn";
+
+// D-PRL-02 (SRD PRL-02, DSC-07): the tombstone's generation, as Stargate's refusal names it.
+/// The generation in a refusal `pool withdrawn at generation N` (nvcf `routing_state/pool_view.rs`
+/// `FenceRefusal`): the tombstone's, which can be above the refused announcement's. `None` for
+/// any other text, a number that does not fit, or 0 (no generation).
+fn tombstone_generation(reason: &str) -> Option<u64> {
+    let rest = reason.strip_prefix("pool withdrawn at generation ")?;
+    let digits = rest
+        .find(|c: char| !c.is_ascii_digit())
+        .map_or(rest, |end| &rest[..end]);
+    digits
+        .parse::<u64>()
+        .ok()
+        .filter(|generation| *generation > 0)
+}
 
 /// Rejections logged at `warn` per stream before the log thins out to one in this many.
 const REJECTION_LOG_FIRST: u64 = 5;
@@ -330,6 +344,8 @@ struct Session {
     /// The last `poolHello` sent, revision zeroed, to skip re-sending an identical one.
     last_hello: Option<PoolHello>,
     last_hello_revision: u64,
+    /// The declaration generation of the last `poolHello` sent on this stream.
+    announced_generation: Option<u64>,
     /// Stargate counts this replica a member: a hello was accepted and no "not a member" came
     /// since.
     member: bool,
@@ -387,6 +403,7 @@ impl Session {
             accepted: BTreeSet::new(),
             last_hello: None,
             last_hello_revision: 0,
+            announced_generation: None,
             member: false,
             state: MemberState::Joining,
             refusal: None,
@@ -406,14 +423,6 @@ impl Session {
 
     fn phase(&self) -> RolePhase {
         self.shared.phase.borrow().clone()
-    }
-
-    /// The phase, and whether its withdrawal was learned from Stargate (nothing to send), read
-    /// together.
-    fn phase_and_learned(&self) -> (RolePhase, bool) {
-        let phase = self.shared.phase.borrow();
-        let learned = self.shared.withdrawal_learned.load(Ordering::Relaxed);
-        (phase.clone(), learned)
     }
 
     fn set_state(&mut self, state: MemberState) {
@@ -630,16 +639,27 @@ impl Session {
             return Ok(());
         }
         self.last_hello = Some(hello.clone());
+        let generation = hello.declaration_generation;
+        // D-PRL-02 (SRD PRL-02, DSC-07): a recreated declaration. A sibling's `withdraw` may have
+        // dropped this replica with the old generation, and Stargate then admits this hello as
+        // from a new member, which holds no state yet, with the same ack as a re-announcement:
+        // the full state follows.
+        let publish = if is_higher_generation(generation, self.announced_generation) {
+            Publish::Full
+        } else {
+            publish
+        };
         let revision = self.shared.next_revision();
         hello.revision = revision;
         let models = declaration.model_names();
         let sent = Sent::Hello {
             models: models.clone(),
-            generation: hello.declaration_generation,
+            generation,
         };
         self.write(ControlFrame::PoolHello(hello), sent).await?;
         Counters::bump(&self.shared.counters.hellos);
         self.last_hello_revision = revision;
+        self.announced_generation = generation;
         if !self.member {
             self.set_state(MemberState::Joining);
         }
@@ -713,7 +733,7 @@ impl Session {
     }
 
     fn on_phase(&mut self) {
-        let (phase, learned) = self.phase_and_learned();
+        let phase = self.phase();
         if !matches!(phase, RolePhase::Withdrawn { .. }) {
             // D-PRL-02 (SRD PRL-02, DSC-07): the withdrawal ended before this stream's `withdraw`
             // found a free slot in the ack window. It is superseded: sent now, it would drop the
@@ -740,19 +760,6 @@ impl Session {
                 } else {
                     want(&mut self.wants.state, Publish::Full);
                 }
-            }
-            // D-PRL-02 (SRD PRL-02, DSC-07): learned from Stargate's refusal: Stargate knows, so
-            // nothing is sent; the stream goes quiet as after its own `withdraw`.
-            RolePhase::Withdrawn { reason, .. } if learned => {
-                self.wants.withdraw = None;
-                if !self.went_away {
-                    self.quiet = true;
-                    self.withdrawn = true;
-                    self.member = false;
-                    self.set_state(MemberState::NotMember { reason });
-                }
-                self.shared
-                    .update_session(self.id, |report| report.withdraw_reported = true);
             }
             // D-PRL-02 (SRD PRL-02, DSC-07): the declaration was deleted.
             RolePhase::Withdrawn { reason, generation } => {
@@ -965,24 +972,34 @@ impl Session {
         self.hello_retry_at = Some(Instant::now() + delay);
     }
 
-    // D-PRL-02 (SRD PRL-02, DSC-07): Stargate holds the pool's tombstone: a sibling replica read
-    // the deletion first.
+    // D-PRL-02 (SRD PRL-02, DSC-07): this Stargate replica holds the pool's tombstone: a sibling
+    // replica read the deletion first.
     /// Stargate refused the `poolHello` announcing `generation` with `pool withdrawn`. The role
-    /// withdraws as if it had sent `withdraw` itself, without sending one: every stream goes
-    /// quiet ([`Self::on_phase`]), the embedder sees [`RolePhase::Withdrawn`] and closes its
-    /// tunnels, and only a declaration with a higher generation rejoins. When the declaration has
-    /// a higher generation already, the refusal is of an older announcement: the new one goes
-    /// out instead.
-    fn on_pool_withdrawn(&mut self, generation: Option<u64>, reason: String) {
+    /// withdraws at the tombstone's generation (named in the refusal; else the refused
+    /// announcement's): this stream goes quiet and sends nothing (its Stargate replica knows),
+    /// the other streams send `withdraw` at that generation ([`Self::on_phase`]) so Stargate
+    /// replicas without the tombstone get it, the embedder sees [`RolePhase::Withdrawn`] and
+    /// closes its tunnels, and only a declaration with a higher generation rejoins. When the
+    /// declaration is newer than the tombstone already, the refusal is of an older announcement:
+    /// the new one goes out instead.
+    fn on_pool_withdrawn(&mut self, announced: Option<u64>, reason: String) {
+        let generation = tombstone_generation(&reason).or(announced);
         if self.shared.learn_withdrawal(&reason, generation) {
             warn!(
                 stargate_id = %self.stargate,
                 reason,
                 generation = ?generation,
                 "Stargate refuses this pool's announcement: the pool was withdrawn; withdrawing it \
-                 here too until a declaration with a higher generation arrives"
+                 on every stream until a declaration with a higher generation arrives"
             );
-            self.on_phase();
+            // Quiet before this stream sees the phase change, so it sends no `withdraw`.
+            self.quiet = true;
+            self.withdrawn = true;
+            self.member = false;
+            self.wants = Wants::default();
+            self.set_state(MemberState::NotMember { reason });
+            self.shared
+                .update_session(self.id, |report| report.withdraw_reported = true);
             return;
         }
         if matches!(self.phase(), RolePhase::Withdrawn { .. }) {
@@ -1176,6 +1193,42 @@ mod tests {
             "not a member: send poolHello first",
         ] {
             assert!(!is_permanent_refusal(transient), "{transient}");
+        }
+    }
+
+    // D-PRL-02 (SRD PRL-02, DSC-07): the tombstone's generation, from Stargate's refusal text;
+    // anything unexpected is no generation, never a panic.
+    #[test]
+    fn the_tombstone_generation_is_read_from_the_refusal() {
+        for (reason, generation) in [
+            ("pool withdrawn at generation 7", Some(7)),
+            (
+                "pool withdrawn at generation 1796083200000",
+                Some(1_796_083_200_000),
+            ),
+            (
+                "pool withdrawn at generation 18446744073709551615",
+                Some(u64::MAX),
+            ),
+            ("pool withdrawn at generation 12 (tombstone held)", Some(12)),
+            ("pool withdrawn at generation 12; retry later", Some(12)),
+            ("pool withdrawn at generation 0", None),
+            ("pool withdrawn at generation 18446744073709551616", None),
+            ("pool withdrawn at generation ", None),
+            ("pool withdrawn at generation", None),
+            ("pool withdrawn at generation -3", None),
+            ("pool withdrawn at generation x7", None),
+            ("pool withdrawn at generation +7", None),
+            ("pool withdrawn at generation \u{0661}\u{0662}", None),
+            (
+                "pool withdrawn without a generation after this replica started",
+                None,
+            ),
+            ("pool withdrawn", None),
+            ("POOL WITHDRAWN AT GENERATION 7", None),
+            ("", None),
+        ] {
+            assert_eq!(tombstone_generation(reason), generation, "{reason:?}");
         }
     }
 }

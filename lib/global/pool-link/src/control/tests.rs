@@ -2081,9 +2081,9 @@ async fn answers_from_before_a_rejoin_do_not_count() {
 }
 
 // D-PRL-02 (SRD PRL-02, DSC-07): a sibling replica withdrew the pool first, and Stargate refuses
-// this replica's announcement with `pool withdrawn`. The role withdraws as if it had sent
-// `withdraw` itself, without sending one: nothing more is announced, the embedder sees
-// `Withdrawn` at the announced generation, and only a higher generation rejoins.
+// this replica's announcement with `pool withdrawn`. The role withdraws at the tombstone's
+// generation: nothing more is announced, the refusing stream sends no `withdraw` (its Stargate
+// replica knows), the embedder sees `Withdrawn`, and only a higher generation rejoins.
 #[tokio::test]
 async fn a_hello_refused_as_withdrawn_withdraws_the_role() {
     const REFUSED: &str = "pool withdrawn at generation 5";
@@ -2172,6 +2172,165 @@ async fn a_hello_refused_as_withdrawn_withdraws_the_role() {
         role.status() == member_of(STARGATE_ID, MemberState::Member)
     })
     .await;
+
+    shutdown.cancel();
+    within(serving).await.unwrap();
+}
+
+// D-PRL-02 (SRD PRL-02, DSC-07): one Stargate replica refuses the announcement with `pool
+// withdrawn` at a generation above the announced one (it holds the tombstone); the role withdraws
+// at the tombstone's generation and sends `withdraw` at it on its other streams, so a Stargate
+// replica without the tombstone (restarted, or new) gets it. The refusing stream sends nothing.
+#[tokio::test]
+async fn a_withdrawn_refusal_sends_withdraw_on_the_other_streams() {
+    const REFUSED: &str = "pool withdrawn at generation 7";
+    const OTHER: &str = "stargate-us-east-1";
+    let harness = harness_with(Echo, declaration_at(Some(5)), |builder| builder);
+    let (mut refusing, shutdown, serving) = open(&harness, ack_with_heartbeat(60_000)).await;
+    opening(&mut refusing).await;
+    let other_ack = HandshakeAck {
+        stargate_id: Some(OTHER.to_owned()),
+        ..ack_with_heartbeat(60_000)
+    };
+    let (mut other, other_shutdown, other_serving) = open(&harness, other_ack).await;
+    opening(&mut other).await;
+    let role = harness.role.clone();
+    wait_until("membership of both", move || {
+        let status = role.status();
+        status.len() == 2 && status.values().all(|state| *state == MemberState::Member)
+    })
+    .await;
+
+    // The first Stargate replica holds the tombstone; this replica announces again there.
+    refusing
+        .state()
+        .hello_refusals
+        .push_back(REFUSED.to_owned());
+    refusing.lose_membership();
+    harness.load.set(MODEL_A, 3, 3);
+    harness.role.load_changed();
+    let refused = loop {
+        let received = refusing.frame().await;
+        if matches!(received.frame, ControlFrame::PoolHello(_)) && received.rejected.is_some() {
+            break received;
+        }
+    };
+    assert_eq!(hello(&refused).declaration_generation, Some(5));
+    assert_eq!(refused.rejected.as_deref(), Some(REFUSED));
+    let withdraw = loop {
+        let received = other.frame().await;
+        match received.frame {
+            ControlFrame::Withdraw(withdraw) => break withdraw,
+            ControlFrame::PoolHello(_) | ControlFrame::StateUpdate(_) => {}
+            frame => panic!("unexpected {frame:?}"),
+        }
+    };
+    assert_eq!(withdraw.declaration_generation, Some(7), "the tombstone's");
+    assert_eq!(
+        harness.role.phase(),
+        RolePhase::Withdrawn {
+            reason: REFUSED.to_owned(),
+            generation: Some(7),
+        }
+    );
+    assert!(!other.state().member);
+    let role = harness.role.clone();
+    wait_until("both streams withdrawn", move || {
+        role.status()
+            == BTreeMap::from([
+                (
+                    STARGATE_ID.to_owned(),
+                    MemberState::NotMember {
+                        reason: REFUSED.to_owned(),
+                    },
+                ),
+                (
+                    OTHER.to_owned(),
+                    MemberState::NotMember {
+                        reason: "pool withdrawn".to_owned(),
+                    },
+                ),
+            ])
+    })
+    .await;
+    for received in refusing.collect_for(Duration::from_millis(300)).await {
+        assert!(
+            matches!(received.frame, ControlFrame::StateUpdate(_)),
+            "only updates sent before the refusal was handled: {received:?}"
+        );
+    }
+    assert_eq!(harness.role.stats().withdraws, 1);
+
+    // Up to the tombstone's generation stays withdrawn; above it rejoins on both streams.
+    harness
+        .role
+        .set_declaration(declaration_at(Some(7)))
+        .unwrap();
+    assert_eq!(harness.role.withdrawn_generation(), Some(7));
+    harness
+        .role
+        .set_declaration(declaration_at(Some(8)))
+        .unwrap();
+    assert_eq!(harness.role.phase(), RolePhase::Serving);
+    for acceptor in [&mut refusing, &mut other] {
+        let (again, full) = opening(acceptor).await;
+        assert_eq!(hello(&again).declaration_generation, Some(8));
+        assert_eq!(again.rejected, None);
+        assert_eq!(models(&full), [MODEL_A, MODEL_B]);
+    }
+
+    other_shutdown.cancel();
+    within(other_serving).await.unwrap();
+    shutdown.cancel();
+    within(serving).await.unwrap();
+}
+
+// D-PRL-02 (SRD PRL-02, DSC-07): a hello that raises the declaration generation is followed by
+// the full state. A sibling's `withdraw` may have dropped this replica with the old generation;
+// Stargate then admits the new announcement as from a new member, which holds no state, with the
+// same ack as a re-announcement. A change at the same generation still sends only what changed.
+#[tokio::test]
+async fn a_raised_generation_is_followed_by_the_full_state() {
+    let harness = harness_with(Echo, declaration_at(Some(5)), |builder| builder);
+    let (mut acceptor, shutdown, serving) = open(&harness, ack_with_heartbeat(60_000)).await;
+    opening(&mut acceptor).await;
+
+    // A sibling's withdraw at 5 ended this replica's membership; the recreated declaration
+    // reaches this replica before anything tells it so.
+    acceptor.lose_membership();
+    harness
+        .role
+        .set_declaration(declaration_at(Some(6)))
+        .unwrap();
+    let (again, full) = opening(&mut acceptor).await;
+    assert_eq!(hello(&again).declaration_generation, Some(6));
+    assert_eq!(again.rejected, None, "admitted as a new member");
+    assert_eq!(
+        models(&full),
+        [MODEL_A, MODEL_B],
+        "every model, though none changed"
+    );
+    {
+        let state = acceptor.state();
+        assert!(state.member);
+        assert_eq!(
+            state.shares.keys().map(String::as_str).collect::<Vec<_>>(),
+            [MODEL_A, MODEL_B]
+        );
+    }
+
+    let mut reweighted = declaration_at(Some(6));
+    reweighted.weight = Some(30);
+    harness.role.set_declaration(reweighted).unwrap();
+    let reannounced = acceptor.frame().await;
+    assert_eq!(hello(&reannounced).weight, Some(30));
+    assert!(
+        acceptor
+            .collect_for(Duration::from_millis(300))
+            .await
+            .is_empty(),
+        "no state: nothing changed"
+    );
 
     shutdown.cancel();
     within(serving).await.unwrap();
@@ -2282,11 +2441,11 @@ async fn a_draining_replica_rejoins_draining() {
     }
 }
 
-// D-PRL-02 (SRD PRL-02, DSC-07): without a generation a withdrawal lasts until the process
-// restarts, as before: the withdraw carries none, and no declaration, with or without a
-// generation, announces the pool again.
+// D-PRL-02 (SRD PRL-02, DSC-07): a withdrawal without a generation (the withdraw carries none)
+// lasts, for declarations without one, until the process restarts, as Stargate's incarnation fence
+// has it; a declaration with any generation counts as higher than none and rejoins.
 #[tokio::test]
-async fn without_a_generation_a_withdrawal_lasts_until_restart() {
+async fn a_withdrawal_without_a_generation_ends_with_any_generation() {
     let harness = harness();
     let (mut acceptor, shutdown, serving) = open(&harness, ack_with_heartbeat(60_000)).await;
     let (first, _) = opening(&mut acceptor).await;
@@ -2294,11 +2453,11 @@ async fn without_a_generation_a_withdrawal_lasts_until_restart() {
     let withdraw = withdraw_and_read(&harness, &mut acceptor).await;
     assert_eq!(withdraw.declaration_generation, None);
     assert_eq!(harness.role.withdrawn_generation(), None);
+    let mut phases = harness.role.phase_watch();
 
-    let mut changed = declaration_at(Some(1));
+    let mut changed = declaration_at(None);
     changed.weight = Some(10);
     harness.role.set_declaration(changed.clone()).unwrap();
-    harness.role.set_declaration(declaration_at(None)).unwrap();
     assert!(matches!(
         harness.role.phase(),
         RolePhase::Withdrawn {
@@ -2313,11 +2472,7 @@ async fn without_a_generation_a_withdrawal_lasts_until_restart() {
             .is_empty(),
         "nothing announced"
     );
-    assert_eq!(
-        harness.role.declaration(),
-        declaration_at(None),
-        "stored, not announced"
-    );
+    assert_eq!(harness.role.declaration(), changed, "stored, not announced");
 
     // A connection made while withdrawn announces nothing: its control stream sends no byte,
     // so Stargate never even sees it.
@@ -2336,6 +2491,17 @@ async fn without_a_generation_a_withdrawal_lasts_until_restart() {
     );
     second_shutdown.cancel();
     within(second_serving).await.unwrap();
+
+    // The declaration comes back from the automation, with a generation: it rejoins.
+    harness
+        .role
+        .set_declaration(declaration_at(Some(1)))
+        .unwrap();
+    assert_eq!(within(phases.changed()).await, RolePhase::Serving);
+    let (again, full) = opening(&mut acceptor).await;
+    assert_eq!(hello(&again).declaration_generation, Some(1));
+    assert_eq!(again.rejected, None);
+    assert_eq!(models(&full), [MODEL_A, MODEL_B]);
 
     shutdown.cancel();
     within(serving).await.unwrap();

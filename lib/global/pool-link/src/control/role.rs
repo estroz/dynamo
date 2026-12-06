@@ -125,8 +125,9 @@ impl RelayTiming {
 // declaration generation.
 /// Where the relay role is in its life. A replica that drains does not return to serving. A
 /// withdrawn pool is announced again only when a declaration with a higher generation arrives
-/// ([`RelayRole::set_declaration`]), back to serving, or to draining if the replica drains;
-/// without generations it stays withdrawn until the process restarts.
+/// ([`RelayRole::set_declaration`]; any generation is higher than none), back to serving, or to
+/// draining if the replica drains; without generations on either side it stays withdrawn until
+/// the process restarts.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RolePhase {
     /// Announcing the pool and publishing state.
@@ -136,17 +137,20 @@ pub enum RolePhase {
     ReplicaDraining,
     /// The pool's declaration was deleted, and nothing more is announced until a declaration
     /// with a generation above `generation` arrives. Either this replica read the deletion and
-    /// sent `withdraw` ([`RelayRole::withdraw`]), or Stargate refused its announcement with
-    /// `pool withdrawn` (a sibling replica withdrew the pool first, and Stargate holds its
-    /// tombstone): the role withdraws as if it had sent `withdraw` itself, without sending one.
-    /// The embedder handles both alike: it closes its tunnels.
+    /// sent `withdraw` on every stream ([`RelayRole::withdraw`]), or a Stargate replica refused
+    /// its announcement with `pool withdrawn` (a sibling replica withdrew the pool first, and
+    /// that Stargate replica holds its tombstone): the role then withdraws at the tombstone's
+    /// generation and sends `withdraw` at it on its other streams, so Stargate replicas without
+    /// the tombstone (restarted or new ones) get it too. The embedder handles both alike: it
+    /// closes its tunnels.
     Withdrawn {
         /// The reason sent in `withdraw`, or Stargate's refusal (`pool withdrawn at generation
         /// N`, or `pool withdrawn without a generation after this replica started`).
         reason: String,
-        /// Generation of the withdrawn declaration (D-PRL-02): the one sent in `withdraw`, or the
-        /// one the refused `poolHello` announced. `None` when it had none, and then only a
-        /// restart ends the withdrawal.
+        /// Generation of the withdrawn declaration (D-PRL-02): the one sent in `withdraw`, or
+        /// the tombstone's from Stargate's refusal (the refused `poolHello`'s when the refusal
+        /// names none). `None` when it had none: then a declaration with any generation rejoins,
+        /// and without one only a restart ends the withdrawal.
         generation: Option<u64>,
     },
 }
@@ -274,10 +278,6 @@ pub(crate) struct Shared {
     /// lock: a withdrawn role that rejoins returns to [`RolePhase::ReplicaDraining`], not to
     /// serving, when this replica was draining.
     replica_draining: AtomicBool,
-    /// The current withdrawal was learned from Stargate's refusal ([`Shared::learn_withdrawal`]),
-    /// not sent: no stream sends `withdraw` for it. Written only under the `phase` lock, so a
-    /// reader holding a borrow of `phase` sees the value that goes with it.
-    pub(crate) withdrawal_learned: AtomicBool,
     pub(crate) sessions: watch::Sender<BTreeMap<u64, SessionReport>>,
     /// Member state per Stargate ID, with the session that set it last.
     pub(crate) status: watch::Sender<BTreeMap<String, (u64, MemberState)>>,
@@ -285,26 +285,32 @@ pub(crate) struct Shared {
     pub(crate) counters: Counters,
 }
 
+// D-PRL-02 (SRD PRL-02, DSC-07): the order of declaration generations, as Stargate's fence has it.
+/// Whether a declaration at generation `new` is newer than one at `than`: a higher generation,
+/// or any generation where `than` has none.
+pub(crate) fn is_higher_generation(new: Option<u64>, than: Option<u64>) -> bool {
+    match (new, than) {
+        (Some(new), Some(than)) => new > than,
+        (Some(_), None) => true,
+        (None, _) => false,
+    }
+}
+
 impl Shared {
-    // D-PRL-02 (SRD PRL-02, DSC-07): Stargate holds the pool's tombstone.
-    /// Stargate refused a `poolHello` announcing `generation` with `pool withdrawn`: a sibling
-    /// replica withdrew the pool. The role withdraws as if it had sent `withdraw` itself, without
-    /// sending one (Stargate knows). Returns whether it did: not when the role is withdrawn
-    /// already, nor when the declaration has a higher generation by now, or has one while the
-    /// refused announcement had none (its `poolHello` follows, and Stargate admits it).
+    // D-PRL-02 (SRD PRL-02, DSC-07): a Stargate replica holds the pool's tombstone.
+    /// A Stargate replica refused an announcement with `pool withdrawn`: a sibling replica
+    /// withdrew the pool, at `generation` (the tombstone's). The role withdraws at it: every
+    /// other stream sends `withdraw` at that generation, as after [`RelayRole::withdraw`].
+    /// Returns whether it did: not when the role is withdrawn already, nor when the declaration
+    /// is newer than the tombstone by now (its `poolHello` follows, and Stargate admits it).
     pub(crate) fn learn_withdrawal(&self, reason: &str, generation: Option<u64>) -> bool {
         self.phase.send_if_modified(|phase| {
             if matches!(phase, RolePhase::Withdrawn { .. }) {
                 return false;
             }
-            // A refused announcement without a generation is older than a declaration with one.
-            let current = self.declaration.borrow().generation;
-            if let Some(current) = current
-                && generation.is_none_or(|refused| current > refused)
-            {
+            if is_higher_generation(self.declaration.borrow().generation, generation) {
                 return false;
             }
-            self.withdrawal_learned.store(true, Ordering::Relaxed);
             *phase = RolePhase::Withdrawn {
                 reason: reason.to_owned(),
                 generation,
@@ -469,7 +475,6 @@ impl RelayRoleBuilder {
                 revision: AtomicU64::new(0),
                 phase: watch::Sender::new(RolePhase::Serving),
                 replica_draining: AtomicBool::new(false),
-                withdrawal_learned: AtomicBool::new(false),
                 sessions: watch::Sender::new(BTreeMap::new()),
                 status: watch::Sender::new(BTreeMap::new()),
                 next_session: AtomicU64::new(0),
@@ -512,17 +517,19 @@ impl RelayRole {
     // D-PRL-02 (SRD PRL-02, DSC-07): a higher generation ends a withdrawal.
     /// Replaces the declaration (for example when the mounted declaration file changed). Every
     /// control stream sends `poolHello` again if anything differs, then the state of models it
-    /// had not published yet. Fails, keeping the old declaration, when the new one is invalid.
+    /// had not published yet, or of every model when the hello raised the declaration
+    /// generation (Stargate may have dropped this replica with the old generation and admitted
+    /// it again as a new member, D-PRL-02). Fails, keeping the old declaration, when the new one
+    /// is invalid.
     ///
-    /// After [`Self::withdraw`], the declaration is stored but not announced, except when its
-    /// generation is higher than the withdrawn one ([`RolePhase::Withdrawn`]): the declaration
-    /// was recreated (D-PRL-02), so the role returns to [`RolePhase::Serving`] (to
-    /// [`RolePhase::ReplicaDraining`] if this replica reported draining before) and every open
-    /// control stream announces the pool again with a full `poolHello` and full state. A
-    /// declaration with an equal or lower generation, or without one, or a withdrawal of a
-    /// declaration that had none, leaves the role withdrawn (Stargate would refuse such an
-    /// announcement anyway: it holds a tombstone for the withdrawn generation, or fences by
-    /// incarnation).
+    /// After a withdrawal ([`RolePhase::Withdrawn`]), the declaration is stored but not
+    /// announced, except when its generation is higher than the withdrawn one, where any
+    /// generation is higher than none: the declaration was recreated (D-PRL-02), so the role
+    /// returns to [`RolePhase::Serving`] (to [`RolePhase::ReplicaDraining`] if this replica
+    /// reported draining before) and every open control stream announces the pool again with a
+    /// full `poolHello` and full state. A declaration with an equal or lower generation, or
+    /// without one, leaves the role withdrawn (Stargate would refuse such an announcement anyway:
+    /// it holds a tombstone for the withdrawn generation, or fences by incarnation).
     ///
     /// What the embedder does on a rejoin: if it closed its tunnels after the withdraw (as
     /// [`Self::withdraw`] advises), it dials them again (a new `TunnelSet::run` or replica
@@ -547,12 +554,9 @@ impl RelayRole {
         // drains does not return to serving.
         self.shared.phase.send_if_modified(|phase| match phase {
             RolePhase::Withdrawn {
-                generation: Some(withdrawn),
+                generation: withdrawn,
                 ..
-            } if generation.is_some_and(|generation| generation > *withdrawn) => {
-                self.shared
-                    .withdrawal_learned
-                    .store(false, Ordering::Relaxed);
+            } if is_higher_generation(generation, *withdrawn) => {
                 *phase = if self.shared.replica_draining.load(Ordering::Relaxed) {
                     RolePhase::ReplicaDraining
                 } else {
@@ -592,8 +596,8 @@ impl RelayRole {
     // D-PRL-02 (SRD PRL-02, DSC-07): what a recreated declaration must exceed.
     /// While the role is withdrawn, the generation of the withdrawn declaration: a declaration
     /// with a higher one rejoins ([`Self::set_declaration`]). `None` when the role is not
-    /// withdrawn, or withdrew a declaration without a generation (then only a restart ends the
-    /// withdrawal).
+    /// withdrawn, or withdrew a declaration without a generation (then a declaration with any
+    /// generation rejoins; without one, only a restart ends the withdrawal).
     pub fn withdrawn_generation(&self) -> Option<u64> {
         match &*self.shared.phase.borrow() {
             RolePhase::Withdrawn { generation, .. } => *generation,
@@ -673,9 +677,9 @@ impl RelayRole {
     /// closes a stream that announces nothing. Keep watching the declaration file to rejoin when
     /// it is recreated.
     ///
-    /// If the role withdrew already because Stargate refused its announcement with
-    /// `pool withdrawn` ([`RolePhase::Withdrawn`]), nothing is sent (Stargate knows), and this
-    /// returns `true` once every stream has gone quiet.
+    /// If the role withdrew already because a Stargate replica refused its announcement with
+    /// `pool withdrawn` ([`RolePhase::Withdrawn`]), its other streams sent `withdraw` at the
+    /// tombstone's generation then: this call sends nothing more, and waits for those answers.
     pub async fn withdraw(&self, reason: impl Into<String>, timeout: Duration) -> bool {
         let reason = reason.into();
         let generation = self.shared.declaration.borrow().generation;
@@ -683,9 +687,6 @@ impl RelayRole {
             if matches!(phase, RolePhase::Withdrawn { .. }) {
                 return false;
             }
-            self.shared
-                .withdrawal_learned
-                .store(false, Ordering::Relaxed);
             *phase = RolePhase::Withdrawn { reason, generation };
             true
         });

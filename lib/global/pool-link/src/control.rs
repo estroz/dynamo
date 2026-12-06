@@ -23,10 +23,16 @@
 //!   the automation, D-DEP-03; see [`PoolDeclaration::generation`]) is sent in every `poolHello`
 //!   and in `withdraw`, so Stargate can refuse a sibling replica's late announcement of a
 //!   withdrawn declaration; a declaration with a higher generation ends the withdrawal
-//!   ([`RelayRole::set_declaration`]) and every stream announces the pool again, without a
-//!   restart. Without a generation, a withdrawal lasts until the process restarts. A replica
-//!   whose announcement Stargate refuses with `pool withdrawn` (a sibling replica withdrew the
-//!   pool first) withdraws as if it had sent `withdraw` itself, without sending one.
+//!   ([`RelayRole::set_declaration`]; any generation is higher than none, as in Stargate's fence)
+//!   and every stream announces the pool again, followed by the full state, without a restart.
+//!   Without generations on either side, a withdrawal lasts until the process restarts. A hello
+//!   that raises the declaration generation on a stream is always followed by the full state:
+//!   Stargate may have dropped the replica with the old generation and admitted it again as a
+//!   new member. A replica whose announcement a Stargate replica refuses with `pool withdrawn` (a
+//!   sibling replica withdrew the pool first, and that Stargate replica holds the tombstone)
+//!   withdraws at the tombstone's generation, named in the refusal: that stream sends nothing,
+//!   and every other stream sends `withdraw` at that generation, so Stargate replicas without the
+//!   tombstone (restarted or new ones) get it too.
 //! - SDD 3.6, D-PRL-03 (SRD PRL-03, PRL-06, PRL-10): a full `stateUpdate` after each
 //!   `poolHello`, then change-driven updates at most once per coalescing window (10 ms) with only
 //!   the models that changed, and an update at least every `heartbeatMs` (an empty one renews
@@ -108,9 +114,11 @@
 //!   a higher generation, `set_declaration` returns the role to `Serving` (to `ReplicaDraining`
 //!   if the replica reported draining; [`RelayRole::phase_watch`],
 //!   [`RelayRole::withdrawn_generation`]), and the embedder dials its tunnels again. The role
-//!   also withdraws on its own, when Stargate refuses its announcement with `pool withdrawn`:
-//!   watch [`RelayRole::phase_watch`] and handle that [`RolePhase::Withdrawn`] as after
-//!   `withdraw` (shut the tunnels down, keep reading the declaration file).
+//!   also withdraws on its own, when a Stargate replica refuses its announcement with
+//!   `pool withdrawn`: watch [`RelayRole::phase_watch`] and handle that [`RolePhase::Withdrawn`]
+//!   as a deletion. `withdraw(reason, timeout)` then sends nothing more and waits for the answers
+//!   to the `withdraw` frames the role sent on its other streams; then shut the tunnels down, and
+//!   keep reading the declaration file.
 //!
 //! # Design notes
 //!
@@ -125,15 +133,19 @@
 //!   those connections after its hello timeout (one lease after a withdraw). The embedder is
 //!   expected to shut its tunnels down, and to dial them again on a rejoin. A rejoin within the
 //!   lease on still-open streams announces on them at once. A declaration whose generation is
-//!   not higher, or that has none, is stored and announced only after a restart: Stargate would
-//!   refuse it (its tombstone for the withdrawn generation, or the incarnation fence).
+//!   not higher (any generation is higher than none), or that has none, is stored and announced
+//!   only after a restart: Stargate would refuse it (its tombstone for the withdrawn generation,
+//!   or the incarnation fence).
 //! - Design note (D-PRL-02): a `pool withdrawn` refusal withdraws the whole role, not only the
-//!   stream that got it, and sends no `withdraw` (Stargate holds the tombstone already): a
-//!   sibling replica that has not read the deletion yet stops announcing and dialing at once,
-//!   instead of being closed and redialing every lease. Stargate replicas that hold no tombstone
-//!   lose this replica when the embedder closes its tunnels, or at the lease. A refusal of an
-//!   announcement older than the declaration (recreated meanwhile) is superseded: the new
-//!   generation is announced.
+//!   stream that got it: a sibling replica that has not read the deletion yet stops announcing
+//!   and dialing at once, instead of being closed and redialing every lease. Tombstones live in
+//!   each Stargate replica's memory, so the role sends `withdraw` at the tombstone's generation on
+//!   its other streams, which covers restarted and new Stargate replicas; the refusing stream
+//!   sends nothing. The generation is the one Stargate's refusal names (`pool withdrawn at
+//!   generation N`), else the refused announcement's (`pool withdrawn without a generation after
+//!   this replica started`). A refusal of an announcement older than the declaration (recreated
+//!   meanwhile, beyond the tombstone's generation) is superseded: the new generation is
+//!   announced, in full.
 //! - Design note (D-SEC-03): `tokenRefresh` is sent only when the provider returns a token that
 //!   expires later than the one the stream presented; a token without a known expiry is never
 //!   refreshed in band (projected service-account tokens always carry `exp`).
