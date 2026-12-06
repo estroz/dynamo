@@ -2507,6 +2507,194 @@ async fn a_withdrawal_without_a_generation_ends_with_any_generation() {
     within(serving).await.unwrap();
 }
 
+// D-PRL-02 (SRD PRL-02, DSC-07): `would_rejoin` answers what `set_declaration` then does: only a
+// withdrawn role rejoins, for a strictly higher generation, or any generation after a withdrawal
+// without one.
+#[tokio::test]
+async fn would_rejoin_answers_as_set_declaration_acts() {
+    let role = RelayRole::builder(
+        declaration_at(Some(5)),
+        Arc::new(TestLoad::default()),
+        ConnectedStargates::new(),
+    )
+    .build()
+    .unwrap();
+    assert!(!role.would_rejoin(Some(6)), "not withdrawn");
+    assert!(!role.would_rejoin(None), "not withdrawn");
+
+    assert!(role.withdraw("gone", Duration::from_millis(10)).await);
+    for (generation, rejoins) in [
+        (None, false),
+        (Some(4), false),
+        (Some(5), false),
+        (Some(6), true),
+    ] {
+        assert_eq!(role.would_rejoin(generation), rejoins, "{generation:?}");
+    }
+    for stale in [None, Some(4), Some(5)] {
+        role.set_declaration(declaration_at(stale)).unwrap();
+        assert_eq!(role.withdrawn_generation(), Some(5), "{stale:?}");
+    }
+    role.set_declaration(declaration_at(Some(6))).unwrap();
+    assert_eq!(role.phase(), RolePhase::Serving);
+    assert!(!role.would_rejoin(Some(7)), "serving again");
+
+    // A withdrawal without a generation: any generation is higher than none.
+    role.set_declaration(declaration_at(None)).unwrap();
+    assert!(role.withdraw("gone again", Duration::from_millis(10)).await);
+    assert_eq!(role.withdrawn_generation(), None);
+    assert!(!role.would_rejoin(None));
+    assert!(role.would_rejoin(Some(1)));
+    role.set_declaration(declaration_at(None)).unwrap();
+    assert!(matches!(role.phase(), RolePhase::Withdrawn { .. }));
+    role.set_declaration(declaration_at(Some(1))).unwrap();
+    assert_eq!(role.phase(), RolePhase::Serving);
+}
+
+/// Two streams of `harness`'s role: the first to [`STARGATE_ID`], the other to
+/// `stargate-us-east-1`, both members.
+struct TwoStreams {
+    refusing: Acceptor,
+    other: Acceptor,
+    ends: Vec<(CancellationToken, tokio::task::JoinHandle<ConnectionEnd>)>,
+}
+
+impl TwoStreams {
+    async fn open<H: TunnelHandler>(harness: &Harness<H>) -> Self {
+        let (mut refusing, shutdown, serving) = open(harness, ack_with_heartbeat(60_000)).await;
+        opening(&mut refusing).await;
+        let other_ack = HandshakeAck {
+            stargate_id: Some("stargate-us-east-1".to_owned()),
+            ..ack_with_heartbeat(60_000)
+        };
+        let (mut other, other_shutdown, other_serving) = open(harness, other_ack).await;
+        opening(&mut other).await;
+        let role = harness.role.clone();
+        wait_until("membership of both", move || {
+            let status = role.status();
+            status.len() == 2 && status.values().all(|state| *state == MemberState::Member)
+        })
+        .await;
+        Self {
+            refusing,
+            other,
+            ends: vec![(shutdown, serving), (other_shutdown, other_serving)],
+        }
+    }
+
+    /// The first stream's Stargate replica refuses the next announcement with `reason`; waits
+    /// until the role took it in (it withdrew on its own).
+    async fn refuse<H: TunnelHandler>(&mut self, harness: &Harness<H>, reason: &str) {
+        let mut phases = harness.role.phase_watch();
+        self.refusing
+            .state()
+            .hello_refusals
+            .push_back(reason.to_owned());
+        self.refusing.lose_membership();
+        harness.load.set(MODEL_A, 3, 3);
+        harness.role.load_changed();
+        assert!(matches!(
+            within(phases.changed()).await,
+            RolePhase::Withdrawn { .. }
+        ));
+    }
+
+    async fn close(self) {
+        for (shutdown, serving) in self.ends {
+            shutdown.cancel();
+            within(serving).await.unwrap();
+        }
+    }
+}
+
+// D-PRL-02 (SRD PRL-02, DSC-07): after a `pool withdrawn` refusal, `await_withdrawn` waits for the
+// answers to the `withdraw` the role sent on its other streams, and sends nothing itself; it
+// returns at once when the role is not withdrawn.
+#[tokio::test]
+async fn await_withdrawn_waits_for_the_answers_without_sending() {
+    let harness = harness_with(Echo, declaration_at(Some(5)), |builder| builder);
+    let mut streams = TwoStreams::open(&harness).await;
+    assert_eq!(
+        harness.role.await_withdrawn(Duration::from_secs(5)).await,
+        WithdrawnWait::NotWithdrawn
+    );
+
+    // The other Stargate replica holds its answers: its `withdraw` waits.
+    streams.other.stall(Duration::from_secs(2));
+    streams
+        .refuse(&harness, "pool withdrawn at generation 5")
+        .await;
+    assert_eq!(
+        harness
+            .role
+            .await_withdrawn(Duration::from_millis(100))
+            .await,
+        WithdrawnWait::TimedOut
+    );
+    assert!(
+        streams.other.state().member,
+        "the withdraw is not answered yet"
+    );
+    assert_eq!(
+        harness.role.await_withdrawn(Duration::from_secs(5)).await,
+        WithdrawnWait::Answered
+    );
+    assert!(!streams.other.state().member, "answered: withdrawn there");
+    assert_eq!(harness.role.stats().withdraws, 1, "the fanned-out one only");
+    assert!(
+        matches!(harness.role.phase(), RolePhase::Withdrawn { .. }),
+        "{:?}",
+        harness.role.phase()
+    );
+    streams.close().await;
+}
+
+// D-PRL-02 (SRD PRL-02, DSC-07): a declaration with a higher generation that ends the withdrawal
+// during the wait ends `await_withdrawn` at once (`NotWithdrawn`: keep the tunnels), and nothing
+// is withdrawn for the new declaration, as `withdraw` would have done.
+#[tokio::test]
+async fn await_withdrawn_returns_when_the_role_rejoins() {
+    let harness = harness_with(Echo, declaration_at(Some(5)), |builder| builder);
+    let mut streams = TwoStreams::open(&harness).await;
+    let answered = streams.other.state().answered;
+    streams.other.stall(Duration::from_secs(3));
+    streams
+        .refuse(&harness, "pool withdrawn at generation 5")
+        .await;
+
+    let waiting = tokio::spawn({
+        let role = harness.role.clone();
+        async move { role.await_withdrawn(Duration::from_secs(10)).await }
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    harness
+        .role
+        .set_declaration(declaration_at(Some(6)))
+        .unwrap();
+    assert_eq!(within(waiting).await.unwrap(), WithdrawnWait::NotWithdrawn);
+    assert_eq!(
+        streams.other.state().answered,
+        answered,
+        "returned before the withdraw was answered"
+    );
+    assert_eq!(harness.role.phase(), RolePhase::Serving);
+    assert_eq!(harness.role.stats().withdraws, 1, "nothing withdrawn at 6");
+
+    // Both streams announce the new generation once Stargate answers again.
+    for acceptor in [&mut streams.refusing, &mut streams.other] {
+        loop {
+            let received = acceptor.frame().await;
+            if let ControlFrame::PoolHello(hello) = &received.frame
+                && hello.declaration_generation == Some(6)
+            {
+                assert_eq!(received.rejected, None);
+                break;
+            }
+        }
+    }
+    streams.close().await;
+}
+
 // D-PXY-13 (SRD PXY-12, PRC-03): the lifecycle calls return at once without streams; building a
 // role and calling it spawns nothing.
 #[tokio::test]

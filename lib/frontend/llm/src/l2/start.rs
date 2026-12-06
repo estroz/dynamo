@@ -50,14 +50,18 @@
 //!   role to serving, and every stream announces in full) and the tunnels are dialed again (a new
 //!   run of the replica tunnel, or of the follower and the tunnel set, which waits up to
 //!   [`REJOIN_LIST_WAIT`] for the seed's fresh replica list before dialing, rather than the list
-//!   from before the withdraw); one with the same, a lower or no generation is stored for a
-//!   restart and the pool stays withdrawn, logged once per change of the file (a file the role
+//!   from before the withdraw); one with the same, a lower or no generation is not applied (the
+//!   task asks `RelayRole::would_rejoin` rather than copying the rule; a restart reads the file
+//!   anyway) and the pool stays withdrawn, logged once per change of the file (a file the role
 //!   refuses is logged with the reason). The role also withdraws on its own when a Stargate
 //!   replica refuses its announcement with `pool withdrawn` (a sibling replica read the deletion
 //!   first, and that Stargate replica holds the pool's tombstone; pool-link sends `withdraw` on
 //!   the other streams): the task sees it on `RelayRole::phase_watch` and handles it as a
 //!   deletion, closing the tunnels instead of letting them redial and go quiet every lease, so
-//!   nothing loops. A declaration mounted from a ConfigMap is
+//!   nothing loops. Its wait for Stargate's answers is `RelayRole::await_withdrawn`, which sends
+//!   nothing (`withdraw` would send a real pool-wide `withdraw` had the role rejoined meanwhile);
+//!   a declaration recreated during that wait rejoins on the open streams, and the tunnels stay.
+//!   A declaration mounted from a ConfigMap is
 //!   deleted by removing its key from the ConfigMap: the kubelet then removes the file. Deleting
 //!   the whole ConfigMap usually leaves the mounted file in place, so nothing is withdrawn and
 //!   the pool leaves Stargate only when its proxies stop, through the lease.
@@ -109,7 +113,7 @@ use dynamo_pool_link::client::{
 };
 use dynamo_pool_link::control::{
     DeclarationFileError, MemberState, PoolDeclaration, ReadDeclaration, RelayRole, RelayTiming,
-    RolePhase, read_declaration,
+    RolePhase, WithdrawnWait, read_declaration,
 };
 use dynamo_pool_link::discovery::{
     Discovery, DiscoveryConfig, DiscoveryStatus, ReplicaKey, TunnelSet, TunnelState,
@@ -921,6 +925,61 @@ fn apply_declaration(
     }
 }
 
+// D-PRL-02 (SRD PRL-02, DSC-07): while withdrawn, only a recreated declaration is applied.
+/// Handles a declaration read while the role is withdrawn; returns whether the role rejoined. A
+/// changed declaration that ends the withdrawal (`RelayRole::would_rejoin`: a higher generation,
+/// or any generation after a withdrawal without one) is announced (`RelayRole::set_declaration`
+/// returns the role to serving). Any other changed declaration is logged once per change of the
+/// file and not applied: the role keeps the withdrawn one, and a restart reads the file anyway.
+/// An invalid file is logged; a deleted one changes nothing (the pool is withdrawn already).
+fn apply_while_withdrawn(
+    event: DeclarationEvent,
+    watcher: &DeclarationWatcher,
+    role: &RelayRole,
+    declared: &DeclaredModels,
+    load: &FrontendLoadSource,
+) -> bool {
+    let DeclarationEvent::Changed(declaration) = event else {
+        apply_declaration(event, watcher, role, declared, load);
+        return false;
+    };
+    let offered = declaration.generation;
+    if !role.would_rejoin(offered) {
+        tracing::info!(
+            generation = ?offered,
+            withdrawn_generation = ?role.withdrawn_generation(),
+            "L2 pool declaration is back, but not with a higher generation than the withdrawn \
+             one; the pool stays withdrawn until a higher generation or a restart"
+        );
+        return false;
+    }
+    let applied = apply_declaration(
+        DeclarationEvent::Changed(declaration),
+        watcher,
+        role,
+        declared,
+        load,
+    );
+    if let Applied::Refused(reason) = applied {
+        tracing::warn!(
+            path = %watcher.path.display(),
+            generation = ?offered,
+            %reason,
+            "recreated L2 pool declaration refused; the pool stays withdrawn"
+        );
+        return false;
+    }
+    // `set_declaration` applies the same rule under the role's phase lock: the phase decides.
+    let rejoined = !matches!(role.phase(), RolePhase::Withdrawn { .. });
+    if rejoined {
+        tracing::info!(
+            generation = ?offered,
+            "L2 pool declaration recreated with a higher generation; rejoining Stargate"
+        );
+    }
+    rejoined
+}
+
 // D-PXY-06 (SRD PXY-09, MDL-08), D-PRL-02 (SRD PRL-02), D-PRL-03 (SRD PRL-03), D-PRL-06 (SRD
 // DSC-11), D-PXY-05 (SRD PXY-08): the tunnels, the role's triggers, the declaration watch and the
 // membership gate, in one task.
@@ -930,13 +989,22 @@ fn apply_declaration(
 /// dialing (or reading the discovery seed) it waits for the first model discovery sync
 /// ([`hold_for_initial_sync`]); a shutdown during that wait ends the task without dialing.
 ///
-/// When the declaration is deleted it withdraws the pool and closes the tunnels, then keeps
-/// reading the declaration file: a declaration with a higher generation than the withdrawn one
-/// ends the withdrawal (`RelayRole::set_declaration`), and the tunnels are dialed again, the
-/// readiness gate staying open (D-PRL-02, the embedder steps of pool-link's `control` docs). With
-/// discovery, the rejoin waits up to [`REJOIN_LIST_WAIT`] for the seed's fresh list. An equal,
-/// lower or missing generation leaves the pool withdrawn (logged once per change of the file).
-/// SIGTERM during the withdraw handshake ends the wait for Stargate's answer at once.
+/// When the declaration is deleted it withdraws the pool (`RelayRole::withdraw`) and closes the
+/// tunnels. When a Stargate replica refuses the announcement with `pool withdrawn`, the role
+/// withdraws on its own and sends `withdraw` on its other streams; the task sees
+/// [`RolePhase::Withdrawn`] on the phase watch, waits for those answers without sending
+/// (`RelayRole::await_withdrawn`), and closes the tunnels too, unless a declaration read during
+/// the wait ended the withdrawal ([`WithdrawnWait::NotWithdrawn`]: the tunnels stay and announce
+/// it). Either way the readiness gate opens (the frontend serves direct clients), and the task
+/// keeps reading the declaration file: a declaration that ends the withdrawal
+/// (`RelayRole::would_rejoin`: a higher generation than the withdrawn one, or any generation
+/// after a withdrawal without one) is applied (`RelayRole::set_declaration`), and the tunnels are
+/// dialed again, the readiness gate staying open (D-PRL-02, the embedder steps of pool-link's
+/// `control` docs). With discovery, the rejoin waits up to [`REJOIN_LIST_WAIT`] for the seed's
+/// fresh list. Any other declaration is not applied and leaves the pool withdrawn (logged once
+/// per change of the file). SIGTERM during either wait for Stargate's answers ends it at once;
+/// the task then stops while withdrawn, and sends no draining report, since a withdrawn role
+/// announces nothing (also when SIGTERM came just after the role withdrew on its own).
 async fn run_tunnel(task: TunnelTask) {
     let TunnelTask {
         links,
@@ -989,10 +1057,11 @@ async fn run_tunnel(task: TunnelTask) {
                     }
                 }
                 // D-PRL-02 (SRD PRL-02, DSC-07): a Stargate replica refused the pool as withdrawn
-                // (a sibling replica withdrew it first); the role withdrew on its own. Handled as
-                // a deletion: wait for the answers to the `withdraw` the role sent on its other
-                // streams (it sends nothing more), then close the tunnels and keep reading the
-                // declaration file.
+                // (a sibling replica withdrew it first); the role withdrew on its own and sent
+                // `withdraw` on its other streams. Handled as a deletion: wait for those answers
+                // (`RelayRole::await_withdrawn` sends nothing), then close the tunnels and keep
+                // reading the declaration file. A recreated declaration read during the wait
+                // rejoins on the open streams instead, and the tunnels stay.
                 now = phase.changed() => {
                     let RolePhase::Withdrawn { reason, generation } = now else { continue };
                     tracing::warn!(
@@ -1005,13 +1074,33 @@ async fn run_tunnel(task: TunnelTask) {
                     // D-PXY-05 (SRD PXY-08): as after a withdraw, the frontend is ready for its
                     // direct clients: there is no membership left to wait for.
                     joined.open();
-                    let withdraw = role.withdraw(reason, options.withdraw_timeout);
-                    tokio::pin!(withdraw);
-                    tokio::select! {
-                        () = &mut run => return,
-                        _ = &mut withdraw => {}
-                        () = frontend_shutdown.cancelled() => {}
-                        () = stop_requested.cancelled() => {}
+                    let wait = role.await_withdrawn(options.withdraw_timeout);
+                    tokio::pin!(wait);
+                    let waited = loop {
+                        tokio::select! {
+                            () = &mut run => return,
+                            waited = &mut wait => break Some(waited),
+                            () = frontend_shutdown.cancelled() => break None,
+                            () = stop_requested.cancelled() => break None,
+                            _ = declaration_poll.tick(),
+                                if watcher.is_some() && reading.is_none() =>
+                            {
+                                reading = watcher.as_ref().map(DeclarationWatcher::start_read);
+                            }
+                            read = read_done(&mut reading) => {
+                                reading = None;
+                                let Some(watcher) = watcher.as_mut() else { continue };
+                                let event = watcher.apply(read);
+                                // A recreated declaration ends the wait with `NotWithdrawn`.
+                                apply_while_withdrawn(event, watcher, &role, &declared, &load);
+                            }
+                        }
+                    };
+                    if waited == Some(WithdrawnWait::NotWithdrawn) {
+                        tracing::info!(
+                            "the L2 pool rejoined during the withdrawal; keeping the L2 tunnels"
+                        );
+                        continue;
                     }
                     break true;
                 }
@@ -1120,40 +1209,10 @@ async fn run_tunnel(task: TunnelTask) {
                     reading = None;
                     let Some(watcher) = watcher.as_mut() else { continue };
                     let event = watcher.apply(read);
-                    let changed = matches!(event, DeclarationEvent::Changed(_));
-                    let offered = match &event {
-                        DeclarationEvent::Changed(declaration) => declaration.generation,
-                        _ => None,
-                    };
-                    let applied = apply_declaration(event, watcher, &role, &declared, &load);
-                    if !changed {
-                        continue;
-                    }
-                    if let Applied::Refused(reason) = applied {
-                        tracing::warn!(
-                            path = %watcher.path.display(),
-                            generation = ?offered,
-                            %reason,
-                            "recreated L2 pool declaration refused; the pool stays withdrawn"
-                        );
-                        continue;
-                    }
-                    if !matches!(role.phase(), RolePhase::Withdrawn { .. }) {
-                        tracing::info!(
-                            generation = ?offered,
-                            "L2 pool declaration recreated with a higher generation; rejoining \
-                             Stargate"
-                        );
+                    // Once per change of the file: an unchanged file is not reported again.
+                    if apply_while_withdrawn(event, watcher, &role, &declared, &load) {
                         break true;
                     }
-                    // Once per change of the file: an unchanged file is not reported again.
-                    tracing::info!(
-                        generation = ?offered,
-                        withdrawn_generation = ?role.withdrawn_generation(),
-                        "L2 pool declaration is back, but not with a higher generation than the \
-                         withdrawn one; the pool stays withdrawn until a higher generation or a \
-                         restart"
-                    );
                 }
             }
         };

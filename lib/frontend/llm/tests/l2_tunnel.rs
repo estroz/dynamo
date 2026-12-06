@@ -1520,8 +1520,12 @@ async fn a_generation_not_above_the_withdrawn_one_stays_withdrawn() {
             env.tunnel.role().withdrawn_generation(),
             withdrawn_generation
         );
-        // The recreated declaration is stored for a restart.
-        assert_eq!(env.tunnel.role().declaration().generation, recreated);
+        // D-PRL-02 (SRD PRL-02, DSC-07): not applied (`RelayRole::would_rejoin` is false): the
+        // role keeps the withdrawn declaration, and a restart reads the file anyway.
+        assert_eq!(
+            env.tunnel.role().declaration().generation,
+            withdrawn_generation
+        );
         assert_eq!(get(&env.frontend, "/health").await.0, 200);
         env.tunnel.stop().await;
     }
