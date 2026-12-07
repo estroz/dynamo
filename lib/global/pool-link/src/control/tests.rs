@@ -2233,6 +2233,13 @@ async fn a_withdrawn_refusal_sends_withdraw_on_the_other_streams() {
             generation: Some(7),
         }
     );
+    assert_eq!(
+        harness.role.withdrawal(),
+        Some(Withdrawal {
+            cause: WithdrawalCause::Refused,
+            generation: Some(7),
+        })
+    );
     assert!(!other.state().member);
     let role = harness.role.clone();
     wait_until("both streams withdrawn", move || {
@@ -2253,6 +2260,10 @@ async fn a_withdrawn_refusal_sends_withdraw_on_the_other_streams() {
             ])
     })
     .await;
+    // D-DEP-12 (SRD MDL-15, OBS-11): both read as the bounded code `pool_withdrawn`.
+    for state in harness.role.status().values() {
+        assert_eq!(state.refusal_code(), Some(REFUSAL_POOL_WITHDRAWN));
+    }
     for received in refusing.collect_for(Duration::from_millis(300)).await {
         assert!(
             matches!(received.frame, ControlFrame::StateUpdate(_)),
@@ -2507,6 +2518,107 @@ async fn a_withdrawal_without_a_generation_ends_with_any_generation() {
     within(serving).await.unwrap();
 }
 
+/// A harness whose role has no declaration yet ([`RelayRole::builder_undeclared`]).
+fn undeclared_harness() -> Harness<Echo> {
+    let stargate = TestStargate::start();
+    let load = Arc::new(TestLoad::default());
+    load.set(MODEL_A, 3, 2);
+    load.set(MODEL_B, 0, 1);
+    let registry = ConnectedStargates::new();
+    let role = RelayRole::builder_undeclared(BackendKind::Dynamo, load.clone(), registry.clone())
+        .build()
+        .unwrap();
+    let client = TunnelClient::new(stargate.config(), Echo)
+        .unwrap()
+        .with_connected_stargates(registry.clone())
+        .with_control_hook(role.hook());
+    Harness {
+        stargate,
+        role,
+        load,
+        registry,
+        client,
+    }
+}
+
+// D-PRL-02 (SRD PRL-02, DSC-07), D-PRL-06 (SRD DSC-11): a role without a declaration starts
+// withdrawn and announces nothing, also on a stream opened meanwhile; its first declaration, with
+// or without a generation, joins on that stream; after that the usual rules apply.
+#[tokio::test]
+async fn an_undeclared_role_announces_nothing_until_its_first_declaration() {
+    let harness = undeclared_harness();
+    assert_eq!(
+        harness.role.phase(),
+        RolePhase::Withdrawn {
+            reason: NO_DECLARATION.to_owned(),
+            generation: None,
+        }
+    );
+    assert!(harness.role.declaration().models.is_empty());
+    assert_eq!(harness.role.withdrawn_generation(), None);
+    assert_eq!(
+        harness.role.withdrawal(),
+        Some(Withdrawal {
+            cause: WithdrawalCause::Undeclared,
+            generation: None,
+        })
+    );
+    assert!(harness.role.would_rejoin(None), "any declaration joins");
+    assert!(harness.role.would_rejoin(Some(3)));
+    assert_eq!(
+        harness.role.await_withdrawn(Duration::from_secs(5)).await,
+        WithdrawnWait::Answered,
+        "nothing to answer"
+    );
+
+    // A stream opened without a declaration sends nothing.
+    let (connection, peer, handshake) = connect(
+        &harness.stargate,
+        &harness.client,
+        ack_with_heartbeat(60_000),
+    )
+    .await;
+    let (shutdown, serving) = serve(connection);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), peer.connection.accept_bi())
+            .await
+            .is_err(),
+        "no control frame"
+    );
+
+    // An invalid declaration is refused and changes nothing.
+    assert!(
+        harness
+            .role
+            .set_declaration(PoolDeclaration::new(BackendKind::Dynamo, [""]))
+            .is_err()
+    );
+    assert!(
+        harness.role.would_rejoin(None),
+        "still without a declaration"
+    );
+
+    // The first declaration, without a generation: the stream announces it in full.
+    let mut phases = harness.role.phase_watch();
+    harness.role.set_declaration(declaration_at(None)).unwrap();
+    assert_eq!(within(phases.changed()).await, RolePhase::Serving);
+    let mut acceptor = Acceptor::accept(peer, handshake).await;
+    let (first, full) = opening(&mut acceptor).await;
+    assert_eq!(first.rejected, None);
+    assert_eq!(hello(&first).models.len(), 2);
+    assert_eq!(models(&full), [MODEL_A, MODEL_B]);
+    assert!(!harness.role.would_rejoin(None), "serving");
+    assert_eq!(harness.role.withdrawal(), None);
+
+    // Now withdrawn without a generation: only a declaration with one rejoins.
+    withdraw_and_read(&harness, &mut acceptor).await;
+    assert!(!harness.role.would_rejoin(None));
+    assert!(harness.role.would_rejoin(Some(1)));
+
+    shutdown.cancel();
+    within(serving).await.unwrap();
+}
+
 // D-PRL-02 (SRD PRL-02, DSC-07): `would_rejoin` answers what `set_declaration` then does: only a
 // withdrawn role rejoins, for a strictly higher generation, or any generation after a withdrawal
 // without one.
@@ -2521,8 +2633,16 @@ async fn would_rejoin_answers_as_set_declaration_acts() {
     .unwrap();
     assert!(!role.would_rejoin(Some(6)), "not withdrawn");
     assert!(!role.would_rejoin(None), "not withdrawn");
+    assert_eq!(role.withdrawal(), None);
 
     assert!(role.withdraw("gone", Duration::from_millis(10)).await);
+    assert_eq!(
+        role.withdrawal(),
+        Some(Withdrawal {
+            cause: WithdrawalCause::Deleted,
+            generation: Some(5),
+        })
+    );
     for (generation, rejoins) in [
         (None, false),
         (Some(4), false),
@@ -2538,11 +2658,19 @@ async fn would_rejoin_answers_as_set_declaration_acts() {
     role.set_declaration(declaration_at(Some(6))).unwrap();
     assert_eq!(role.phase(), RolePhase::Serving);
     assert!(!role.would_rejoin(Some(7)), "serving again");
+    assert_eq!(role.withdrawal(), None);
 
     // A withdrawal without a generation: any generation is higher than none.
     role.set_declaration(declaration_at(None)).unwrap();
     assert!(role.withdraw("gone again", Duration::from_millis(10)).await);
     assert_eq!(role.withdrawn_generation(), None);
+    assert_eq!(
+        role.withdrawal(),
+        Some(Withdrawal {
+            cause: WithdrawalCause::Deleted,
+            generation: None,
+        })
+    );
     assert!(!role.would_rejoin(None));
     assert!(role.would_rejoin(Some(1)));
     role.set_declaration(declaration_at(None)).unwrap();
