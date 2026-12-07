@@ -23,8 +23,31 @@ use tracing::{info, warn};
 use crate::client::{
     Backoff, ReplicaEnd, ReplicaStatus, ReplicaTarget, TunnelClient, TunnelHandler,
 };
-use crate::discovery::follow::ReplicaListWatch;
+use crate::control::{REFUSAL_NOT_AUTHORIZED, refusal_code};
+use crate::discovery::follow::{DiscoveryStatus, ReplicaListWatch};
 use crate::discovery::list::{Replica, ReplicaKey, ReplicaList, ReplicaState};
+
+/// The name the replica-list seed has in the control hook's status
+/// ([`crate::control::RelayRole::status`]) while it refuses the pool's credential
+/// ([`TunnelSet::run`]). Not a Stargate ID (those have no space), so it never takes a listed
+/// replica's entry.
+pub const SEED_STATUS_KEY: &str = "replica-list seed";
+
+// D-DEP-12 (SRD MDL-15, OBS-11), D-SEC-05 (SRD PSA-09): which seed failures refuse the pool.
+/// The seed's standing credential refusal after `status`, given the one before (`standing`): a
+/// reason the refusal codes read as `not_authorized` (`UNAUTHENTICATED`, `PERMISSION_DENIED`)
+/// stands until the seed answers again (`Live`); an outage or a reconnect changes nothing.
+fn seed_credential_refusal(status: &DiscoveryStatus, standing: Option<String>) -> Option<String> {
+    match status {
+        DiscoveryStatus::Unavailable { reason, .. } | DiscoveryStatus::Refused { reason, .. }
+            if refusal_code(reason) == REFUSAL_NOT_AUTHORIZED =>
+        {
+            Some(reason.clone())
+        }
+        DiscoveryStatus::Live { .. } => None,
+        _ => standing,
+    }
+}
 
 /// Default time a replica that sent `goAway` is not redialed while the list still shows it
 /// serving (see [`TunnelSet::with_go_away_hold`]).
@@ -267,9 +290,27 @@ impl<H: TunnelHandler> TunnelSet<H> {
     /// When a replica's tunnel ends for good, the control hook forgets it
     /// ([`crate::client::ControlStreamHook::forget`]), so the relay's status keeps no entry for a
     /// replica that is gone.
+    ///
+    /// A tunnel whose handshake Stargate refuses is reported to the control hook under the
+    /// replica's listed ID ([`crate::client::ReplicaTunnel::listed_as`]). So is the seed, under
+    /// [`SEED_STATUS_KEY`], while it refuses the pool's credential (`UNAUTHENTICATED` or
+    /// `PERMISSION_DENIED`, the refusal code `not_authorized`) and the replica list is empty:
+    /// with a token Stargate does not accept, the seed refuses first and no replica is ever
+    /// listed, so this is the only status that says why (D-DEP-12). Once any replica is listed,
+    /// the seed's entry goes, refusing or not: the listed replicas' own entries say what they make
+    /// of this replica, and the seed is no Stargate replica to be covered (an operator would
+    /// count it in coverage while the tunnels serve). The refusal itself stays on the follower's
+    /// status ([`crate::discovery::Discovery::status`]) and in its log. The entry also goes when
+    /// the seed answers again, or when the set stops; a seed outage neither adds nor removes it.
     pub async fn run(&self, shutdown: CancellationToken) {
         let mut list = self.list.clone();
         list.mark_changed();
+        let mut seed = self.list.status();
+        seed.mark_changed();
+        let mut seed_open = true;
+        // The seed's standing credential refusal, and the one reported to the control hook.
+        let mut seed_refusal: Option<String> = None;
+        let mut seed_reported: Option<String> = None;
         let mut tunnels = Tunnels::default();
         let mut generation = 0u64;
         let mut list_open = true;
@@ -278,6 +319,7 @@ impl<H: TunnelHandler> TunnelSet<H> {
             if list_open {
                 current = list.borrow_and_update();
             }
+            self.report_seed(seed_refusal.as_deref(), &current, &mut seed_reported);
             let next_release = self.reconcile(&current, &mut tunnels, &mut generation, &shutdown);
             tokio::select! {
                 biased;
@@ -291,6 +333,14 @@ impl<H: TunnelHandler> TunnelSet<H> {
                         list_open = false;
                     }
                 }
+                changed = seed.changed(), if seed_open => {
+                    if changed.is_err() {
+                        seed_open = false;
+                    } else {
+                        let status = seed.borrow_and_update().clone();
+                        seed_refusal = seed_credential_refusal(&status, seed_refusal);
+                    }
+                }
                 () = sleep_until_or_pending(next_release) => {}
             }
         }
@@ -298,7 +348,36 @@ impl<H: TunnelHandler> TunnelSet<H> {
         while let Some((key, ended_generation, end)) = tunnels.join_next().await {
             self.on_end(&key, ended_generation, end, &ReplicaList::default(), true);
         }
+        self.report_seed(None, &ReplicaList::default(), &mut seed_reported);
         self.lock().clear();
+    }
+
+    // D-DEP-12 (SRD MDL-15, OBS-11), D-SEC-05 (SRD PSA-09): the seed's verdict on the pool's
+    // credential, in the relay's status only while it is the only verdict there is.
+    /// Brings the seed's entry in the control hook's status in line: reported, with `refusal`,
+    /// while the seed refuses the pool's credential and `list` is empty; otherwise forgotten.
+    /// `reported` is what the hook holds.
+    fn report_seed(
+        &self,
+        refusal: Option<&str>,
+        list: &ReplicaList,
+        reported: &mut Option<String>,
+    ) {
+        let Some(hook) = &self.client.control else {
+            return;
+        };
+        match refusal.filter(|_| list.is_empty()) {
+            Some(reason) if reported.as_deref() != Some(reason) => {
+                hook.refused(SEED_STATUS_KEY, reason);
+                *reported = Some(reason.to_owned());
+            }
+            Some(_) => {}
+            None => {
+                if reported.take().is_some() {
+                    hook.forget(SEED_STATUS_KEY);
+                }
+            }
+        }
     }
 
     /// Brings the tunnels in line with `list`; returns when the next `goAway` hold or restart
@@ -476,7 +555,7 @@ impl<H: TunnelHandler> TunnelSet<H> {
         let key = replica.key.clone();
         let this_generation = *generation;
         let stop = shutdown.child_token();
-        let tunnel = tunnel.stop_after_go_away();
+        let tunnel = tunnel.stop_after_go_away().listed_as(key.id.clone());
         let run_until = stop.clone();
         info!(
             replica = %key,

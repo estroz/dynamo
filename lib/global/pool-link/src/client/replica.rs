@@ -17,6 +17,9 @@
 //! - When [`ReplicaTunnel::run`] returns, the control hook forgets the replica
 //!   ([`crate::client::ControlStreamHook::forget`]): the relay's status keeps no entry for a
 //!   replica whose tunnel ended for good (D-PXY-05).
+//! - New (SDD 5, D-DEP-12; SRD MDL-15, OBS-11): a refused handshake is reported to the control
+//!   hook ([`crate::client::ControlStreamHook::refused`]), so a pool token Stargate does not
+//!   accept shows in the relay's status and the membership metrics, not only in the log.
 
 use std::collections::BTreeSet;
 use std::collections::hash_map::RandomState;
@@ -29,7 +32,8 @@ use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
 use crate::client::{
-    BackoffConfig, ConnectionEnd, ReplicaTarget, TunnelClient, TunnelHandler, TunnelSession,
+    BackoffConfig, ConnectionEnd, ReplicaTarget, TunnelClient, TunnelError, TunnelHandler,
+    TunnelSession,
 };
 
 /// Where a [`ReplicaTunnel`] stands, published on its status channel.
@@ -60,6 +64,8 @@ pub struct ReplicaTunnel<H> {
     target: ReplicaTarget,
     status: watch::Sender<ReplicaStatus>,
     stop_after_go_away: bool,
+    /// The Stargate ID the replica is listed under ([`Self::listed_as`]).
+    listed_as: Option<String>,
 }
 
 impl<H> std::fmt::Debug for ReplicaTunnel<H> {
@@ -83,6 +89,7 @@ impl<H: TunnelHandler> ReplicaTunnel<H> {
                 target,
                 status,
                 stop_after_go_away: false,
+                listed_as: None,
             },
             receiver,
         )
@@ -103,6 +110,16 @@ impl<H: TunnelHandler> ReplicaTunnel<H> {
         self
     }
 
+    // D-DEP-12 (SRD MDL-15, OBS-11): the name a refused handshake is reported under.
+    /// The Stargate ID this replica is listed under (the replica list's `stargateId`). A refused
+    /// handshake carries no Stargate ID, so the control hook learns the refusal under this name
+    /// ([`crate::client::ControlStreamHook::refused`]); without it, under the replica's server
+    /// name. `crate::discovery::TunnelSet` sets it for every listed replica.
+    pub fn listed_as(mut self, stargate_id: impl Into<String>) -> Self {
+        self.listed_as = Some(stargate_id.into());
+        self
+    }
+
     // D-PXY-01 (SRD PXY-01, RES-07): connect, serve, back off with jitter, repeat.
     /// Connects to the replica, serves its request streams, and reconnects whenever the
     /// connection fails or ends, until `shutdown` is cancelled. Returns after a graceful drain
@@ -118,11 +135,21 @@ impl<H: TunnelHandler> ReplicaTunnel<H> {
     /// resets the schedule. So a connection that Stargate keeps ending early (a refused
     /// announcement, a replica going away, an unresponsive control stream) is redialed at a
     /// growing interval, never in a fast loop.
+    ///
+    /// A handshake Stargate refuses (a NACK, for example `authentication failed` for a pool
+    /// token it does not accept) is reported to the control hook at once
+    /// ([`crate::client::ControlStreamHook::refused`], under [`Self::listed_as`] or the server
+    /// name), so the relay's status shows it within the attempt; it stands until a handshake is
+    /// accepted or the tunnel ends. A transient failure (dial, TLS, timeout, a connection lost
+    /// during the handshake) is not a refusal and changes no status.
     pub async fn run(self, shutdown: CancellationToken) -> ReplicaEnd {
         let config = self.client.config.clone();
         let mut backoff = Backoff::new(config.backoff.clone());
-        // Names the control hook knows this replica by, one per connection that served.
+        // Names the control hook knows this replica by, one per connection that served or
+        // handshake that was refused.
         let mut known_as = BTreeSet::new();
+        // The name a standing refusal was reported under.
+        let mut refused_as: Option<String> = None;
         let mut ended = ReplicaEnd::Shutdown;
         while !shutdown.is_cancelled() {
             let attempt = backoff.failures() + 1;
@@ -141,6 +168,12 @@ impl<H: TunnelHandler> ReplicaTunnel<H> {
                             protocol_version = session.protocol_version,
                             "tunnel to Stargate replica connected"
                         );
+                        // An accepted handshake ends a standing refusal; a control stream, if
+                        // any, reports from now on.
+                        if let (Some(hook), Some(name)) = (&self.client.control, refused_as.take())
+                        {
+                            hook.forget(&name);
+                        }
                         known_as.insert(
                             session
                                 .stargate_id
@@ -171,6 +204,20 @@ impl<H: TunnelHandler> ReplicaTunnel<H> {
                             ConnectionEnd::Drained(_) => "connection drained".to_owned(),
                             ConnectionEnd::Closed(error) => format!("connection closed: {error}"),
                         }
+                    }
+                    // D-DEP-12 (SRD MDL-15, OBS-11), D-SEC-05 (SRD PSA-09, PSA-10): Stargate
+                    // answered and refused: that is this replica's status with it, at once.
+                    Err(TunnelError::Rejected { reason }) => {
+                        let name = self
+                            .listed_as
+                            .clone()
+                            .unwrap_or_else(|| self.target.server_name.clone());
+                        if let Some(hook) = &self.client.control {
+                            hook.refused(&name, &reason);
+                        }
+                        known_as.insert(name.clone());
+                        refused_as = Some(name);
+                        TunnelError::Rejected { reason }.to_string()
                     }
                     Err(error) => error.to_string(),
                 },

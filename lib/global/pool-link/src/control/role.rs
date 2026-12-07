@@ -403,6 +403,31 @@ impl Shared {
         });
     }
 
+    // D-DEP-12 (SRD MDL-15, OBS-11): a refusal without a control stream, as a status.
+    /// Records that `stargate_id` refused this replica without a control stream (a handshake
+    /// NACK, or the replica-list seed's credential refusal): its entry becomes
+    /// `NotMember { reason }`. A control stream that is still running to that replica keeps its
+    /// entry. The entry's owner is a fresh ID that no session holds, so a later stream's entry
+    /// replaces it and [`Self::forget_status`] removes it.
+    pub(crate) fn refuse(&self, stargate_id: &str, reason: &str) {
+        let id = self.next_session.fetch_add(1, Ordering::Relaxed);
+        let sessions = self.sessions.borrow();
+        self.status.send_if_modified(|status| {
+            if let Some((owner, state)) = status.get(stargate_id) {
+                let unchanged =
+                    matches!(state, MemberState::NotMember { reason: was } if was == reason);
+                if sessions.contains_key(owner) || unchanged {
+                    return false;
+                }
+            }
+            let state = MemberState::NotMember {
+                reason: reason.to_owned(),
+            };
+            status.insert(stargate_id.to_owned(), (id, state));
+            true
+        });
+    }
+
     /// Updates `stargate_id`'s state only if session `id` still owns the entry (a newer session to
     /// the same Stargate replica may have taken it over); `None` removes it.
     pub(crate) fn end_status(&self, id: u64, stargate_id: &str, state: Option<MemberState>) {
@@ -803,6 +828,15 @@ impl RelayRole {
     /// opens or the tunnel to it ends for good (its `ReplicaTunnel::run` returns, for example
     /// when discovery drops the replica; [`ControlStreamHook::forget`]).
     ///
+    /// A Stargate replica that refuses the tunnel handshake itself (a NACK, for example
+    /// `authentication failed` for a pool token it does not accept) has an entry too,
+    /// `NotMember` with its reason, from the refused attempt until a handshake is accepted
+    /// ([`ControlStreamHook::refused`]; keyed by the replica's listed Stargate ID, else its server
+    /// name). With `crate::discovery::TunnelSet`, so has the replica-list seed while it refuses
+    /// the pool's credential and no replica is listed (`crate::discovery::SEED_STATUS_KEY`); once
+    /// a replica is listed, only Stargate replicas have entries. A transient failure (dial, TLS,
+    /// timeout, a seed outage) adds no entry.
+    ///
     /// Readiness rule (D-PXY-05): a replica that is a `Member` of no Stargate replica receives no
     /// requests, so a proxy reports itself unready (Kubernetes readiness) until at least one entry
     /// first becomes `Member`. The gate is sticky: after that, readiness follows the proxy's own
@@ -990,5 +1024,10 @@ impl ControlStreamHook for RelayRole {
     // D-PXY-05 (SRD PXY-08): a status entry lives no longer than the tunnel to its replica.
     fn forget(&self, stargate_id: &str) {
         self.shared.forget_status(stargate_id);
+    }
+
+    // D-DEP-12 (SRD MDL-15, OBS-11): a refused handshake (or seed) reads as a refusal at once.
+    fn refused(&self, stargate_id: &str, reason: &str) {
+        self.shared.refuse(stargate_id, reason);
     }
 }

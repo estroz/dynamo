@@ -350,6 +350,25 @@ impl FakeReplica {
 
     /// With `rules`, the control stream is answered under them; without, none is expected.
     fn start_with(id: &str, relay: Option<Rules>) -> Self {
+        let ack = HandshakeAck {
+            stargate_id: Some(id.to_owned()),
+            ..v2_ack()
+        };
+        Self::start_answering(id, relay, ack)
+    }
+
+    /// Refuses every tunnel handshake with `reason`, as Stargate does a pool token it does not
+    /// accept (`authentication failed`).
+    fn start_refusing(id: &str, reason: &str) -> Self {
+        let nack = HandshakeAck {
+            accepted: false,
+            reason: reason.to_owned(),
+            ..HandshakeAck::default()
+        };
+        Self::start_answering(id, None, nack)
+    }
+
+    fn start_answering(id: &str, relay: Option<Rules>, ack: HandshakeAck) -> Self {
         let stargate = TestStargate::start();
         let addr = stargate.addr();
         let connections = Arc::new(AtomicUsize::new(0));
@@ -357,10 +376,6 @@ impl FakeReplica {
         let peers = Arc::new(Mutex::new(Vec::new()));
         let acceptors = Arc::new(Mutex::new(Vec::new()));
         let endpoint = stargate.endpoint.clone();
-        let ack = HandshakeAck {
-            stargate_id: Some(id.to_owned()),
-            ..v2_ack()
-        };
         let accepting = tokio::spawn({
             let connections = connections.clone();
             let handshakes = handshakes.clone();
@@ -1332,6 +1347,118 @@ async fn relay_status_entries_go_with_their_replica() {
     seed.publish(environment(Vec::new(), &[]));
     wait_until("no entry left", || role.status().is_empty()).await;
     wait_until("its tunnel drained", || serving.open() == 0).await;
+    running.stop().await;
+}
+
+// D-DEP-12 (SRD MDL-15, OBS-11), D-SEC-05 (SRD PSA-09, PSA-10): refusals of the pool's
+// credential show in the relay's status, not only in the log. The seed refuses the token first
+// (`UNAUTHENTICATED`): no replica is listed, and the seed's own entry says why, as
+// `not_authorized`. Once it answers, the entry goes; a listed replica that refuses the tunnel
+// handshake (`authentication failed`) is `NotMember` under its listed ID, within the attempt,
+// beside the member; when it leaves the list, its entry goes too.
+#[tokio::test]
+async fn credential_refusals_of_the_seed_and_a_replica_are_statuses() {
+    const NACK: &str = "authentication failed";
+    let seed = TestSeed::start().await;
+    let refusing = FakeReplica::start_refusing("east/sg-0", NACK);
+    let serving = FakeReplica::start("east/sg-1", true);
+    seed.refuse([Status::unauthenticated(NACK)]);
+    let (role, client) = relay(&serving);
+    let mut config = discovery_config(&seed);
+    // Long enough for the seed's refusal to be seen under load.
+    config.backoff.initial = Duration::from_millis(500);
+    config.backoff.max = Duration::from_secs(1);
+    let discovery = Discovery::new(config).unwrap();
+    let tunnels = TunnelSet::new(client, discovery.subscribe());
+    let running = Running::start(discovery, tunnels);
+
+    let seed_refusal = member_of(
+        SEED_STATUS_KEY,
+        MemberState::NotMember {
+            reason: format!("the pool token was not accepted (Unauthenticated: {NACK})"),
+        },
+    );
+    wait_until("the seed's refusal", || role.status() == seed_refusal).await;
+    assert_eq!(
+        role.status()[SEED_STATUS_KEY].refusal_code(),
+        Some(crate::control::REFUSAL_NOT_AUTHORIZED)
+    );
+    assert_eq!(refusing.connections() + serving.connections(), 0);
+
+    // The seed answers: its entry goes, the replicas are dialed.
+    seed.publish(environment(
+        vec![
+            refusing.info("east", StargateReplicaState::Ready),
+            serving.info("east", StargateReplicaState::Ready),
+        ],
+        &[],
+    ));
+    let expected = {
+        let mut expected = member_of(
+            "east/sg-0",
+            MemberState::NotMember {
+                reason: NACK.to_owned(),
+            },
+        );
+        expected.insert("east/sg-1".to_owned(), MemberState::Member);
+        expected
+    };
+    wait_until("a refusal and a member", || role.status() == expected).await;
+    assert_eq!(
+        role.status()["east/sg-0"].refusal_code(),
+        Some(crate::control::REFUSAL_NOT_AUTHORIZED)
+    );
+
+    // The refusing replica leaves the list: its entry goes with its tunnel.
+    seed.publish(environment(
+        vec![serving.info("east", StargateReplicaState::Ready)],
+        &[],
+    ));
+    wait_until("only the member", || {
+        role.status() == member_of("east/sg-1", MemberState::Member)
+    })
+    .await;
+    running.stop().await;
+    assert!(role.status().is_empty());
+}
+
+// D-DEP-12 (SRD MDL-15, OBS-11), D-DSC-04 (SRD DSC-09, RES-03): a seed that refuses the pool's
+// token while a listed replica serves keeps the list and the tunnel; the refusal stays on the
+// follower's status, and the relay's status holds that replica only: the seed is no Stargate
+// replica, so it never counts in coverage while replicas are listed.
+#[tokio::test]
+async fn a_seed_refusal_is_no_relay_status_while_a_replica_is_listed() {
+    let seed = TestSeed::start().await;
+    let serving = FakeReplica::start("east/sg-0", true);
+    seed.publish(environment(
+        vec![serving.info("east", StargateReplicaState::Ready)],
+        &[],
+    ));
+    let (role, client) = relay(&serving);
+    let mut config = discovery_config(&seed);
+    config.backoff.initial = Duration::from_millis(500);
+    config.backoff.max = Duration::from_secs(1);
+    let discovery = Discovery::new(config).unwrap();
+    let tunnels = TunnelSet::new(client, discovery.subscribe());
+    let running = Running::start(discovery, tunnels);
+    let member = member_of("east/sg-0", MemberState::Member);
+    wait_until("membership", || role.status() == member).await;
+
+    seed.refuse((0..20).map(|_| Status::unauthenticated("authentication failed")));
+    seed.end_streams();
+    let check = &running;
+    let refused = |status: &DiscoveryStatus| {
+        matches!(status, DiscoveryStatus::Unavailable { reason, .. }
+            if reason.starts_with("the pool token was not accepted"))
+    };
+    wait_until("the seed's refusal on the follower", || {
+        refused(&check.discovery.status())
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(role.status(), member, "only the listed replica");
+    assert!(refused(&running.discovery.status()));
+    assert_eq!(running.ids(), ["east/sg-0"], "the list stays");
     running.stop().await;
 }
 

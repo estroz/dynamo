@@ -38,6 +38,11 @@
 //!   one.
 //! - SDD 3.3, D-SG-21 (SRD RES-08, DSC-03, SVC-03): after `goAway` a tunnel is not redialed by
 //!   itself; the list decides ([`TunnelState::GoneAway`]).
+//! - SDD 5, D-DEP-12 (SRD MDL-15, OBS-11): a listed replica that refuses its tunnel handshake
+//!   shows in the relay's status as `NotMember` with its reason (for example
+//!   `authentication failed`, refusal code `not_authorized`), and so does a seed that refuses the
+//!   pool's credential while no replica is listed ([`TunnelSet::run`], [`SEED_STATUS_KEY`]), not
+//!   only in the log.
 //! - SDD 3.5, D-PXY-13 (SRD PXY-12, PRC-03): building a [`Discovery`] or a [`TunnelSet`]
 //!   starts nothing; their tasks run only inside their `run`.
 //!
@@ -144,7 +149,7 @@ pub use follow::{
 pub use list::{
     Replica, ReplicaKey, ReplicaList, ReplicaState, SourceState, WATCH_STARGATES_VERSION,
 };
-pub use tunnels::{DEFAULT_GO_AWAY_HOLD, TunnelSet, TunnelState};
+pub use tunnels::{DEFAULT_GO_AWAY_HOLD, SEED_STATUS_KEY, TunnelSet, TunnelState};
 
 /// Why a [`Discovery`] could not be built.
 #[derive(Debug, thiserror::Error)]

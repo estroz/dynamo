@@ -7,7 +7,8 @@
 //!
 //! Follows pool-link's own seed (`discovery/tests.rs`): every stream sends the current list, then
 //! the list again whenever the test changes it; the seed can go down (open streams end and new
-//! ones are refused with `UNAVAILABLE`) and come back. It does not build lists, authenticate or
+//! ones are refused with `UNAVAILABLE`) and come back, or refuse the pool's token
+//! (`UNAUTHENTICATED`). It does not build lists, authenticate or
 //! send heartbeats.
 //!
 //! pool-link's stubs are generated for tonic and prost 0.14, while this crate links tonic and
@@ -134,6 +135,9 @@ struct SeedState {
     down: bool,
     /// How long a new stream waits before it answers.
     delay: std::time::Duration,
+    /// New streams are refused with `UNAUTHENTICATED`, as Stargate refuses a pool token it does
+    /// not accept.
+    refuse_token: bool,
 }
 
 #[derive(Clone)]
@@ -203,8 +207,19 @@ impl tonic::server::ServerStreamingService<WatchStargatesRequest> for WatchStarg
     fn call(&mut self, request: Request<WatchStargatesRequest>) -> Self::Future {
         let seed = self.0.clone();
         Box::pin(async move {
-            let delay = seed.state.lock().unwrap().delay;
+            let (delay, refuse_token) = {
+                let state = seed.state.lock().unwrap();
+                (state.delay, state.refuse_token)
+            };
             tokio::time::sleep(delay).await;
+            if refuse_token {
+                seed.state
+                    .lock()
+                    .unwrap()
+                    .requests
+                    .push(request.into_inner());
+                return Err(Status::unauthenticated("authentication failed"));
+            }
             seed.watch(request.into_inner())
                 .map(Response::new)
                 .ok_or_else(|| Status::unavailable("the test seed is down"))
@@ -386,6 +401,15 @@ impl TestSeed {
     pub fn set_down(&self, down: bool) {
         self.seed.state.lock().unwrap().down = down;
         if down {
+            self.seed.epoch.send_modify(|epoch| *epoch += 1);
+        }
+    }
+
+    /// Refuses every new stream with `UNAUTHENTICATED` (`authentication failed`, Stargate's
+    /// answer to a pool token it does not accept), ending the open ones, or stops refusing.
+    pub fn set_refusing_token(&self, refuse: bool) {
+        self.seed.state.lock().unwrap().refuse_token = refuse;
+        if refuse {
             self.seed.epoch.send_modify(|epoch| *epoch += 1);
         }
     }

@@ -95,6 +95,12 @@
 //!   also hold the HTTP listener's drain, through its inflight tracking. An idle frontend's
 //!   listener drains at once and the entrypoint then calls [`L2Tunnel::stop`], which waits for
 //!   that same sequence and never cuts the report short.
+//! - SDD 5, D-DEP-12 (SRD MDL-15, OBS-11): every refusal in the relay role's status (a refused
+//!   announcement, a refused tunnel handshake such as `authentication failed` for a pool token
+//!   Stargate does not accept, or a discovery seed that refuses the token) is logged when it
+//!   first appears and once per change of reason, at `warn` for a configuration refusal, never
+//!   once per retry (`RefusalLog`); the membership metric shows it with its refusal code
+//!   (`super::metrics`).
 //! - SDD 3.5, D-PXY-13 (SRD PXY-12, PRC-03): nothing is opened, spawned, bound or registered
 //!   unless L2 is configured.
 //!
@@ -117,8 +123,9 @@ use dynamo_pool_link::client::{
     ConnectedStargates, ReplicaStatus, ReplicaTarget, TunnelClient, TunnelClientConfig,
 };
 use dynamo_pool_link::control::{
-    DeclarationFileError, MemberState, PoolDeclaration, ReadDeclaration, RelayRole, RelayTiming,
-    RolePhase, WithdrawnWait, read_declaration,
+    DeclarationFileError, MemberState, PoolDeclaration, REFUSAL_OTHER, REFUSAL_POOL_WITHDRAWN,
+    ReadDeclaration, RelayRole, RelayTiming, RolePhase, WithdrawnWait, read_declaration,
+    refusal_code,
 };
 use dynamo_pool_link::discovery::{
     Discovery, DiscoveryConfig, DiscoveryStatus, ReplicaKey, TunnelSet, TunnelState,
@@ -390,6 +397,63 @@ fn is_member(role: &RelayRole) -> bool {
 
 fn any_member(status: &BTreeMap<String, MemberState>) -> bool {
     status.values().any(|state| *state == MemberState::Member)
+}
+
+// D-DEP-12 (SRD MDL-15, OBS-11): each refusal is logged on its first appearance, once per change
+// of reason, never once per retry.
+/// The refusal reason last logged for each Stargate replica (a [`RelayRole::status`] key: a
+/// Stargate ID, a server name, or pool-link's `discovery::SEED_STATUS_KEY`).
+#[derive(Debug, Default)]
+struct RefusalLog {
+    logged: BTreeMap<String, String>,
+}
+
+impl RefusalLog {
+    /// Logs every `NotMember` reason in `status` that differs from the one last logged for its
+    /// replica: at `warn` when it is a configuration refusal (any refusal code but `other` and
+    /// `pool_withdrawn`, for example `not_authorized` for a pool token Stargate does not accept),
+    /// else at `info`. The last reason is kept per replica through every state but `Member`
+    /// (`Joining` and `Unresponsive` included), so a refusal repeated on every retry or redial is
+    /// logged once: a refused handshake keeps its entry across attempts, and a refused
+    /// `poolHello` passes through `Joining` on each new control stream. A replica that became a
+    /// member, or is gone from the status, is forgotten, so a later refusal is logged again.
+    /// Returns the `(replica, reason)` pairs logged.
+    fn observe(&mut self, status: &BTreeMap<String, MemberState>) -> Vec<(String, String)> {
+        self.logged.retain(|stargate_id, _| {
+            status
+                .get(stargate_id)
+                .is_some_and(|state| *state != MemberState::Member)
+        });
+        let mut logged = Vec::new();
+        for (stargate_id, state) in status {
+            let MemberState::NotMember { reason } = state else {
+                continue;
+            };
+            if self.logged.get(stargate_id) == Some(reason) {
+                continue;
+            }
+            let code = refusal_code(reason);
+            if code == REFUSAL_OTHER || code == REFUSAL_POOL_WITHDRAWN {
+                tracing::info!(
+                    %stargate_id,
+                    %reason,
+                    refusal = code,
+                    "a Stargate replica does not count this L2 pool proxy a member"
+                );
+            } else {
+                tracing::warn!(
+                    %stargate_id,
+                    %reason,
+                    refusal = code,
+                    "a Stargate replica refuses this L2 pool proxy ({code}: {reason}); it routes \
+                     nothing here until the pool's configuration or identity is fixed"
+                );
+            }
+            self.logged.insert(stargate_id.clone(), reason.clone());
+            logged.push((stargate_id.clone(), reason.clone()));
+        }
+        logged
+    }
 }
 
 // D-PXY-05 (SRD PXY-08, MDL-02): readiness waits for the first membership only.
@@ -1067,6 +1131,7 @@ async fn run_tunnel(task: TunnelTask) {
     declaration_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let model_updates = options.model_updates.clone();
     let mut membership = role.status_watch();
+    let mut refusals = RefusalLog::default();
     let mut phase = role.phase_watch();
     let mut reading: Option<JoinHandle<DeclarationRead>> = None;
     // A rejoin dials the seed's fresh replica list, not the one from before the withdraw.
@@ -1098,6 +1163,7 @@ async fn run_tunnel(task: TunnelTask) {
                     }
                     // D-PXY-05 (SRD PXY-08, MDL-02): the first membership opens the readiness gate.
                     status = membership.changed() => {
+                        refusals.observe(&status);
                         if any_member(&status) {
                             joined.open();
                         }
@@ -1280,5 +1346,78 @@ async fn run_tunnel(task: TunnelTask) {
         load.refresh();
         fresh_list = true;
         serving = true;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn not_member(reason: &str) -> MemberState {
+        MemberState::NotMember {
+            reason: reason.to_owned(),
+        }
+    }
+
+    // D-DEP-12 (SRD MDL-15, OBS-11): a refusal is logged on its first appearance and on every
+    // change of reason, never again while it stands (through `Joining` on a redial too), and
+    // again after the replica was a member.
+    #[test]
+    fn refusals_are_logged_once_per_change_of_reason() {
+        let mut log = RefusalLog::default();
+        let logged = |pairs: &[(&str, &str)]| -> Vec<(String, String)> {
+            pairs
+                .iter()
+                .map(|(id, reason)| ((*id).to_owned(), (*reason).to_owned()))
+                .collect()
+        };
+        let mut status = BTreeMap::from([
+            ("sg-a".to_owned(), not_member("authentication failed")),
+            ("sg-b".to_owned(), MemberState::Joining),
+        ]);
+        assert_eq!(
+            log.observe(&status),
+            logged(&[("sg-a", "authentication failed")])
+        );
+        assert!(log.observe(&status).is_empty(), "not again on a retry");
+        // A redial passes through `Joining` and is refused alike: not again either.
+        status.insert("sg-a".to_owned(), MemberState::Joining);
+        assert!(log.observe(&status).is_empty());
+        status.insert("sg-a".to_owned(), MemberState::Unresponsive);
+        assert!(log.observe(&status).is_empty());
+        status.insert("sg-a".to_owned(), not_member("authentication failed"));
+        assert!(log.observe(&status).is_empty(), "not again after a redial");
+
+        status.insert("sg-b".to_owned(), not_member("Stargate is going away"));
+        assert_eq!(
+            log.observe(&status),
+            logged(&[("sg-b", "Stargate is going away")])
+        );
+        status.insert(
+            "sg-a".to_owned(),
+            not_member("identity lacks the publish right"),
+        );
+        assert_eq!(
+            log.observe(&status),
+            logged(&[("sg-a", "identity lacks the publish right")])
+        );
+
+        // A member again, then the same refusal: logged again.
+        status.insert("sg-a".to_owned(), MemberState::Member);
+        assert!(log.observe(&status).is_empty());
+        status.insert(
+            "sg-a".to_owned(),
+            not_member("identity lacks the publish right"),
+        );
+        assert_eq!(
+            log.observe(&status),
+            logged(&[("sg-a", "identity lacks the publish right")])
+        );
+        status.clear();
+        assert!(log.observe(&status).is_empty());
+        assert!(
+            log.logged.is_empty(),
+            "replicas that are gone are forgotten"
+        );
     }
 }

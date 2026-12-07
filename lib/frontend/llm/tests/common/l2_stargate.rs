@@ -138,6 +138,21 @@ pub async fn answer_handshake(connection: &quinn::Connection, stargate_id: &str)
     send.finish().unwrap();
 }
 
+/// Refuses the tunnel's handshake on `connection` with `reason`, as Stargate's acceptor does (a
+/// NACK, delivered before the connection may go).
+pub async fn refuse_handshake(connection: &quinn::Connection, reason: &str) {
+    let (mut send, mut recv) = within(connection.accept_bi()).await.unwrap();
+    wire::read_handshake(&mut recv).await.unwrap();
+    let nack = HandshakeAck {
+        accepted: false,
+        reason: reason.to_owned(),
+        ..HandshakeAck::default()
+    };
+    wire::write_handshake_ack(&mut send, &nack).await.unwrap();
+    send.finish().unwrap();
+    let _ = within(send.stopped()).await;
+}
+
 // ---------------------------------------------------------------------------------------------
 // The L2 private CA
 
