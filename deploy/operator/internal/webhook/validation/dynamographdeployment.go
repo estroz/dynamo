@@ -26,6 +26,7 @@ import (
 	nvidiacomv1alpha1 "github.com/ai-dynamo/dynamo/deploy/operator/api/v1alpha1"
 	nvidiacomv1beta1 "github.com/ai-dynamo/dynamo/deploy/operator/api/v1beta1"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/consts"
+	"github.com/ai-dynamo/dynamo/deploy/operator/internal/controller/components/l2"
 	disaggregatedset "github.com/ai-dynamo/dynamo/deploy/operator/internal/controller/disaggregatedset"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/dynamo"
 	dynamolpx "github.com/ai-dynamo/dynamo/deploy/operator/internal/dynamo/lpx"
@@ -644,6 +645,121 @@ func (v *dynamoGraphDeploymentValidation) validateDynamoGraphDeploymentSpec(
 		}
 	}
 
+	// D-DEP-08 (SRD MDL-11, MDL-12), D-DEP-10 (SRD MDL-13, PSA-08): one DGD is
+	// one pool behind one frontend, and the operator owns that frontend's L2
+	// settings, flags and identity. The rules relate spec.l2 to sibling
+	// components and graph env, so they live with the spec. Graph env reaches
+	// the frontend too, in ordered-env mode as a layer the frontend's own env
+	// cannot shadow, so it may not carry what the operator owns there.
+	if spec.L2 != nil {
+		l2Path := fldPath.Child("l2")
+		allErrs = append(allErrs, v.validateL2Spec(spec.L2, l2Path)...)
+		if frontendCount != 1 {
+			allErrs = append(allErrs, field.Forbidden(l2Path, fmt.Sprintf("requires exactly one frontend component, found %d", frontendCount)))
+		}
+		for i := range spec.Env {
+			if l2OwnedFrontendEnvName(spec.Env[i].Name) {
+				allErrs = append(allErrs, field.Forbidden(fldPath.Child("env").Index(i).Child("name"), l2OwnedGraphEnvMessage))
+			}
+		}
+		for i := range spec.Components {
+			component := &spec.Components[i]
+			if component.ComponentType != nvidiacomv1beta1.ComponentTypeFrontend {
+				continue
+			}
+			componentPath := componentsPath.Index(i)
+			if component.PodTemplate != nil {
+				allErrs = append(allErrs, l2OwnedFrontendTemplateErrors(component.PodTemplate, componentPath.Child("podTemplate", "spec"))...)
+			}
+			for roleIndex := range component.Roles {
+				if template := component.Roles[roleIndex].PodTemplate; template != nil {
+					allErrs = append(allErrs, l2OwnedFrontendTemplateErrors(template, componentPath.Child("roles").Index(roleIndex).Child("podTemplate", "spec"))...)
+				}
+			}
+		}
+	}
+
+	return allErrs
+}
+
+// l2OwnedEnvMessage and l2OwnedArgMessage explain the refusal of owner L2
+// and session affinity settings on an L2 frontend.
+const (
+	l2OwnedGraphEnvMessage = "DYN_L2_* variables, DYN_ROUTER_SESSION_AFFINITY_MODE and DYN_ROUTER_SESSION_AFFINITY_TTL_SECS in spec.env reach the L2 frontend, where the operator sets them when spec.l2 is set; set affinity for a worker in its podTemplate env"
+	l2OwnedEnvMessage      = "DYN_L2_* variables, DYN_ROUTER_SESSION_AFFINITY_MODE and DYN_ROUTER_SESSION_AFFINITY_TTL_SECS are set by the operator on an L2 frontend"
+	l2OwnedArgMessage      = "--l2-* arguments, --router-session-affinity-mode and --router-session-affinity-ttl-secs are set by the operator when spec.l2 is set; tune affinity with spec.l2.sessionAffinity"
+)
+
+// D-DEP-10 (SRD MDL-13), D-SG-32 (SRD PXY-14): the operator owns the L2
+// settings and the soft session affinity (mode and TTL) of an L2 frontend; an
+// owner flag would win over its environment and could pin sessions hard. The
+// affinity table size stays the owner's.
+//
+// l2OwnedFrontendEnvName reports whether name is an operator-owned variable
+// of an L2 frontend, set in its main container or in graph env.
+func l2OwnedFrontendEnvName(name string) bool {
+	return strings.HasPrefix(name, l2.EnvPrefix) || name == l2.EnvSessionAffinityMode || name == l2.EnvSessionAffinityTTL
+}
+
+// l2OwnedArg reports whether a command-line token is an operator-owned flag
+// of an L2 frontend, alone or in the `--flag=value` form.
+func l2OwnedArg(token string) bool {
+	flag, _, _ := strings.Cut(strings.Trim(token, `"'`), "=")
+	return strings.HasPrefix(flag, l2.ArgPrefix) || flag == l2.FlagSessionAffinityMode || flag == l2.FlagSessionAffinityTTL
+}
+
+// l2OwnedFrontendTemplateErrors reports, for an L2 frontend's Pod template
+// spec at fldPath, the owner settings the operator owns: DYN_L2_* variables,
+// the session affinity mode and TTL variables, --l2-* arguments and the
+// session affinity mode and TTL flags of the main container, and a service
+// account. It is a
+// lookup helper of validateDynamoGraphDeploymentSpec. template and fldPath
+// must not be nil.
+func l2OwnedFrontendTemplateErrors(template *corev1.PodTemplateSpec, fldPath *field.Path) field.ErrorList {
+	allErrs := field.ErrorList{}
+	if template.Spec.ServiceAccountName != "" {
+		allErrs = append(allErrs, field.Forbidden(fldPath.Child("serviceAccountName"), "the L2 pool identity is set by the operator when spec.l2 is set"))
+	}
+	for containerIndex := range template.Spec.Containers {
+		container := &template.Spec.Containers[containerIndex]
+		if container.Name != consts.MainContainerName {
+			continue
+		}
+		containerPath := fldPath.Child("containers").Index(containerIndex)
+		for envIndex := range container.Env {
+			if l2OwnedFrontendEnvName(container.Env[envIndex].Name) {
+				allErrs = append(allErrs, field.Forbidden(containerPath.Child("env").Index(envIndex).Child("name"), l2OwnedEnvMessage))
+			}
+		}
+		for _, list := range []struct {
+			name   string
+			values []string
+		}{{"command", container.Command}, {"args", container.Args}} {
+			for valueIndex, value := range list.values {
+				for token := range strings.FieldsSeq(value) {
+					if l2OwnedArg(token) {
+						allErrs = append(allErrs, field.Forbidden(containerPath.Child(list.name).Index(valueIndex), l2OwnedArgMessage))
+						break
+					}
+				}
+			}
+		}
+	}
+	return allErrs
+}
+
+// validateL2Spec validates l2. l2 and fldPath must not be nil. The schema
+// bounds every field; pool-link also refuses blank model names.
+func (v *dynamoGraphDeploymentValidation) validateL2Spec(
+	l2Spec *nvidiacomv1beta1.L2Spec,
+	fldPath *field.Path,
+) field.ErrorList {
+	allErrs := field.ErrorList{}
+	for i, model := range l2Spec.Models {
+		if strings.TrimSpace(model) == "" {
+			allErrs = append(allErrs, field.Invalid(fldPath.Child("models").Index(i), model, "must not be blank"))
+		}
+	}
 	return allErrs
 }
 

@@ -1,0 +1,198 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+package l2
+
+import (
+	"context"
+	"errors"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/ai-dynamo/dynamo/deploy/operator/api/v1beta1"
+	commonconsts "github.com/ai-dynamo/dynamo/deploy/operator/internal/consts"
+	podcontroller "github.com/ai-dynamo/dynamo/deploy/operator/internal/controller/pods"
+	grovev1alpha1 "github.com/ai-dynamo/grove/operator/api/core/v1alpha1"
+	"github.com/stretchr/testify/require"
+	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
+	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+)
+
+// fakeMembership answers scrapes from a table of Pod name to reading; a Pod
+// set to fail returns an error.
+type fakeMembership struct {
+	mu       sync.Mutex
+	readings map[string]ReplicaMembership
+	failing  map[string]bool
+}
+
+func (f *fakeMembership) set(pod string, reading ReplicaMembership, failing bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.readings[pod], f.failing[pod] = reading, failing
+}
+
+func (f *fakeMembership) scrape(_ context.Context, pod *corev1.Pod) (ReplicaMembership, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.failing[pod.Name] {
+		return ReplicaMembership{}, errors.New("connection refused")
+	}
+	reading := f.readings[pod.Name]
+	reading.Pod = pod.Name
+	return reading, nil
+}
+
+// controllerRef is a controller owner reference to kind/name/uid.
+func controllerRef(apiVersion, kind, name string, uid types.UID) []metav1.OwnerReference {
+	return []metav1.OwnerReference{{APIVersion: apiVersion, Kind: kind, Name: name, UID: uid, Controller: new(true)}}
+}
+
+// frontendPod is a running frontend Pod of graph "graph" controlled by owners.
+func frontendPod(name, hash string, owners []metav1.OwnerReference) *corev1.Pod {
+	labels := map[string]string{commonconsts.KubeLabelDynamoGraphDeploymentName: "graph", commonconsts.KubeLabelDynamoComponent: "frontend"}
+	if hash != "" {
+		labels[appsv1.DefaultDeploymentUniqueLabelKey] = hash
+	}
+	return &corev1.Pod{Name: name, Namespace: "ns", UID: types.UID(name + "-uid"), Labels: labels, OwnerReferences: owners,
+		Status: corev1.PodStatus{Phase: corev1.PodRunning, PodIP: "10.0.0.1"}}
+}
+
+// D-DEP-12 (SRD MDL-15, MDL-02, OBS-11): only the graph's own frontend Pods
+// are read, each scrape that fails reuses the last reading for the reuse
+// window, then the Pod's membership is unknown, and the graph is woken only
+// when the pass changed.
+func TestObserverPassesOwnPodsReuseAndEvents(t *testing.T) {
+	t.Log("Build a graph with a DCD-backed and a Grove-backed frontend Pod, and labelled impostors")
+	scheme := runtime.NewScheme()
+	require.NoError(t, clientgoscheme.AddToScheme(scheme))
+	require.NoError(t, v1beta1.AddToScheme(scheme))
+	require.NoError(t, grovev1alpha1.AddToScheme(scheme))
+	const graphUID = types.UID("graph-uid")
+	reader := fake.NewClientBuilder().WithScheme(scheme).
+		WithIndex(&corev1.Pod{}, podcontroller.ComponentIndex, podcontroller.ComponentIndexValues).
+		WithObjects(
+			&v1beta1.DynamoComponentDeployment{Name: "graph-frontend", Namespace: "ns", UID: "dcd-uid",
+				OwnerReferences: controllerRef("nvidia.com/v1beta1", "DynamoGraphDeployment", "graph", graphUID)},
+			&appsv1.Deployment{Name: "graph-frontend", Namespace: "ns", UID: "deploy-uid",
+				OwnerReferences: controllerRef("nvidia.com/v1beta1", "DynamoComponentDeployment", "graph-frontend", "dcd-uid")},
+			&appsv1.Deployment{Name: "foreign", Namespace: "ns", UID: "foreign-uid"},
+			&grovev1alpha1.PodCliqueSet{Name: "graph", Namespace: "ns", UID: "pcs-uid",
+				OwnerReferences: controllerRef("nvidia.com/v1beta1", "DynamoGraphDeployment", "graph", graphUID)},
+			&grovev1alpha1.PodClique{Name: "graph-0-frontend", Namespace: "ns", UID: "clique-uid",
+				OwnerReferences: controllerRef("grove.io/v1alpha1", "PodCliqueSet", "graph", "pcs-uid")},
+			&grovev1alpha1.PodCliqueScalingGroup{Name: "graph-0-group", Namespace: "ns", UID: "group-uid",
+				OwnerReferences: controllerRef("grove.io/v1alpha1", "PodCliqueSet", "graph", "pcs-uid")},
+			&grovev1alpha1.PodClique{Name: "graph-0-group-0-frontend", Namespace: "ns", UID: "grouped-clique-uid",
+				OwnerReferences: controllerRef("grove.io/v1alpha1", "PodCliqueScalingGroup", "graph-0-group", "group-uid")},
+			&appsv1.Deployment{Name: "stale-frontend", Namespace: "ns", UID: "stale-deploy-uid",
+				OwnerReferences: controllerRef("nvidia.com/v1beta1", "DynamoComponentDeployment", "graph-frontend", "old-dcd-uid")},
+			frontendPod("deployment-pod", "abc12", controllerRef("apps/v1", "ReplicaSet", "graph-frontend-abc12", "rs-uid")),
+			frontendPod("clique-pod", "", controllerRef("grove.io/v1alpha1", "PodClique", "graph-0-frontend", "clique-uid")),
+			frontendPod("grouped-clique-pod", "", controllerRef("grove.io/v1alpha1", "PodClique", "graph-0-group-0-frontend", "grouped-clique-uid")),
+			frontendPod("other-incarnation", "abc12", controllerRef("apps/v1", "ReplicaSet", "stale-frontend-abc12", "rs3-uid")),
+			frontendPod("unowned", "", nil),
+			frontendPod("foreign-deployment", "abc12", controllerRef("apps/v1", "ReplicaSet", "foreign-abc12", "rs2-uid")),
+			frontendPod("forged-hash", "zzz", controllerRef("apps/v1", "ReplicaSet", "graph-frontend-abc12", "rs-uid")),
+		).Build()
+	membership := &fakeMembership{readings: map[string]ReplicaMembership{}, failing: map[string]bool{}}
+	membership.set("deployment-pod", ReplicaMembership{Proxy: true, Member: 1}, false)
+	membership.set("clique-pod", ReplicaMembership{Proxy: true, NotMember: 1}, false)
+	membership.set("grouped-clique-pod", ReplicaMembership{Proxy: true, NotMember: 1}, false)
+	observer := NewObserver(reader, membership.scrape, 10*time.Second)
+	clock := time.Date(2026, 12, 6, 10, 0, 0, 0, time.UTC)
+	observer.now = func() time.Time { return clock }
+	graph := types.NamespacedName{Namespace: "ns", Name: "graph"}
+	observer.Track(ObserverTarget{Graph: graph, UID: graphUID, Frontends: []string{"frontend"}})
+
+	t.Log("A pass reads only the Pods whose controller chain reaches the graph, also through a PodCliqueScalingGroup, and wakes the graph")
+	t.Log("A Deployment controlled by another incarnation of the frontend DCD does not count")
+	observer.Observe(t.Context(), graph)
+	snapshot, found := observer.Snapshot(graph)
+	require.True(t, found)
+	require.Equal(t, []PodReading{
+		{Pod: "clique-pod", UID: "clique-pod-uid", Running: true, Scraped: true, Membership: ReplicaMembership{Pod: "clique-pod", Proxy: true, NotMember: 1}},
+		{Pod: "deployment-pod", UID: "deployment-pod-uid", Running: true, Scraped: true, Membership: ReplicaMembership{Pod: "deployment-pod", Proxy: true, Member: 1}},
+		{Pod: "grouped-clique-pod", UID: "grouped-clique-pod-uid", Running: true, Scraped: true, Membership: ReplicaMembership{Pod: "grouped-clique-pod", Proxy: true, NotMember: 1}},
+	}, snapshot.Pods)
+	require.Len(t, observer.Events(), 1)
+	<-observer.Events()
+
+	t.Log("An unchanged pass wakes nothing")
+	clock = clock.Add(10 * time.Second)
+	observer.Observe(t.Context(), graph)
+	require.Empty(t, observer.Events())
+
+	t.Log("A failed scrape reuses the member's last reading, so the pool stays routable")
+	membership.set("deployment-pod", ReplicaMembership{}, true)
+	clock = clock.Add(10 * time.Second)
+	observer.Observe(t.Context(), graph)
+	snapshot, _ = observer.Snapshot(graph)
+	require.True(t, snapshot.Pods[1].Reused)
+	routable, _ := snapshot.Conditions(1)
+	require.Equal(t, metav1.ConditionTrue, routable.Status)
+	require.False(t, snapshot.Withdrawn(clock.Add(-time.Hour)), "a reused reading never proves a withdrawal")
+
+	t.Log("After the reuse window the member's membership is unknown and the conditions are Unknown")
+	clock = clock.Add(ReuseIntervals*10*time.Second + time.Second)
+	observer.Observe(t.Context(), graph)
+	snapshot, _ = observer.Snapshot(graph)
+	require.False(t, snapshot.Pods[1].Known())
+	routable, coverage := snapshot.Conditions(1)
+	require.Equal(t, metav1.ConditionUnknown, routable.Status)
+	require.Equal(t, v1beta1.DGDL2ReasonMetricsUnavailable, routable.Reason)
+	require.Equal(t, metav1.ConditionUnknown, coverage.Status)
+
+	t.Log("Untracking forgets the graph")
+	observer.Untrack(graph)
+	_, found = observer.Snapshot(graph)
+	require.False(t, found)
+}
+
+// D-DEP-12 (SRD MDL-15): the Observer's own goroutines run the passes; a
+// tracked graph is read without any reconcile.
+func TestObserverStartRunsPasses(t *testing.T) {
+	t.Log("Start the Observer with a short interval on one owned Pod")
+	scheme := runtime.NewScheme()
+	require.NoError(t, clientgoscheme.AddToScheme(scheme))
+	require.NoError(t, v1beta1.AddToScheme(scheme))
+	reader := fake.NewClientBuilder().WithScheme(scheme).
+		WithIndex(&corev1.Pod{}, podcontroller.ComponentIndex, podcontroller.ComponentIndexValues).
+		WithObjects(
+			&v1beta1.DynamoComponentDeployment{Name: "graph-frontend", Namespace: "ns", UID: "dcd-uid",
+				OwnerReferences: controllerRef("nvidia.com/v1beta1", "DynamoGraphDeployment", "graph", "graph-uid")},
+			&appsv1.Deployment{Name: "graph-frontend", Namespace: "ns", UID: "deploy-uid",
+				OwnerReferences: controllerRef("nvidia.com/v1beta1", "DynamoComponentDeployment", "graph-frontend", "dcd-uid")},
+			frontendPod("deployment-pod", "abc12", controllerRef("apps/v1", "ReplicaSet", "graph-frontend-abc12", "rs-uid")),
+		).Build()
+	membership := &fakeMembership{readings: map[string]ReplicaMembership{"deployment-pod": {Proxy: true, Member: 1}}, failing: map[string]bool{}}
+	observer := NewObserver(reader, membership.scrape, 20*time.Millisecond)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- observer.Start(ctx) }()
+	graph := types.NamespacedName{Namespace: "ns", Name: "graph"}
+	observer.Track(ObserverTarget{Graph: graph, UID: "graph-uid", Frontends: []string{"frontend"}})
+
+	t.Log("The graph is woken once its first pass is recorded")
+	select {
+	case woken := <-observer.Events():
+		require.Equal(t, client.ObjectKey{Namespace: "ns", Name: "graph"}, client.ObjectKeyFromObject(woken.Object))
+	case <-time.After(5 * time.Second):
+		t.Fatal("no pass was run")
+	}
+	snapshot, found := observer.Snapshot(graph)
+	require.True(t, found)
+	require.Len(t, snapshot.Pods, 1)
+
+	t.Log("Stopping the manager stops the Observer")
+	cancel()
+	require.NoError(t, <-done)
+}

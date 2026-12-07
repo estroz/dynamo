@@ -11,6 +11,7 @@ rules:
   resources:
   - configmaps
   - events
+  - serviceaccounts
   - services
   verbs:
   - create
@@ -23,6 +24,7 @@ rules:
 - apiGroups:
   - ""
   resources:
+  - namespaces
   - nodes
   verbs:
   - get
@@ -64,17 +66,6 @@ rules:
   - create
   - get
   - list
-  - update
-  - watch
-- apiGroups:
-  - ""
-  resources:
-  - serviceaccounts
-  verbs:
-  - create
-  - get
-  - list
-  - patch
   - update
   - watch
 - apiGroups:

@@ -224,3 +224,43 @@ data:
       {{- with .Values.lpx.modelRegistryURL }}
       modelRegistryURL: {{ . | quote }}
       {{- end }}
+    {{- $l2 := .Values.l2 | default dict }}
+    {{- $l2TLS := $l2.tls | default dict }}
+    {{- if or $l2.discoverySeed $l2.seed }}
+    l2:
+      {{- with $l2.discoverySeed }}
+      discoverySeed: {{ . | quote }}
+      {{- end }}
+      {{- with $l2.seed }}
+      seed: {{ . | quote }}
+      {{- end }}
+      {{- if or $l2TLS.caBundle $l2TLS.serverName $l2TLS.insecure }}
+      tls:
+        {{- with $l2TLS.caBundle }}
+        caBundle: |
+          {{- . | nindent 10 }}
+        {{- end }}
+        {{- with $l2TLS.serverName }}
+        serverName: {{ . | quote }}
+        {{- end }}
+        {{- if $l2TLS.insecure }}
+        insecure: true
+        {{- end }}
+      {{- end }}
+      {{- with $l2.clusterID }}
+      clusterID: {{ . | quote }}
+      {{- end }}
+      {{- with $l2.defaultInputTPSCapacity }}
+      defaultInputTPSCapacity: {{ . }}
+      {{- end }}
+      {{- with $l2.allowedFeatures }}
+      allowedFeatures:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $l2.withdrawalTimeout }}
+      withdrawalTimeout: {{ . | quote }}
+      {{- end }}
+      {{- with $l2.statusInterval }}
+      statusInterval: {{ . | quote }}
+      {{- end }}
+    {{- end }}

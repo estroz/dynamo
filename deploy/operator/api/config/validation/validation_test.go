@@ -418,3 +418,69 @@ func TestValidateKaiSchedulerName(t *testing.T) {
 		})
 	}
 }
+
+// D-DEP-10 (SRD MDL-13), D-DSC-02 (SRD DSC-02), D-SEC-02 (SRD SEC-L2-02): the platform L2
+// settings form a configuration the frontend accepts.
+func TestValidateOperatorConfiguration_L2(t *testing.T) {
+	const pemBundle = "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n"
+	for _, test := range []struct {
+		name     string
+		l2       configv1alpha1.L2Configuration
+		wantErrs []string
+	}{
+		{name: "absent leaves L2 unavailable"},
+		{name: "discovery seed with CA, features and capacity", l2: configv1alpha1.L2Configuration{
+			DiscoverySeed: "https://stargate.l2.example:443", TLS: configv1alpha1.L2TLSConfiguration{CABundle: pemBundle},
+			AllowedFeatures: []string{"kv_aware_selection", "token_input"}, DefaultInputTPSCapacity: new(1000.0)}},
+		{name: "single seed insecure with server name", l2: configv1alpha1.L2Configuration{
+			Seed: "stargate.l2.svc:4433", TLS: configv1alpha1.L2TLSConfiguration{Insecure: true, ServerName: "stargate"}}},
+		{name: "both seeds", l2: configv1alpha1.L2Configuration{
+			DiscoverySeed: "https://a", Seed: "b:1", TLS: configv1alpha1.L2TLSConfiguration{Insecure: true}},
+			wantErrs: []string{"l2.seed: Forbidden: discoverySeed and seed are mutually exclusive"}},
+		{name: "malformed seeds", l2: configv1alpha1.L2Configuration{DiscoverySeed: "stargate:443", TLS: configv1alpha1.L2TLSConfiguration{Insecure: true}},
+			wantErrs: []string{`l2.discoverySeed: Invalid value: "stargate:443": must be an https:// (or, for development, http://) URL with a host`}},
+		{name: "seed without port", l2: configv1alpha1.L2Configuration{Seed: "stargate", TLS: configv1alpha1.L2TLSConfiguration{Insecure: true}},
+			wantErrs: []string{`l2.seed: Invalid value: "stargate": must be host:port`}},
+		{name: "no trust", l2: configv1alpha1.L2Configuration{Seed: "s:1"},
+			wantErrs: []string{"l2.tls.caBundle: Required value: L2 needs a CA bundle, or insecure for local development"}},
+		{name: "both trusts and a bad bundle", l2: configv1alpha1.L2Configuration{Seed: "s:1", TLS: configv1alpha1.L2TLSConfiguration{CABundle: "not pem", Insecure: true}},
+			wantErrs: []string{
+				"l2.tls.insecure: Forbidden: caBundle and insecure are mutually exclusive",
+				`l2.tls.caBundle: Invalid value: "<PEM>": must be a PEM bundle starting with a CERTIFICATE block`,
+			}},
+		{name: "server name with the replica list", l2: configv1alpha1.L2Configuration{DiscoverySeed: "https://a", TLS: configv1alpha1.L2TLSConfiguration{CABundle: pemBundle, ServerName: "x"}},
+			wantErrs: []string{"l2.tls.serverName: Forbidden: applies to seed only: listed replicas are dialed with the server name the list names"}},
+		{name: "unknown and duplicate features, bad capacity", l2: configv1alpha1.L2Configuration{
+			AllowedFeatures: []string{"token_input", "warp_drive", "token_input"}, DefaultInputTPSCapacity: new(0.0)},
+			wantErrs: []string{
+				"l2.defaultInputTPSCapacity: Invalid value: 0: must be a positive, finite number of input tokens per second",
+				`l2.allowedFeatures[1]: Unsupported value: "warp_drive": supported values: "kv_aware_selection", "token_input", "mid_stream_migration", "stateful_responses", "rendered_requests"`,
+				`l2.allowedFeatures[2]: Duplicate value: "token_input"`,
+			}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Log("Validate a defaulted configuration with the L2 section under test")
+			cfg := validConfig()
+			cfg.L2 = test.l2
+			configv1alpha1.SetDefaultsOperatorConfiguration(cfg)
+			errs := ValidateOperatorConfiguration(cfg)
+			got := make([]string, 0, len(errs))
+			for _, err := range errs {
+				got = append(got, err.Error())
+			}
+			if len(test.wantErrs) == 0 && len(got) == 0 {
+				return
+			}
+			if strings.Join(got, "\n") != strings.Join(test.wantErrs, "\n") {
+				t.Fatalf("errors:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(test.wantErrs, "\n"))
+			}
+		})
+	}
+
+	t.Log("Defaults bound the withdrawal and pace the status reads")
+	cfg := &configv1alpha1.OperatorConfiguration{}
+	configv1alpha1.SetDefaultsOperatorConfiguration(cfg)
+	if cfg.L2.WithdrawalTimeout.Duration != 2*time.Minute || cfg.L2.StatusInterval.Duration != 15*time.Second {
+		t.Fatalf("L2 defaults = %v, %v", cfg.L2.WithdrawalTimeout, cfg.L2.StatusInterval)
+	}
+}

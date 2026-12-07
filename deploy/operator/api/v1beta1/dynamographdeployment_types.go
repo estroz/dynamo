@@ -95,6 +95,16 @@ type DynamoGraphDeploymentSpec struct {
 	// behavior may change in breaking ways between v1beta1 releases.
 	// +optional
 	Experimental *DynamoGraphDeploymentExperimentalSpec `json:"experimental,omitempty"`
+
+	// l2 opts this graph in to L2 as one pool whose proxy is the graph's
+	// frontend. The graph must have exactly one frontend component, and that
+	// frontend must not set `DYN_L2_*` environment variables, `--l2-*`
+	// arguments or a service account: the operator owns them. The operator
+	// reports L2Accepted, L2Routable and L2Coverage conditions. Removing the
+	// field withdraws the pool from L2 before the frontend's L2 wiring is
+	// removed.
+	// +optional
+	L2 *L2Spec `json:"l2,omitempty"`
 }
 
 // DynamoGraphDeploymentExperimentalSpec groups graph-level opt-in preview
@@ -148,6 +158,11 @@ type DynamoGraphDeploymentStatus struct {
 	// state, and any future placement fields).
 	// +optional
 	Placement *PlacementStatus `json:"placement,omitempty"`
+
+	// l2 records the L2 pool's declaration generation and in-place withdrawal.
+	// Present once the graph has declared an L2 pool.
+	// +optional
+	L2 *L2Status `json:"l2,omitempty"`
 }
 
 // DGD Ready condition reasons used to classify Grove-backed not-ready

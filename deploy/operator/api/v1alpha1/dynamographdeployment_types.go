@@ -143,6 +143,14 @@ type DynamoGraphDeploymentSpec struct {
 	// behavior may change in breaking ways between releases.
 	// +optional
 	Experimental *DynamoGraphDeploymentExperimentalSpec `json:"experimental,omitempty"`
+
+	// L2 opts this graph in to L2 as one pool whose proxy is the graph's
+	// frontend. The graph must have exactly one frontend service, and that
+	// frontend must not set `DYN_L2_*` environment variables, `--l2-*`
+	// arguments or a service account: the operator owns them. Shared with
+	// v1beta1 and converted natively. See the v1beta1 field for details.
+	// +optional
+	L2 *v1beta1.L2Spec `json:"l2,omitempty"`
 }
 
 // DynamoGraphDeploymentExperimentalSpec groups graph-level opt-in preview
@@ -218,6 +226,10 @@ type DynamoGraphDeploymentStatus struct {
 	// state, and any future placement fields).
 	// +optional
 	Placement *PlacementStatus `json:"placement,omitempty"`
+	// L2 records the L2 pool's declaration generation and in-place withdrawal.
+	// Shared with v1beta1 and converted natively.
+	// +optional
+	L2 *v1beta1.L2Status `json:"l2,omitempty"`
 }
 
 // ServiceCheckpointStatus contains checkpoint information for a single service.

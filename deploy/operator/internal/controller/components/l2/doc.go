@@ -1,0 +1,90 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+// Package l2 compiles a DynamoGraphDeployment's spec.l2 into an L2 pool: the
+// declaration file pool-link reads, the operator-owned objects that carry it,
+// and the wiring of the graph's frontend as the pool's proxy.
+//
+// SDD 5 items implemented here:
+//   - D-DEP-03 (SRD MDL-01, SVC-06, MDL-06): the operator, not the owner,
+//     produces every pool component. The first declaration's generation is
+//     the current time in Unix milliseconds (never below the DGD's creation
+//     time, never metadata.generation); a declaration after an in-place
+//     withdrawal rises to the current time, at least one above the last. It
+//     is kept in status.l2.generation and never lowered: its floor is the
+//     higher of that and the generation in the declaration ConfigMap's
+//     `pool.json`, which is ignored when a tenant wrote it (more than
+//     MaxGenerationLead ahead, or above MaxInt64); the arithmetic saturates.
+//     With both lost the next declaration is a first declaration again.
+//     D-PRL-02 (SRD PRL-02, DSC-07) fences withdrawals with it.
+//   - D-DEP-08 (SRD MDL-11, MDL-12, UC-2, UC-4): the owner writes only models,
+//     features, weight and sessionAffinity; the routing key comes from the
+//     namespace label `l2.nvidia.com/routing-key`; D-SEC-05 (SRD PSA-08, PSA-09, PSA-10)
+//     binds the same namespace to the same key.
+//   - D-DEP-10 (SRD MDL-01, MDL-13, PSA-08): the frontend gets operator-owned
+//     DYN_L2_* environment, placed first, its replica ID from the Pod UID, the
+//     ServiceAccount `<dgd>-l2` and a projected token with audience `stargate`.
+//   - D-DEP-11 (SRD MDL-14, BKD-07): the declaration lives in the ConfigMap
+//     `<dgd>-l2` as its only key `pool.json`, mounted as a directory without
+//     subPath; the Pod template names the ConfigMap only, so a declaration
+//     change never changes the template or restarts a Pod.
+//   - D-DEP-12 (SRD MDL-15, MDL-02, OBS-11): L2Accepted, L2Routable and
+//     L2Coverage, read from the frontends' `dynamo_frontend_l2_stargate_replicas`
+//     metric by the Observer, off the reconcile path, from the graph's own
+//     frontend Pods only. A failed scrape is Unknown, never "not a member":
+//     a Pod's last good reading stands in for ReuseIntervals intervals.
+//   - D-DEP-13 (SRD MDL-16, PRL-02): withdrawal removes the `pool.json` key,
+//     never the ConfigMap, and the finalizer `l2.nvidia.com/pool` is the
+//     durable marker that the frontend carries L2 wiring. The finalizer is
+//     held until every running frontend Pod was read in one pass and has
+//     left (a member of none, and neither joining nor unresponsive), or until
+//     the bound, measured from the DGD's deletion or status.l2.withdrawnSince
+//     (restarted only when it predates status.l2.declaredAt), never from a
+//     write. After an in-place release the empty declaration ConfigMap stays
+//     until no Pod runs as the pool identity, since a deleted ConfigMap leaves
+//     the mounted file in place.
+//   - D-DEP-16 (SRD BKD-05, BKD-07, UC-7): declared features are the
+//     intersection of what the Dynamo frontend supports, what the platform
+//     allows and what the owner requested.
+//   - D-SG-32 (SRD SEL-05, SEL-06, PXY-14, ING-17, UC-1): L2 frontends run
+//     Dynamo session affinity in soft mode.
+//
+// The file format is pool-link's (`lib/global/pool-link/src/control/declaration.rs`,
+// `PoolDeclaration::parse`): field for field and rule for rule, so the frontend
+// and Pylon read what this package writes. Desired state is always `active`:
+// the platform drain is out of scope for this slice.
+//
+// Design note (D-DEP-10): platform settings (seed, trust, capacity) reach the
+// frontend through `configMapKeyRef` environment entries on a second
+// operator-owned ConfigMap, `<dgd>-l2-platform`, which also carries the CA
+// bundle file. The Pod template then depends only on the DGD, so every
+// workload provider renders it without operator configuration, as it renders
+// Retune, and an operator configuration change does not roll any frontend.
+// The declaration ConfigMap keeps `pool.json` as its only key, as the shared
+// operator contract requires. A changed seed or CA reaches a frontend only when
+// its Pod next starts (the frontend reads both once, at startup).
+//
+// Rotation procedure for a seed or CA change: (1) change the operator's
+// `l2` configuration; for a CA, ship a bundle that holds both the old and the
+// new CA. (2) The operator rewrites every `<dgd>-l2-platform`; no Pod
+// restarts. (3) Restart the frontends, for example by deleting their Pods a
+// few at a time (`kubectl delete pod -l
+// nvidia.com/dynamo-graph-deployment-name=<dgd>,nvidia.com/dynamo-component=<frontend>`);
+// the engines are not touched. (4) For a CA, once Stargate serves
+// certificates of the new CA, drop the old CA from the bundle and restart the
+// frontends again.
+//
+// Design note (D-DEP-10): the frontend runs as `<dgd>-l2` instead of the
+// ServiceAccount it would otherwise use (the discovery ServiceAccount, the
+// namespace's Dynamo component ServiceAccount, or `default`). The operator
+// copies that ServiceAccount's imagePullSecrets into `<dgd>-l2` and binds the
+// discovery Role to it; its other grants (RBAC bindings, workload-identity
+// annotations) do not apply to an L2 frontend.
+//
+// Design note (D-DEP-13): the frontend refuses to start when DYN_L2_POOL_CONFIG
+// names a missing file. A frontend Pod created while a pool is withdrawing (the
+// key is removed but the wiring is still rendered) therefore fails to start
+// until the finalizer is released and the wiring removed, at most
+// withdrawalTimeout later; running Pods are unaffected. Such a Pod is running
+// but cannot be read, so the withdrawal then waits for the full bound.
+package l2

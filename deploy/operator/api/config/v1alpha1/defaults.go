@@ -100,6 +100,14 @@ func SetDefaultsOperatorConfiguration(obj *OperatorConfiguration) {
 		}
 	}
 
+	// L2 defaults (D-DEP-13: the withdrawal bound; D-DEP-12: the status period)
+	if obj.L2.WithdrawalTimeout.Duration == 0 {
+		obj.L2.WithdrawalTimeout = metav1.Duration{Duration: 2 * time.Minute}
+	}
+	if obj.L2.StatusInterval.Duration == 0 {
+		obj.L2.StatusInterval = metav1.Duration{Duration: 15 * time.Second}
+	}
+
 	// Logging defaults
 	if obj.Logging.Level == "" {
 		obj.Logging.Level = "info"

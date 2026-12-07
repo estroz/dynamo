@@ -37,6 +37,7 @@ import (
 	"github.com/ai-dynamo/dynamo/deploy/operator/api/v1beta1"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/checkpoint"
 	commonconsts "github.com/ai-dynamo/dynamo/deploy/operator/internal/consts"
+	"github.com/ai-dynamo/dynamo/deploy/operator/internal/controller/components/l2"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/controller/components/planner"
 	grove "github.com/ai-dynamo/dynamo/deploy/operator/internal/controller/grove"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/controller_common"
@@ -506,6 +507,19 @@ func normalizeDGDComponent(
 				main = &template.Spec.Containers[0]
 			}
 			if err := retune.Apply(normalized, parentDGD.Name, &template.Spec, main); err != nil {
+				return nil, err
+			}
+		}
+	}
+	// D-DEP-10 (SRD MDL-01, MDL-13, PSA-08): spec.l2 makes the frontend the pool proxy.
+	if wiring := l2.ResolveFrontendWiring(parentDGD); wiring != nil && normalized.ComponentType == commonconsts.ComponentTypeFrontend {
+		for _, template := range ComponentPodTemplates(normalized) {
+			main := GetMainContainerFromPodSpec(&template.Spec)
+			if main == nil {
+				template.Spec.Containers = append([]corev1.Container{{Name: commonconsts.MainContainerName}}, template.Spec.Containers...)
+				main = &template.Spec.Containers[0]
+			}
+			if err := wiring.Apply(normalized, &template.Spec, main); err != nil {
 				return nil, err
 			}
 		}
@@ -2445,6 +2459,19 @@ func generatePodSpecForComponent(
 				main = &template.Spec.Containers[0]
 			}
 			if err := retune.Apply(component, dynamoDeployment.Name, &template.Spec, main); err != nil {
+				return nil, err
+			}
+		}
+	}
+	// D-DEP-10 (SRD MDL-01, MDL-13, PSA-08): direct rendering wires the same pool proxy.
+	if wiring := l2.ResolveFrontendWiring(dynamoDeployment); wiring != nil && component.ComponentType == commonconsts.ComponentTypeFrontend {
+		for _, template := range ComponentPodTemplates(component) {
+			main := GetMainContainerFromPodSpec(&template.Spec)
+			if main == nil {
+				template.Spec.Containers = append([]corev1.Container{{Name: commonconsts.MainContainerName}}, template.Spec.Containers...)
+				main = &template.Spec.Containers[0]
+			}
+			if err := wiring.Apply(component, &template.Spec, main); err != nil {
 				return nil, err
 			}
 		}

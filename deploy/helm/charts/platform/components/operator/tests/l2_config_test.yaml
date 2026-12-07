@@ -1,0 +1,70 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+suite: L2 platform configuration (D-DEP-10)
+templates:
+  - templates/operator-config.yaml
+  - templates/manager-rbac.yaml
+release:
+  name: dynamo
+  namespace: dynamo-system
+tests:
+  - it: omits the l2 section when no seed is configured
+    template: templates/operator-config.yaml
+    asserts:
+      - notMatchRegex:
+          path: data["config.yaml"]
+          pattern: '(?m)^l2:'
+
+  - it: renders a single-replica seed in insecure development mode
+    template: templates/operator-config.yaml
+    set:
+      l2.seed: stargate.l2.svc:4433
+      l2.tls.insecure: true
+      l2.clusterID: k3d-a
+      l2.defaultInputTPSCapacity: 5000
+      l2.allowedFeatures: [kv_aware_selection, token_input]
+    asserts:
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: '(?m)^l2:\n  seed: "stargate.l2.svc:4433"\n  tls:\n    insecure: true\n  clusterID: "k3d-a"\n  defaultInputTPSCapacity: 5000\n  allowedFeatures:\n    - kv_aware_selection\n    - token_input\n  withdrawalTimeout: "2m"\n  statusInterval: "15s"$'
+
+  - it: renders the discovery seed with the CA bundle as a block
+    template: templates/operator-config.yaml
+    set:
+      l2.discoverySeed: https://stargate.l2.example:443
+      l2.tls.caBundle: |
+        -----BEGIN CERTIFICATE-----
+        MIIB
+        -----END CERTIFICATE-----
+      l2.withdrawalTimeout: 30s
+    asserts:
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: '(?m)^l2:\n  discoverySeed: "https://stargate.l2.example:443"\n  tls:\n    caBundle: \|\n      -----BEGIN CERTIFICATE-----\n      MIIB\n      -----END CERTIFICATE-----'
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: '(?m)^  withdrawalTimeout: "30s"$'
+
+  - it: grants no namespace reads when L2 is not configured
+    template: templates/manager-rbac.yaml
+    asserts:
+      - notMatchRegex:
+          path: metadata.name
+          pattern: 'namespace-reader'
+
+  - it: grants namespace reads through a separate cluster role, also in namespace-restricted mode
+    template: templates/manager-rbac.yaml
+    set:
+      namespaceRestriction.enabled: true
+      l2.seed: stargate.l2.svc:4433
+    documentSelector:
+      path: metadata.name
+      value: dynamo-dynamo-operator-dynamo-system-namespace-reader
+    asserts:
+      - equal:
+          path: rules
+          value:
+            - apiGroups: [""]
+              resources: [namespaces]
+              verbs: [get, list, watch]

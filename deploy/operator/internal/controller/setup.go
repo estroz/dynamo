@@ -9,6 +9,7 @@ import (
 	"fmt"
 
 	configv1alpha1 "github.com/ai-dynamo/dynamo/deploy/operator/api/config/v1alpha1"
+	"github.com/ai-dynamo/dynamo/deploy/operator/internal/controller/components/l2"
 	lpxcontroller "github.com/ai-dynamo/dynamo/deploy/operator/internal/controller/lpx"
 	commoncontroller "github.com/ai-dynamo/dynamo/deploy/operator/internal/controller_common"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/gpu"
@@ -32,6 +33,10 @@ type DynamoGraphDeploymentSetupOptions struct {
 	SetupOptions
 	DockerSecretRetriever DockerSecretRetriever
 	SSHKeyManager         *secret.SSHKeyManager
+	// L2Membership reads frontend Pods' L2 membership for the L2 Observer; nil
+	// selects l2.ScrapeFrontendMembership, the HTTP scrape of each Pod's
+	// /metrics.
+	L2Membership l2.MembershipScraper
 }
 
 type DynamoGraphDeploymentRequestSetupOptions struct {
@@ -54,6 +59,13 @@ type DynamoGraphDeploymentRunSetupOptions struct {
 type DynamoModelSetupOptions struct {
 	SetupOptions
 	ModelEndpointClient *modelendpoint.Client
+}
+
+func (o DynamoGraphDeploymentSetupOptions) l2Membership() l2.MembershipScraper {
+	if o.L2Membership != nil {
+		return o.L2Membership
+	}
+	return l2.ScrapeFrontendMembership
 }
 
 func (o DynamoGraphDeploymentRequestSetupOptions) gpuDiscoveryCache() *gpu.GPUDiscoveryCache {
@@ -94,6 +106,11 @@ func SetupDynamoGraphDeployment(mgr ctrl.Manager, opts DynamoGraphDeploymentSetu
 	if err := lpxcontroller.Setup(mgr, opts.Config, opts.RuntimeConfig, opts.DockerSecretRetriever); err != nil {
 		return err
 	}
+	// D-DEP-12 (SRD MDL-15): the L2 Observer reads membership off the reconcile path.
+	observer := l2.NewObserver(mgr.GetClient(), opts.l2Membership(), opts.Config.L2.StatusInterval.Duration)
+	if err := mgr.Add(observer); err != nil {
+		return fmt.Errorf("unable to add the L2 membership observer: %w", err)
+	}
 	if err := (&DynamoGraphDeploymentReconciler{
 		Client:                mgr.GetClient(),
 		Recorder:              mgr.GetEventRecorder("dynamographdeployment"),
@@ -102,6 +119,7 @@ func SetupDynamoGraphDeployment(mgr ctrl.Manager, opts DynamoGraphDeploymentSetu
 		RestConfig:            mgr.GetConfig(),
 		DockerSecretRetriever: opts.DockerSecretRetriever,
 		SSHKeyManager:         opts.SSHKeyManager,
+		L2Observer:            observer,
 	}).SetupWithManager(mgr); err != nil {
 		return fmt.Errorf("unable to create DynamoGraphDeployment controller: %w", err)
 	}

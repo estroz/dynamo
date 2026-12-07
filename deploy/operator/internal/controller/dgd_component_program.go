@@ -30,6 +30,7 @@ import (
 
 type componentProgram struct {
 	sharedResources *dgdSharedResourcesReconciler
+	l2              *dgdL2Reconciler
 	rollout         *dgdWorkerRolloutReconciler
 	restart         *dgdRestartReconciler
 	restartProgress *componentRestartProgressResolver
@@ -51,6 +52,7 @@ func (r *DynamoGraphDeploymentReconciler) newComponentProgram() *componentProgra
 			r.DockerSecretRetriever,
 			r.SSHKeyManager,
 		),
+		l2:              r.newL2Reconciler(),
 		rollout:         rollout,
 		restart:         newDGDRestartReconciler(),
 		restartProgress: newComponentRestartProgressResolver(r.Client),
@@ -115,6 +117,13 @@ func (p *componentProgram) Reconcile(
 	}
 	if err != nil {
 		return programResult, err
+	}
+	// D-DEP-10 (SRD MDL-01, MDL-13): declare or withdraw the L2 pool before the
+	// frontend that proxies it is rendered; the finalizer it holds selects the wiring.
+	pool, err := p.l2.Reconcile(ctx, req.DGD)
+	programResult.applyL2Status(pool)
+	if err != nil {
+		return programResult, fmt.Errorf("failed to reconcile the L2 pool: %w", err)
 	}
 	hasMultinode := req.DGD.HasAnyMultinodeComponent()
 	if hasMultinode && !p.lwsEnabled {

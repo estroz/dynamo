@@ -38,6 +38,7 @@ import (
 type groveProgram struct {
 	reader             client.Reader
 	sharedResources    *dgdSharedResourcesReconciler
+	l2                 *dgdL2Reconciler
 	rollout            *dgdWorkerRolloutReconciler
 	restart            *dgdRestartReconciler
 	restartProgress    *groveRestartProgressResolver
@@ -98,6 +99,7 @@ func (r *DynamoGraphDeploymentReconciler) newGroveProgram() *groveProgram {
 			r.DockerSecretRetriever,
 			r.SSHKeyManager,
 		),
+		l2:                 r.newL2Reconciler(),
 		rollout:            rollout,
 		restart:            newDGDRestartReconciler(),
 		restartProgress:    newGroveRestartProgressResolver(r.Client),
@@ -166,6 +168,13 @@ func (p *groveProgram) Reconcile(
 	}
 	if err != nil {
 		return programResult, err
+	}
+	// D-DEP-10 (SRD MDL-01, MDL-13): declare or withdraw the L2 pool before the
+	// frontend that proxies it is rendered; the finalizer it holds selects the wiring.
+	pool, err := p.l2.Reconcile(ctx, req.DGD)
+	programResult.applyL2Status(pool)
+	if err != nil {
+		return programResult, fmt.Errorf("failed to reconcile the L2 pool: %w", err)
 	}
 	previousRestart := programResult.Status.Restart
 	restart := p.restart.Resolve(

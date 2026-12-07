@@ -1050,6 +1050,16 @@ Kubernetes: `>=1.30.0-0`
 | dynamo-operator.modelExpressURL | string | `""` | URL for the Model Express server if not deployed by this helm chart. This is ignored if Model Express server is installed by this helm chart (global.model-express.enabled is true). |
 | dynamo-operator.lpx.enabled | bool | `false` | EXPERIMENTAL: Enable the Dynamo operator's LPX integration. Startup requires the externally installed scheduling.lpu.nvidia.com/v1alpha1 LpuPipelineRequest API. |
 | dynamo-operator.lpx.modelRegistryURL | string | `""` | Configure the LPU model registry used by the LPX integration. |
+| dynamo-operator.l2.discoverySeed | string | `""` | `https://host[:port]` URL of the L2 environment's Stargate replica list (DYN_L2_DISCOVERY_SEED). Mutually exclusive with seed. |
+| dynamo-operator.l2.seed | string | `""` | `host:port` of a single Stargate replica, dialed without the replica list (DYN_L2_SEED); for tests and single-replica setups. |
+| dynamo-operator.l2.tls.caBundle | string | `""` | PEM bundle of the L2 private CA that signs Stargate's certificates. Load it from a file with helm's set-file option. Required unless insecure. |
+| dynamo-operator.l2.tls.serverName | string | `""` | TLS server name of the seed replica; valid only with seed. |
+| dynamo-operator.l2.tls.insecure | bool | `false` | DEVELOPMENT ONLY: skip verification of Stargate's certificate. Mutually exclusive with caBundle. |
+| dynamo-operator.l2.clusterID | string | `""` | Cluster ID shown in the pool ID the operator reports in DGD status; should match this cluster's L2 issuer registry entry. |
+| dynamo-operator.l2.defaultInputTPSCapacity | string | `""` | Default per-replica prefill capacity in input tokens per second (DYN_L2_INPUT_TPS_CAPACITY); empty leaves it unset. |
+| dynamo-operator.l2.allowedFeatures | list | `[]` | L2 optimization features pools on this cluster may declare (pool-link names, e.g. kv_aware_selection, token_input). |
+| dynamo-operator.l2.withdrawalTimeout | string | `"2m"` | Longest wait for a removed pool's frontends to leave L2 before its finalizer is released. |
+| dynamo-operator.l2.statusInterval | string | `"15s"` | How often the operator re-reads L2 frontends' membership metrics. |
 | dynamo-operator.namespaceRestriction | object | `{"enabled":false,"lease":{"duration":"30s","renewInterval":"10s"},"targetNamespace":null}` | DEVELOPMENT AND TESTING ONLY: Namespace-restricted mode is not supported for production. Use cluster-wide mode for production deployments. |
 | dynamo-operator.namespaceRestriction.enabled | bool | `false` | DEVELOPMENT AND TESTING ONLY: Enable namespace-restricted reconciliation and admission. Not supported for production. |
 | dynamo-operator.namespaceRestriction.targetNamespace | string | `nil` | DEVELOPMENT AND TESTING ONLY: Target namespace. Defaults to the Helm release namespace. |

@@ -10,13 +10,13 @@ subtitle: Full Kubernetes CRD + operator-config API reference, generated from th
 > [!WARNING]
 > **Auto-generated from source.** This page is regenerated from the Dynamo operator CRDs by `docs/fern/scripts/gen_kubernetes_api.py` and covers **every** type across all three API packages: the deprecated `nvidia.com/v1alpha1` surface, the supported `nvidia.com/v1beta1` surface, and the operator's own `operator.config.dynamo.nvidia.com/v1alpha1` configuration. The trimmed [DGD](dynamo-graph-deployment.mdx), [DGDR](dynamo-graph-deployment-request.mdx), and [DCD](dynamo-component-deployment.mdx) references cover only user-facing `v1beta1` fields. To edit the surface, change the Go types under `deploy/operator/api/` and let CI regenerate this page.
 
-Dynamo publishes 4 Kubernetes API packages with 227 typed CRD and config sections.
+Dynamo publishes 4 Kubernetes API packages with 233 typed CRD and config sections.
 
 <CardGroup cols={3}>
 <Card title="nvidia.com/v1alpha1" href="#nvidia-com-v1alpha1">74 types</Card>
-<Card title="nvidia.com/v1beta1" href="#nvidia-com-v1beta1">80 types</Card>
+<Card title="nvidia.com/v1beta1" href="#nvidia-com-v1beta1">84 types</Card>
 <Card title="nvidia.com/v1beta2" href="#nvidia-com-v1beta2">42 types</Card>
-<Card title="operator.config.dynamo.nvidia.com/v1alpha1" href="#operator-config-dynamo-nvidia-com-v1alpha1">31 types</Card>
+<Card title="operator.config.dynamo.nvidia.com/v1alpha1" href="#operator-config-dynamo-nvidia-com-v1alpha1">33 types</Card>
 </CardGroup>
 
 <div id="nvidia-com-v1alpha1" />
@@ -1229,6 +1229,12 @@ Experimental groups graph-level preview features whose API shape and behavior ma
 See [DynamoGraphDeploymentExperimentalSpec](#dynamographdeploymentexperimentalspec).
 **Validation:** Optional: \&#123;\&#125;
 </ParamField>
+
+<ParamField path="l2" type="L2Spec">
+L2 opts this graph in to L2 as one pool whose proxy is the graph's frontend. The graph must have exactly one frontend service, and that frontend must not set `DYN_L2_*` environment variables, `--l2-*` arguments or a service account: the operator owns them. Shared with v1beta1 and converted natively. See the v1beta1 field for details.
+See [L2Spec](#l2spec).
+**Validation:** Optional: \&#123;\&#125;
+</ParamField>
 </Accordion>
 
 <Accordion id="dynamographdeploymentstatus" title="DynamoGraphDeploymentStatus">
@@ -1282,6 +1288,12 @@ See [RollingUpdateStatus](#rollingupdatestatus).
 <ParamField path="placement" type="PlacementStatus">
 Placement groups DGD-level scheduler placement signals (score, reporting state, and any future placement fields).
 See [PlacementStatus](#placementstatus).
+**Validation:** Optional: \&#123;\&#125;
+</ParamField>
+
+<ParamField path="l2" type="L2Status">
+L2 records the L2 pool's declaration generation and in-place withdrawal. Shared with v1beta1 and converted natively.
+See [L2Status](#l2status).
 **Validation:** Optional: \&#123;\&#125;
 </ParamField>
 </Accordion>
@@ -3757,6 +3769,12 @@ experimental groups graph-level preview features whose API shape and behavior ma
 See [DynamoGraphDeploymentExperimentalSpec](#v1beta1-dynamographdeploymentexperimentalspec).
 **Validation:** Optional: \&#123;\&#125;
 </ParamField>
+
+<ParamField path="l2" type="L2Spec">
+l2 opts this graph in to L2 as one pool whose proxy is the graph's frontend. The graph must have exactly one frontend component, and that frontend must not set `DYN_L2_*` environment variables, `--l2-*` arguments or a service account: the operator owns them. The operator reports L2Accepted, L2Routable and L2Coverage conditions. Removing the field withdraws the pool from L2 before the frontend's L2 wiring is removed.
+See [L2Spec](#l2spec).
+**Validation:** Optional: \&#123;\&#125;
+</ParamField>
 </Accordion>
 
 <Accordion id="v1beta1-dynamographdeploymentstatus" title="v1beta1 DynamoGraphDeploymentStatus">
@@ -3811,6 +3829,12 @@ See [RollingUpdateStatus](#v1beta1-rollingupdatestatus).
 <ParamField path="placement" type="PlacementStatus">
 placement groups DGD-level scheduler placement signals (score, reporting state, and any future placement fields).
 See [PlacementStatus](#v1beta1-placementstatus).
+**Validation:** Optional: \&#123;\&#125;
+</ParamField>
+
+<ParamField path="l2" type="L2Status">
+l2 records the L2 pool's declaration generation and in-place withdrawal. Present once the graph has declared an L2 pool.
+See [L2Status](#l2status).
 **Validation:** Optional: \&#123;\&#125;
 </ParamField>
 </Accordion>
@@ -4147,6 +4171,105 @@ See [KvTransferEnforcement](#v1beta1-kvtransferenforcement).
 <ParamField path="preferredWeight" type="float">
 preferredWeight is required and used only when enforcement is "preferred". Higher values create a stronger same-domain routing preference, but do not guarantee same-domain selection. The value is not a probability; worker selection still depends on load and other routing inputs. A value of 0 disables the topology preference; 1 is the strongest supported preference.
 **Validation:** Maximum: 1  Minimum: 0  Optional: \&#123;\&#125;
+</ParamField>
+</Accordion>
+
+<Accordion id="l2feature" title="L2Feature">
+L2Feature names an L2 optimization feature a pool may declare. The names are
+pool-link's wire names (`dynamo_pool_link::names::Feature`).
+
+
+**Kind:** `enum`
+**Underlying type:** `string`
+**Validation:** Enum: [kv_aware_selection token_input mid_stream_migration stateful_responses rendered_requests]
+**Appears in:** [L2Spec](#l2spec)
+
+**Allowed values**
+
+- <Badge intent="note" minimal>kv_aware_selection</Badge> L2FeatureKVAwareSelection is KV-aware pool selection from the conversation key.
+- <Badge intent="note" minimal>token_input</Badge> L2FeatureTokenInput lets the pool accept token IDs instead of text.
+- <Badge intent="note" minimal>mid_stream_migration</Badge> L2FeatureMidStreamMigration lets a broken stream continue on another pool.
+- <Badge intent="note" minimal>stateful_responses</Badge> L2FeatureStatefulResponses means the pool keeps Responses API state.
+- <Badge intent="note" minimal>rendered_requests</Badge> L2FeatureRenderedRequests means requests are rendered once upstream.
+</Accordion>
+
+<Accordion id="l2sessionaffinityspec" title="L2SessionAffinitySpec">
+L2SessionAffinitySpec tunes replica cache affinity for L2 requests: the
+frontend sets the session key from L2 as `x-dynamo-session-id` and its router
+prefers the worker that served the session while it has headroom.
+
+
+**Kind:** `type`
+**Appears in:** [L2Spec](#l2spec)
+
+<ParamField path="enabled" type="boolean">
+enabled turns session affinity on or off for the frontend. Defaults to true.
+**Validation:** Optional: \&#123;\&#125;
+</ParamField>
+
+<ParamField path="ttlSeconds" type="integer">
+ttlSeconds is the idle time after which a session's worker binding expires. Defaults to 900.
+**Validation:** Maximum: 86400  Minimum: 1  Optional: \&#123;\&#125;
+</ParamField>
+</Accordion>
+
+<Accordion id="l2spec" title="L2Spec">
+L2Spec opts a DynamoGraphDeployment in to L2 as one pool: the operator
+compiles it into the graph's single frontend, which then joins L2 as the
+pool's proxy (SDD 5, D-DEP-10). Every field is optional; an empty object
+declares the pool with the graph's served model and no optional features.
+
+
+**Kind:** `type`
+**Appears in:** [DynamoGraphDeploymentSpec](#dynamographdeploymentspec), [DynamoGraphDeploymentSpec](#v1beta1-dynamographdeploymentspec)
+
+<ParamField path="models" type="string array">
+models lists the model names the pool announces to L2. Omission announces the graph's served model: the distinct `--served-model-name`, `--model-name`, `--model` or `--model-path` values of its worker components, else their `modelRef.name`. Changing this list reaches the running frontends through the declaration file without a restart.
+**Validation:** MaxItems: 64  items:MaxLength: 256  items:MinLength: 1  Optional: \&#123;\&#125;
+</ParamField>
+
+<ParamField path="features" type="L2Feature array">
+features lists the optimization features the owner turns on. The pool declares only those that are also supported by the Dynamo frontend and allowed by the platform; any other requested feature is dropped and named in the L2Accepted condition. Changing this list does not restart the frontends.
+See [L2Feature](#l2feature).
+**Validation:** Enum: [kv_aware_selection token_input mid_stream_migration stateful_responses rendered_requests]  MaxItems: 16  Optional: \&#123;\&#125;
+</ParamField>
+
+<ParamField path="weight" type="integer">
+weight is the pool's ramp weight in percent, 0 to 100, used by L2 to shift traffic gradually to a new pool. Omission lets L2 use 100. Changing it does not restart the frontends.
+**Validation:** Maximum: 100  Minimum: 0  Optional: \&#123;\&#125;
+</ParamField>
+
+<ParamField path="sessionAffinity" type="L2SessionAffinitySpec">
+sessionAffinity tunes how the frontend keeps a session on one worker. L2 frontends always use Dynamo's soft session affinity, never hard pinning, so load can still move a session. Omission enables it with a 900 second idle TTL. Changing it rolls the frontend Pods only.
+See [L2SessionAffinitySpec](#l2sessionaffinityspec).
+**Validation:** Optional: \&#123;\&#125;
+</ParamField>
+</Accordion>
+
+<Accordion id="l2status" title="L2Status">
+L2Status records an L2 pool's declaration generation and in-place
+withdrawal. It stays after spec.l2 is removed, so a later re-declaration
+still rises above the last generation.
+
+
+**Kind:** `type`
+**Appears in:** [DynamoGraphDeploymentStatus](#dynamographdeploymentstatus), [DynamoGraphDeploymentStatus](#v1beta1-dynamographdeploymentstatus)
+
+<ParamField path="generation" type="integer">
+generation is the withdrawal-fence generation of the pool's current or last declaration, in Unix milliseconds. The first declaration takes the current time (never below the DGD's creation time); a declaration after the operator withdrew the pool while the DGD stayed rises to the current time, at least one above the last. It is never lowered: its floor is the higher of this field and the generation in the declaration ConfigMap's pool.json, where a value more than an hour ahead of the clock or above the int64 range is ignored. When both are lost, the next declaration is a first declaration again.
+**Validation:** Optional: \&#123;\&#125;
+</ParamField>
+
+<ParamField path="withdrawnSince" type="Time">
+withdrawnSince is when the operator started removing the pool's declaration while the DGD stayed (spec.l2 removed, or the declaration refused). It starts the withdrawal bound, and stands while the removal keeps failing; a value from before declaredAt belongs to an earlier withdrawal and is restarted. Absent while the pool is declared.
+See [Time](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.28/#time-v1-meta).
+**Validation:** Optional: \&#123;\&#125;
+</ParamField>
+
+<ParamField path="declaredAt" type="Time">
+declaredAt is when the operator last wrote a declaring pool.json: the pool's first declaration, or its re-declaration after a withdrawal.
+See [Time](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.28/#time-v1-meta).
+**Validation:** Optional: \&#123;\&#125;
 </ParamField>
 </Accordion>
 
@@ -6267,6 +6390,85 @@ Enabled overrides auto-detection. nil = auto-detect.
 </ParamField>
 </Accordion>
 
+<Accordion id="l2configuration" title="L2Configuration">
+L2Configuration holds the platform settings the operator compiles into the
+frontend of every DynamoGraphDeployment that sets spec.l2. L2 is available
+to graphs only when DiscoverySeed or Seed is set; otherwise spec.l2 is
+reported as not accepted.
+
+
+**Kind:** `type`
+**Appears in:** [OperatorConfiguration](#operatorconfiguration)
+
+<ParamField path="discoverySeed" type="string">
+DiscoverySeed is the `https://host[:port]` URL of the L2 environment's Stargate replica list. L2 frontends receive it as DYN_L2_DISCOVERY_SEED and dial every listed Stargate replica. Mutually exclusive with Seed.
+**Validation:** Optional: \&#123;\&#125;
+</ParamField>
+
+<ParamField path="seed" type="string">
+Seed is the `host:port` of a single Stargate replica (or its regional ingress), dialed without the replica list. L2 frontends receive it as DYN_L2_SEED. For tests and single-replica environments such as a local k3d harness. Mutually exclusive with DiscoverySeed.
+**Validation:** Optional: \&#123;\&#125;
+</ParamField>
+
+<ParamField path="tls" type="L2TLSConfiguration">
+TLS configures how L2 frontends verify Stargate's certificate.
+See [L2TLSConfiguration](#l2tlsconfiguration).
+**Validation:** Optional: \&#123;\&#125;
+</ParamField>
+
+<ParamField path="clusterID" type="string">
+ClusterID names this cluster in the pool ID the operator reports in status (`<clusterID>/<namespace>/<dgd>-l2`). Stargate takes the cluster from the token issuer, so this value is informational and should equal the cluster ID of this cluster's issuer registry entry.
+**Validation:** Optional: \&#123;\&#125;
+</ParamField>
+
+<ParamField path="defaultInputTPSCapacity" type="float">
+DefaultInputTPSCapacity is each L2 frontend replica's prefill capacity in input tokens per second, published to L2 as the replica's maximum input rate (DYN_L2_INPUT_TPS_CAPACITY). Unset, L2 weighs the pool by its measured rate. Must be positive.
+**Validation:** Optional: \&#123;\&#125;
+</ParamField>
+
+<ParamField path="allowedFeatures" type="string array">
+AllowedFeatures lists the L2 optimization features the platform allows pools on this cluster to declare, by pool-link wire name (for example `kv_aware_selection`). A pool declares a feature only when it is supported by the Dynamo frontend, listed here and requested in the graph's spec.l2.features. Empty allows none.
+**Validation:** Optional: \&#123;\&#125;
+</ParamField>
+
+<ParamField path="withdrawalTimeout" type="Duration" default="2m">
+WithdrawalTimeout bounds how long the operator waits, after removing a pool's declaration, for every frontend replica to report that it left L2 before it releases the `l2.nvidia.com/pool` finalizer anyway.
+See [Duration](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.28/#duration-v1-meta).
+**Validation:** Optional: \&#123;\&#125;
+</ParamField>
+
+<ParamField path="statusInterval" type="Duration" default="15s">
+StatusInterval is how often the operator re-reads the frontends' L2 membership metrics while a graph has spec.l2 or is being withdrawn.
+See [Duration](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.28/#duration-v1-meta).
+**Validation:** Optional: \&#123;\&#125;
+</ParamField>
+</Accordion>
+
+<Accordion id="l2tlsconfiguration" title="L2TLSConfiguration">
+L2TLSConfiguration configures how L2 frontends verify Stargate's
+certificate. Exactly one of CABundle and Insecure must be set when L2 is
+available.
+
+
+**Kind:** `type`
+**Appears in:** [L2Configuration](#l2configuration)
+
+<ParamField path="caBundle" type="string">
+CABundle is the PEM bundle of the L2 private CA that signs Stargate's certificates. The operator copies it into each pool's platform ConfigMap and points the frontend at it (DYN_L2_TLS_CA_PATH).
+**Validation:** Optional: \&#123;\&#125;
+</ParamField>
+
+<ParamField path="serverName" type="string">
+ServerName is the TLS server name of the Seed replica (DYN_L2_TLS_SERVER_NAME). Valid only with Seed: listed replicas are dialed with the server name the replica list names.
+**Validation:** Optional: \&#123;\&#125;
+</ParamField>
+
+<ParamField path="insecure" type="boolean">
+Insecure skips verification of Stargate's certificate (DYN_L2_TLS_INSECURE). For local development only; the pool token is then presented to an unverified peer.
+**Validation:** Optional: \&#123;\&#125;
+</ParamField>
+</Accordion>
+
 <Accordion id="lpxconfiguration" title="LPXConfiguration">
 LPXConfiguration holds LPX scheduler integration and model-registry settings.
 
@@ -6565,6 +6767,12 @@ See [SecurityConfiguration](#securityconfiguration).
 LPX scheduler integration and model-registry configuration.
 See [LPXConfiguration](#lpxconfiguration).
 **Validation:** Required: \&#123;\&#125;
+</ParamField>
+
+<ParamField path="l2" type="L2Configuration">
+L2 holds the platform settings of L2 pools declared with a DynamoGraphDeployment's spec.l2: discovery seed, trust, cluster ID, default capacity and the feature allow-list.
+See [L2Configuration](#l2configuration).
+**Validation:** Optional: \&#123;\&#125;
 </ParamField>
 </Accordion>
 
