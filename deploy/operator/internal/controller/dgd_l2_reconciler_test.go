@@ -12,9 +12,11 @@ import (
 
 	configv1alpha1 "github.com/ai-dynamo/dynamo/deploy/operator/api/config/v1alpha1"
 	"github.com/ai-dynamo/dynamo/deploy/operator/api/v1beta1"
+	"github.com/ai-dynamo/dynamo/deploy/operator/internal/consts"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/controller/components/l2"
 	podcontroller "github.com/ai-dynamo/dynamo/deploy/operator/internal/controller/pods"
 	"github.com/stretchr/testify/require"
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -397,6 +399,70 @@ func TestL2NewGenerationInvalidatesReadings(t *testing.T) {
 			if test.wantReason != v1beta1.DGDL2ReasonNoReplicas {
 				t.Log("While L2Routable is Unknown the status interval is requeued, since a pass that reads the same wakes nothing")
 				require.Equal(t, 15*time.Second, result.RequeueAfter)
+			}
+		})
+	}
+}
+
+// D-DEP-13 (SRD MDL-16): a DGD whose status.l2 was lost, without spec.l2 or
+// the finalizer, still retires the pool's objects it controls once no wired
+// Pod runs, and keeps them while one does; a graph without them is left
+// alone.
+func TestL2StatusLossStillRetiresThePoolObjects(t *testing.T) {
+	for _, test := range []struct {
+		name        string
+		objects     bool
+		wiredPod    bool
+		wantDeleted bool
+		wantRequeue bool
+	}{
+		{name: "pool objects and no wired Pod: they go", objects: true, wantDeleted: true},
+		{name: "pool objects and a wired Pod: they stay and the operator looks again", objects: true, wiredPod: true, wantRequeue: true},
+		{name: "no pool objects: nothing to do"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Log("A DGD without spec.l2, the finalizer or status.l2")
+			scheme := runtime.NewScheme()
+			require.NoError(t, clientgoscheme.AddToScheme(scheme))
+			require.NoError(t, v1beta1.AddToScheme(scheme))
+			dgd := &v1beta1.DynamoGraphDeployment{Name: "graph", Namespace: "ns", UID: "graph-uid", Generation: 5,
+				Spec: v1beta1.DynamoGraphDeploymentSpec{Components: []v1beta1.DynamoComponentDeploymentSharedSpec{
+					{ComponentName: "frontend", ComponentType: v1beta1.ComponentTypeFrontend}}}}
+			owner := []metav1.OwnerReference{{APIVersion: v1beta1.GroupVersion.String(), Kind: "DynamoGraphDeployment", Name: "graph", UID: "graph-uid", Controller: new(true)}}
+			objects := []client.Object{dgd}
+			if test.objects {
+				objects = append(objects,
+					&corev1.ServiceAccount{Name: "graph-l2", Namespace: "ns", OwnerReferences: owner},
+					&corev1.ConfigMap{Name: "graph-l2", Namespace: "ns", OwnerReferences: owner},
+					&corev1.ConfigMap{Name: "graph-l2-platform", Namespace: "ns", OwnerReferences: owner})
+			}
+			if test.wiredPod {
+				objects = append(objects,
+					&v1beta1.DynamoComponentDeployment{Name: "graph-frontend", Namespace: "ns", UID: "dcd-uid", OwnerReferences: owner},
+					&appsv1.Deployment{Name: "graph-frontend", Namespace: "ns", UID: "deploy-uid", OwnerReferences: []metav1.OwnerReference{{
+						APIVersion: v1beta1.GroupVersion.String(), Kind: "DynamoComponentDeployment", Name: "graph-frontend", UID: "dcd-uid", Controller: new(true)}}},
+					&corev1.Pod{Name: "graph-frontend-abc12-x", Namespace: "ns", UID: "pod-uid",
+						Labels: map[string]string{consts.KubeLabelDynamoGraphDeploymentName: "graph", consts.KubeLabelDynamoComponent: "frontend",
+							appsv1.DefaultDeploymentUniqueLabelKey: "abc12"},
+						OwnerReferences: []metav1.OwnerReference{{APIVersion: "apps/v1", Kind: "ReplicaSet", Name: "graph-frontend-abc12", UID: "rs-uid", Controller: new(true)}},
+						Spec:            corev1.PodSpec{ServiceAccountName: "graph-l2"},
+						Status:          corev1.PodStatus{Phase: corev1.PodRunning, PodIP: "10.0.0.1"}})
+			}
+			kube := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objects...).WithStatusSubresource(dgd).
+				WithIndex(&corev1.Pod{}, podcontroller.ComponentIndex, podcontroller.ComponentIndexValues).Build()
+			config := &configv1alpha1.OperatorConfiguration{L2: configv1alpha1.L2Configuration{
+				Seed: "stargate:4433", TLS: configv1alpha1.L2TLSConfiguration{Insecure: true},
+				WithdrawalTimeout: metav1.Duration{Duration: time.Hour}, StatusInterval: metav1.Duration{Duration: 15 * time.Second}}}
+			reconciler := newDGDL2Reconciler(kube, nil, config, l2.NewObserver(kube, nil, time.Second))
+			require.NoError(t, kube.Get(t.Context(), client.ObjectKeyFromObject(dgd), dgd))
+
+			t.Log("Reconcile")
+			result, err := reconciler.Reconcile(t.Context(), dgd)
+			require.NoError(t, err)
+			require.Equal(t, test.wantRequeue, result.RequeueAfter > 0)
+			for _, object := range []client.Object{&corev1.ServiceAccount{}, &corev1.ConfigMap{}} {
+				err := kube.Get(t.Context(), client.ObjectKey{Namespace: "ns", Name: "graph-l2"}, object)
+				require.Equal(t, test.wantDeleted || !test.objects, apierrors.IsNotFound(err), "%T: %v", object, err)
 			}
 		})
 	}

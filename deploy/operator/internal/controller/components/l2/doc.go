@@ -46,10 +46,13 @@
 //     L2Routable and L2Coverage are Unknown with reason Pending, with no
 //     event, until a read shows a member, PoolWithdrawnByStargate or a
 //     configuration refusal code, at most one minute. A replica whose gauges
-//     show it has not read the current declaration also reads Pending, never
-//     a stale False. Full coverage has the Pylon Operator's reason,
-//     AllStargates; status.l2 carries the pool ID and, while declared, the
-//     routing key.
+//     show it has not applied the current declaration reads Pending for
+//     DeclarationNotAppliedGrace (3 minutes) after status.l2.declaredAt, then
+//     L2Routable is False with reason DeclarationNotApplied; a configuration
+//     refusal ranks above both. The L2Routable reasons follow the order both
+//     operators share (Snapshot.Conditions). Full coverage has the Pylon
+//     Operator's reason, AllStargates; status.l2 carries the pool ID and,
+//     while declared, the routing key.
 //   - D-DEP-13 (SRD MDL-16, PRL-02): withdrawal removes the `pool.json` key,
 //     never the ConfigMap, and the finalizer `l2.nvidia.com/pool` is the
 //     durable marker that the frontend carries L2 wiring. The finalizer is

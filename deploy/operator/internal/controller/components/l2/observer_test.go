@@ -153,7 +153,7 @@ func TestObserverPassesOwnPodsReuseAndEvents(t *testing.T) {
 	observer.Observe(t.Context(), graph)
 	snapshot, _ = observer.Snapshot(graph)
 	require.True(t, snapshot.Pods[1].Reused)
-	routable, _ := snapshot.Conditions(1, 0)
+	routable, _ := snapshot.Conditions(1, Declared{}, clock)
 	require.Equal(t, metav1.ConditionTrue, routable.Status)
 	require.False(t, snapshot.Withdrawn(clock.Add(-time.Hour), 1), "a reused reading never proves a withdrawal")
 
@@ -162,7 +162,7 @@ func TestObserverPassesOwnPodsReuseAndEvents(t *testing.T) {
 	observer.Observe(t.Context(), graph)
 	snapshot, _ = observer.Snapshot(graph)
 	require.False(t, snapshot.Pods[1].Known())
-	routable, coverage := snapshot.Conditions(1, 0)
+	routable, coverage := snapshot.Conditions(1, Declared{}, clock)
 	require.Equal(t, metav1.ConditionUnknown, routable.Status)
 	require.Equal(t, v1beta1.DGDL2ReasonMetricsUnavailable, routable.Reason)
 	require.Equal(t, metav1.ConditionUnknown, coverage.Status)

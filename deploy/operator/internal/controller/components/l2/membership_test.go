@@ -179,8 +179,12 @@ func TestSnapshotConditions(t *testing.T) {
 	refusedAsWithdrawn := ReplicaMembership{Proxy: true, NotMember: 2, Refusals: map[string]int64{RefusalPoolWithdrawn: 2},
 		Withdrawal: &ReplicaWithdrawal{Cause: WithdrawalRefused, Generation: declared}}
 	for _, test := range []struct {
-		name          string
-		declared      uint64
+		name     string
+		declared uint64
+		// writtenAgo is how long before now the declaration was written; with
+		// unknownWrite its write time is unknown.
+		writtenAgo    time.Duration
+		unknownWrite  bool
 		pods          []PodReading
 		wantRoutable  metav1.ConditionStatus
 		wantReason    string
@@ -225,7 +229,7 @@ func TestSnapshotConditions(t *testing.T) {
 			wantCoverage: metav1.ConditionFalse, wantCovReason: v1beta1.DGDL2ReasonNotRoutable},
 		{name: "after a re-declaration, a replica withdrawn at the older generation has not read it yet: Pending, not False", declared: declared + 1, pods: []PodReading{
 			{Pod: "f-0", Running: true, Scraped: true, Membership: refusedAsWithdrawn}},
-			wantRoutable: metav1.ConditionUnknown, wantReason: v1beta1.DGDL2ReasonPending, wantMessage: "frontend replicas f-0 have not read the declaration of generation 1796119200001 yet",
+			wantRoutable: metav1.ConditionUnknown, wantReason: v1beta1.DGDL2ReasonPending, wantMessage: "frontend replicas f-0 have not applied the declaration at generation 1796119200001 yet",
 			wantCoverage: metav1.ConditionUnknown, wantCovReason: v1beta1.DGDL2ReasonPending},
 		{name: "a replica that started without a declaration has not read it yet: Pending", declared: declared, pods: []PodReading{
 			{Pod: "f-0", Running: true, Scraped: true, Membership: withdrawnMembership(WithdrawalUndeclared, 0, 0)}},
@@ -236,10 +240,34 @@ func TestSnapshotConditions(t *testing.T) {
 			{Pod: "f-1", Running: true, Scraped: true, Membership: ReplicaMembership{Proxy: true, Member: 1, Withdrawal: &ReplicaWithdrawal{}}}},
 			wantRoutable: metav1.ConditionTrue, wantReason: v1beta1.DGDL2ReasonMember,
 			wantCoverage: metav1.ConditionTrue, wantCovReason: v1beta1.DGDL2ReasonAllStargates},
-		{name: "a reused reading never shows a replica pending", declared: declared + 1, pods: []PodReading{
+		{name: "a reused reading also shows a replica that has not applied the declaration", declared: declared + 1, pods: []PodReading{
 			{Pod: "f-0", Running: true, Reused: true, Membership: refusedAsWithdrawn}},
-			wantRoutable: metav1.ConditionFalse, wantReason: v1beta1.DGDL2ReasonNotMember, wantMessage: "pool_withdrawn (2)",
+			wantRoutable: metav1.ConditionUnknown, wantReason: v1beta1.DGDL2ReasonPending,
+			wantCoverage: metav1.ConditionUnknown, wantCovReason: v1beta1.DGDL2ReasonPending},
+		{name: "not applied within three minutes of the write: still Pending", declared: declared + 1, writtenAgo: 2*time.Minute + 50*time.Second, pods: []PodReading{
+			{Pod: "f-0", Running: true, Scraped: true, Membership: refusedAsWithdrawn}},
+			wantRoutable: metav1.ConditionUnknown, wantReason: v1beta1.DGDL2ReasonPending, wantMessage: "L2Routable is False with reason DeclarationNotApplied if they have not by",
+			wantCoverage: metav1.ConditionUnknown, wantCovReason: v1beta1.DGDL2ReasonPending},
+		{name: "not applied three minutes after the write: DeclarationNotApplied", declared: declared + 1, writtenAgo: 3 * time.Minute, pods: []PodReading{
+			{Pod: "f-0", Running: true, Scraped: true, Membership: refusedAsWithdrawn}},
+			wantRoutable: metav1.ConditionFalse, wantReason: v1beta1.DGDL2ReasonDeclarationNotApplied, wantMessage: "frontend replicas f-0 have not applied the declaration at generation 1796119200001",
 			wantCoverage: metav1.ConditionFalse, wantCovReason: v1beta1.DGDL2ReasonNotRoutable},
+		{name: "not applied with an unknown write time: the grace counts from now", declared: declared + 1, unknownWrite: true, pods: []PodReading{
+			{Pod: "f-0", Running: true, Scraped: true, Membership: refusedAsWithdrawn}},
+			wantRoutable: metav1.ConditionUnknown, wantReason: v1beta1.DGDL2ReasonPending,
+			wantCoverage: metav1.ConditionUnknown, wantCovReason: v1beta1.DGDL2ReasonPending},
+		{name: "a configuration refusal from another replica ranks above Pending", declared: declared + 1, pods: []PodReading{
+			{Pod: "f-0", Running: true, Scraped: true, Membership: refusedAsWithdrawn},
+			{Pod: "f-1", Running: true, Scraped: true, Membership: ReplicaMembership{Proxy: true, NotMember: 1, Refusals: map[string]int64{RefusalRoutingKeyConflict: 1},
+				Withdrawal: &ReplicaWithdrawal{}}}},
+			wantRoutable: metav1.ConditionFalse, wantReason: v1beta1.DGDL2ReasonNotMember, wantMessage: "routing_key_conflict (1)",
+			wantCoverage: metav1.ConditionFalse, wantCovReason: v1beta1.DGDL2ReasonNotRoutable},
+		{name: "a transient refusal does not rank above Pending", declared: declared + 1, pods: []PodReading{
+			{Pod: "f-0", Running: true, Scraped: true, Membership: refusedAsWithdrawn},
+			{Pod: "f-1", Running: true, Scraped: true, Membership: ReplicaMembership{Proxy: true, NotMember: 1, Refusals: map[string]int64{RefusalOther: 1},
+				Withdrawal: &ReplicaWithdrawal{}}}},
+			wantRoutable: metav1.ConditionUnknown, wantReason: v1beta1.DGDL2ReasonPending,
+			wantCoverage: metav1.ConditionUnknown, wantCovReason: v1beta1.DGDL2ReasonPending},
 		{name: "while the pool withdraws, a refused withdrawal is expected", pods: []PodReading{
 			{Pod: "f-0", Running: true, Scraped: true, Membership: refusedAsWithdrawn}},
 			wantRoutable: metav1.ConditionFalse, wantReason: v1beta1.DGDL2ReasonNotMember,
@@ -251,7 +279,12 @@ func TestSnapshotConditions(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			t.Log("Derive both conditions at the DGD generation")
-			routable, coverage := Snapshot{At: time.Now(), Pods: test.pods}.Conditions(7, test.declared)
+			now := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
+			written := Declared{Generation: test.declared, At: now.Add(-test.writtenAgo)}
+			if test.unknownWrite {
+				written.At = time.Time{}
+			}
+			routable, coverage := Snapshot{At: now, Pods: test.pods}.Conditions(7, written, now)
 			require.Equal(t, v1beta1.DGDConditionL2Routable, routable.Type)
 			require.Equal(t, v1beta1.DGDConditionL2Coverage, coverage.Type)
 			require.Equal(t, int64(7), routable.ObservedGeneration)
@@ -424,7 +457,8 @@ func TestRedeclarationConditions(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			t.Log("Derive both conditions inside the window")
-			routable, coverage, closed := window.Conditions(Snapshot{At: window.At.Add(time.Second), Pods: test.pods}, test.observed, 7, declared)
+			routable, coverage, closed := window.Conditions(Snapshot{At: window.At.Add(time.Second), Pods: test.pods}, test.observed, 7,
+				Declared{Generation: declared, At: window.At}, window.At.Add(time.Second))
 			require.Equal(t, test.wantStatus, routable.Status, routable.Message)
 			require.Equal(t, test.wantReason, routable.Reason)
 			require.Equal(t, test.wantClosed, closed)

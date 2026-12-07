@@ -21,24 +21,6 @@ const RedeclarationGrace = time.Minute
 // unroutable from readings taken before, or right after, it was declared
 // again.
 //
-// configurationRefusalCodes are the refusal codes by which Stargate says no
-// for a configuration reason (the Pylon Operator's set): conclusive on the
-// first read after a re-declaration, so they end its window.
-var configurationRefusalCodes = []string{RefusalNotAuthorized, RefusalRoutingKeyConflict, RefusalInvalidAnnouncement, RefusalRegistrationConflict}
-
-// refusedForConfiguration reports whether a running Pod's known reading
-// shows a configuration refusal code.
-func (s Snapshot) refusedForConfiguration() bool {
-	for _, pod := range s.Pods {
-		for _, code := range configurationRefusalCodes {
-			if pod.Running && pod.Known() && pod.Membership.Refusals[code] > 0 {
-				return true
-			}
-		}
-	}
-	return false
-}
-
 // Redeclaration is a pool's latest declaration after an in-place withdrawal,
 // kept by the Observer for RedeclarationGrace (Observer.OpenRedeclaration).
 // While it lasts, L2Routable and L2Coverage are Unknown with reason Pending,
@@ -59,19 +41,19 @@ type Redeclaration struct {
 }
 
 // Conditions returns L2Routable and L2Coverage at generation (the DGD's
-// metadata.generation) for a pool declared at declared, inside the window
-// r, from the latest pass (observed false before one), and whether the
-// window ends. A pass that shows a member, Stargate's refusal of declared
+// metadata.generation) for the pool's declaration declared at now, inside
+// the window r, from the latest pass (observed false before one), and
+// whether the window ends. A pass that shows a member, Stargate's refusal of declared
 // as withdrawn, or a configuration refusal (configurationRefusalCodes) is
 // reported as it is and ends the window; one whose membership is Unknown is
 // reported as it is; otherwise, and before the first pass, both conditions
 // are Unknown with reason Pending. The transient refusals after a
 // re-declaration (`pool_withdrawn` from the old tombstone,
 // `stale_incarnation`, `other` for a stream that ended) stay Pending.
-func (r Redeclaration) Conditions(snapshot Snapshot, observed bool, generation int64, declared uint64) (routable, coverage metav1.Condition, closed bool) {
+func (r Redeclaration) Conditions(snapshot Snapshot, observed bool, generation int64, declared Declared, now time.Time) (routable, coverage metav1.Condition, closed bool) {
 	why := "no read of the frontends' metrics has completed since then"
 	if observed {
-		routable, coverage = snapshot.Conditions(generation, declared)
+		routable, coverage = snapshot.Conditions(generation, declared, now)
 		switch {
 		case routable.Status == metav1.ConditionTrue, routable.Reason == v1beta1.DGDL2ReasonPoolWithdrawnByStargate, snapshot.refusedForConfiguration():
 			return routable, coverage, true

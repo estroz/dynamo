@@ -151,9 +151,16 @@ func (r *dgdL2Reconciler) Reconcile(ctx context.Context, dgd *nvidiacomv1beta1.D
 		return r.reconcileWithdrawal(ctx, dgd, resolution)
 	}
 
-	// Neither declared nor wired: a graph that never declared a pool has no L2 state.
+	// Neither declared nor wired: a graph that never declared a pool has no L2
+	// state, unless its status was lost while the pool's objects remain.
 	if resolution == nil && dgd.Status.L2 == nil {
-		return dgdL2Result{}, nil
+		retained, err := r.controlsPoolIdentity(ctx, dgd)
+		if err != nil {
+			return dgdL2Result{KeepConditions: true}, err
+		}
+		if !retained {
+			return dgdL2Result{}, nil
+		}
 	}
 
 	// After an in-place withdrawal (or a refusal) remove what the pool left
@@ -220,6 +227,24 @@ func (r *dgdL2Reconciler) retirePool(ctx context.Context, dgd *nvidiacomv1beta1.
 
 	// Nothing uses the pool any more.
 	return false, r.deletePoolObjects(ctx, dgd)
+}
+
+// D-DEP-13 (SRD MDL-16): with status.l2 lost, the pool's retained objects
+// are still found and retired.
+//
+// controlsPoolIdentity reports whether dgd controls the ServiceAccount
+// `<dgd>-l2`, one cached read. deletePoolObjects deletes it last, so while
+// any other pool object remains, it does too. dgd must not be nil.
+func (r *dgdL2Reconciler) controlsPoolIdentity(ctx context.Context, dgd *nvidiacomv1beta1.DynamoGraphDeployment) (bool, error) {
+	identity := &corev1.ServiceAccount{}
+	err := r.Get(ctx, types.NamespacedName{Namespace: dgd.Namespace, Name: l2.ServiceAccountName(dgd.Name)}, identity)
+	if apierrors.IsNotFound(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("read the L2 pool ServiceAccount: %w", err)
+	}
+	return metav1.IsControlledBy(identity, dgd), nil
 }
 
 // D-DEP-13 (SRD MDL-16): the retained declaration waits on a rollout, so its
@@ -333,7 +358,7 @@ func (r *dgdL2Reconciler) reconcileDeclared(ctx context.Context, dgd *nvidiacomv
 		}
 	}
 	accepted := l2AcceptedCondition(dgd.Generation, metav1.ConditionTrue, resolution.Reason, message)
-	routable, coverage, requeue := r.membershipConditions(dgd, declaration.Generation)
+	routable, coverage, requeue := r.membershipConditions(dgd, l2.Declared{Generation: declaration.Generation, At: status.DeclaredAt.Time})
 	return dgdL2Result{Accepted: &accepted, Routable: &routable, Coverage: &coverage, Status: status, RequeueAfter: requeue}, nil
 }
 
@@ -510,7 +535,7 @@ func (r *dgdL2Reconciler) reconcileWithdrawal(ctx context.Context, dgd *nvidiaco
 	snapshot, observed := r.observer.Snapshot(client.ObjectKeyFromObject(dgd))
 	withdrawn := observed && snapshot.Withdrawn(start, uint64(max(status.Generation, 0)))
 	if !expired && !withdrawn {
-		routable, coverage, _ := r.membershipConditions(dgd, 0)
+		routable, coverage, _ := r.membershipConditions(dgd, l2.Declared{})
 		return dgdL2Result{Accepted: withdrawing(), Routable: &routable, Coverage: &coverage, Status: status,
 			RequeueAfter: min(platform.StatusInterval.Duration, deadline.Sub(now))}, nil
 	}
@@ -669,21 +694,22 @@ func (r *dgdL2Reconciler) recordEvent(dgd *nvidiacomv1beta1.DynamoGraphDeploymen
 }
 
 // membershipConditions returns L2Routable and L2Coverage from the Observer's
-// latest pass for dgd, a pool declared at declared (0 while it withdraws),
+// latest pass for dgd, for its declaration declared (zero while it withdraws),
 // Unknown before its first pass. Inside a re-declaration window they follow
 // Redeclaration.Conditions, which may end the window. requeue is the status
 // interval while L2Routable is Unknown (no pass yet, Pending, or unreadable
 // metrics), since a pass that reads the same as the one before enqueues
 // nothing, and at most the end of an open window; else 0. dgd must not be
 // nil.
-func (r *dgdL2Reconciler) membershipConditions(dgd *nvidiacomv1beta1.DynamoGraphDeployment, declared uint64) (routable, coverage metav1.Condition, requeue time.Duration) {
+func (r *dgdL2Reconciler) membershipConditions(dgd *nvidiacomv1beta1.DynamoGraphDeployment, declared l2.Declared) (routable, coverage metav1.Condition, requeue time.Duration) {
 	key := client.ObjectKeyFromObject(dgd)
 	interval := r.config.L2.StatusInterval.Duration
+	now := time.Now()
 	snapshot, observed := r.observer.Snapshot(key)
 
 	// D-DEP-12 (SRD MDL-15, OBS-11): right after a re-declaration, Pending.
-	if window, open := r.observer.Redeclaration(key); open && declared != 0 {
-		routable, coverage, closed := window.Conditions(snapshot, observed, dgd.Generation, declared)
+	if window, open := r.observer.Redeclaration(key); open && declared.Generation != 0 {
+		routable, coverage, closed := window.Conditions(snapshot, observed, dgd.Generation, declared, now)
 		if closed {
 			r.observer.CloseRedeclaration(key)
 		} else {
@@ -695,7 +721,7 @@ func (r *dgdL2Reconciler) membershipConditions(dgd *nvidiacomv1beta1.DynamoGraph
 		return routable, coverage, requeue
 	}
 	if observed {
-		routable, coverage = snapshot.Conditions(dgd.Generation, declared)
+		routable, coverage = snapshot.Conditions(dgd.Generation, declared, now)
 		if routable.Status == metav1.ConditionUnknown {
 			requeue = interval
 		}

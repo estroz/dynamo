@@ -182,6 +182,10 @@ const (
 	DGDL2ReasonMember = "Member"
 	// DGDL2ReasonNotMember: frontend replicas report no Stargate membership.
 	DGDL2ReasonNotMember = "NotMember"
+	// DGDL2ReasonDeclarationNotApplied (L2Routable, False): frontend replicas have not applied the
+	// current declaration within three minutes of its writing (status.l2.declaredAt), and no replica is
+	// a member.
+	DGDL2ReasonDeclarationNotApplied = "DeclarationNotApplied"
 	// DGDL2ReasonPoolWithdrawnByStargate: a frontend replica withdrew the pool because Stargate
 	// refused its declared generation as withdrawn; a higher generation is needed to rejoin.
 	DGDL2ReasonPoolWithdrawnByStargate = "PoolWithdrawnByStargate"
@@ -195,8 +199,9 @@ const (
 	DGDL2ReasonAllStargates = "AllStargates"
 	// DGDL2ReasonPending (L2Routable and L2Coverage, Unknown): the pool was declared again and no read
 	// shows a frontend replica a member yet (at most one minute, as in the Pylon Operator), or frontend
-	// replicas have not applied the current declaration yet (the kubelet refreshes a mounted ConfigMap
-	// within about a minute), so their membership says nothing about it.
+	// replicas have not applied the current declaration yet, within three minutes of its writing (the
+	// kubelet refreshes a mounted ConfigMap within about a minute), so their membership says nothing
+	// about it.
 	DGDL2ReasonPending = "Pending"
 	// DGDL2ReasonPartialCoverage: no frontend replica is a member of every Stargate replica.
 	DGDL2ReasonPartialCoverage = "PartialCoverage"
