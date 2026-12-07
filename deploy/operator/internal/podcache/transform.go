@@ -247,6 +247,11 @@ func projectLastTerminationState(in corev1.ContainerState) corev1.ContainerState
 
 func projectContainerState(in corev1.ContainerState) corev1.ContainerState {
 	out := corev1.ContainerState{}
+	// D-DEP-12 (SRD MDL-15): the L2 status bound for a frontend that lists no
+	// Stargate replica counts from its container's start.
+	if in.Running != nil {
+		out.Running = &corev1.ContainerStateRunning{StartedAt: in.Running.StartedAt}
+	}
 	if in.Waiting != nil {
 		out.Waiting = &corev1.ContainerStateWaiting{
 			Reason:  in.Waiting.Reason,

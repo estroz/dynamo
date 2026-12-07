@@ -179,8 +179,11 @@ func TestSnapshotConditions(t *testing.T) {
 	refusedAsWithdrawn := ReplicaMembership{Proxy: true, NotMember: 2, Refusals: map[string]int64{RefusalPoolWithdrawn: 2},
 		Withdrawal: &ReplicaWithdrawal{Cause: WithdrawalRefused, Generation: declared}}
 	for _, test := range []struct {
-		name     string
-		declared uint64
+		name string
+		// declared is the declared generation, declaredGeneration when 0
+		// unless withdrawing (no declaration).
+		declared    uint64
+		withdrawing bool
 		// writtenAgo is how long before now the declaration was written; with
 		// unknownWrite its write time is unknown.
 		writtenAgo    time.Duration
@@ -248,7 +251,7 @@ func TestSnapshotConditions(t *testing.T) {
 			{Pod: "f-0", Running: true, Scraped: true, Membership: ReplicaMembership{Proxy: true, Member: 1, NotMember: 1,
 				Refusals: map[string]int64{RefusalNotAuthorized: 1}, Listed: new(int64(0))}}},
 			wantRoutable: metav1.ConditionTrue, wantReason: v1beta1.DGDL2ReasonMember,
-			wantCoverage: metav1.ConditionFalse, wantCovReason: v1beta1.DGDL2ReasonNotRoutable},
+			wantCoverage: metav1.ConditionUnknown, wantCovReason: v1beta1.DGDL2ReasonPending},
 		{name: "a sibling with an empty replica list does not hide full coverage", pods: []PodReading{
 			{Pod: "f-0", Running: true, Scraped: true, Membership: ReplicaMembership{Proxy: true, NotMember: 1, Refusals: map[string]int64{RefusalNotAuthorized: 1}, Listed: new(int64(0))}},
 			{Pod: "f-1", Running: true, Scraped: true, Membership: ReplicaMembership{Proxy: true, Member: 2, Listed: new(int64(2))}}},
@@ -282,9 +285,38 @@ func TestSnapshotConditions(t *testing.T) {
 				Withdrawal: &ReplicaWithdrawal{}}}},
 			wantRoutable: metav1.ConditionUnknown, wantReason: v1beta1.DGDL2ReasonPending,
 			wantCoverage: metav1.ConditionUnknown, wantCovReason: v1beta1.DGDL2ReasonPending},
-		{name: "while the pool withdraws, a refused withdrawal is expected", pods: []PodReading{
+		{name: "while the pool withdraws, a refused withdrawal is NotAccepted", withdrawing: true, pods: []PodReading{
 			{Pod: "f-0", Running: true, Scraped: true, Membership: refusedAsWithdrawn}},
+			wantRoutable: metav1.ConditionFalse, wantReason: v1beta1.DGDL2ReasonNotAccepted,
+			wantCoverage: metav1.ConditionFalse, wantCovReason: v1beta1.DGDL2ReasonNotRoutable},
+		{name: "while the pool withdraws, NotAccepted ranks above no running replica and unreadable metrics", withdrawing: true, pods: []PodReading{
+			{Pod: "f-0", Running: true}},
+			wantRoutable: metav1.ConditionFalse, wantReason: v1beta1.DGDL2ReasonNotAccepted,
+			wantCoverage: metav1.ConditionFalse, wantCovReason: v1beta1.DGDL2ReasonNotRoutable},
+		{name: "a refused declaration ranks first: NotAccepted beside a member", withdrawing: true, pods: []PodReading{
+			{Pod: "f-0", Running: true, Scraped: true, Membership: member}},
+			wantRoutable: metav1.ConditionFalse, wantReason: v1beta1.DGDL2ReasonNotAccepted,
+			wantCoverage: metav1.ConditionFalse, wantCovReason: v1beta1.DGDL2ReasonNotRoutable},
+		{name: "no replica reports a Stargate replica yet: Pending, not NotMember", writtenAgo: 2 * time.Minute, pods: []PodReading{
+			{Pod: "f-0", Running: true, Scraped: true, Membership: ReplicaMembership{Proxy: true, Withdrawal: &ReplicaWithdrawal{}}}},
+			wantRoutable: metav1.ConditionUnknown, wantReason: v1beta1.DGDL2ReasonPending, wantMessage: "no frontend replica reports a Stargate replica yet",
+			wantCoverage: metav1.ConditionUnknown, wantCovReason: v1beta1.DGDL2ReasonPending},
+		{name: "no replica reports a Stargate replica three minutes after the declaration and its start: NotMember, naming the seed and ingress", writtenAgo: 3 * time.Minute, pods: []PodReading{
+			{Pod: "f-0", Running: true, Scraped: true, Started: time.Date(2026, 12, 7, 11, 50, 0, 0, time.UTC), Membership: ReplicaMembership{Proxy: true, Withdrawal: &ReplicaWithdrawal{}}}},
+			wantRoutable: metav1.ConditionFalse, wantReason: v1beta1.DGDL2ReasonNotMember, wantMessage: "check the L2 seed",
+			wantCoverage: metav1.ConditionFalse, wantCovReason: v1beta1.DGDL2ReasonNotRoutable},
+		{name: "a proxy that restarted a minute ago and lists no Stargate replica yet: a fresh start, Pending", writtenAgo: time.Hour, pods: []PodReading{
+			{Pod: "f-0", Running: true, Scraped: true, Started: time.Date(2026, 12, 7, 11, 59, 0, 0, time.UTC), Membership: ReplicaMembership{Proxy: true, Withdrawal: &ReplicaWithdrawal{}}}},
+			wantRoutable: metav1.ConditionUnknown, wantReason: v1beta1.DGDL2ReasonPending, wantMessage: "if none does by 2026-12-07T12:02:00Z",
+			wantCoverage: metav1.ConditionUnknown, wantCovReason: v1beta1.DGDL2ReasonPending},
+		{name: "the earliest proxy start counts, not a later restart of a sibling", writtenAgo: time.Hour, pods: []PodReading{
+			{Pod: "f-0", Running: true, Scraped: true, Started: time.Date(2026, 12, 7, 11, 0, 0, 0, time.UTC), Membership: ReplicaMembership{Proxy: true, Withdrawal: &ReplicaWithdrawal{}}},
+			{Pod: "f-1", Running: true, Scraped: true, Started: time.Date(2026, 12, 7, 11, 59, 0, 0, time.UTC), Membership: ReplicaMembership{Proxy: true, Withdrawal: &ReplicaWithdrawal{}}}},
 			wantRoutable: metav1.ConditionFalse, wantReason: v1beta1.DGDL2ReasonNotMember,
+			wantCoverage: metav1.ConditionFalse, wantCovReason: v1beta1.DGDL2ReasonNotRoutable},
+		{name: "a frontend without L2 metrics long after the declaration is reported from readiness, never NotMember", writtenAgo: time.Hour, pods: []PodReading{
+			{Pod: "f-0", Running: true, Scraped: true, Started: time.Date(2026, 12, 7, 11, 0, 0, 0, time.UTC)}},
+			wantRoutable: metav1.ConditionFalse, wantReason: v1beta1.DGDL2ReasonProxyNotRunning,
 			wantCoverage: metav1.ConditionFalse, wantCovReason: v1beta1.DGDL2ReasonNotRoutable},
 		{name: "members of some Stargate replicas only", pods: []PodReading{
 			{Pod: "f-0", Running: true, Scraped: true, Membership: ReplicaMembership{Proxy: true, Member: 1, Unresponsive: 1}},
@@ -294,7 +326,14 @@ func TestSnapshotConditions(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			t.Log("Derive both conditions at the DGD generation")
 			now := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
-			written := Declared{Generation: test.declared, At: now.Add(-test.writtenAgo)}
+			generation := test.declared
+			if generation == 0 && !test.withdrawing {
+				generation = declared
+			}
+			written := Declared{Generation: generation, At: now.Add(-test.writtenAgo)}
+			if test.withdrawing {
+				written = Declared{}
+			}
 			if test.unknownWrite {
 				written.At = time.Time{}
 			}

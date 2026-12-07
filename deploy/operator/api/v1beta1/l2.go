@@ -184,6 +184,9 @@ const (
 	DGDL2ReasonProxyNotRunning = "ProxyNotRunning"
 	// DGDL2ReasonNotRoutable: L2Coverage cannot hold while L2Routable is False.
 	DGDL2ReasonNotRoutable = "NotRoutable"
+	// DGDL2ReasonNotAccepted (L2Routable, False): L2Accepted is False and the pool is withdrawn, or
+	// is withdrawing with no frontend replica known to be a member.
+	DGDL2ReasonNotAccepted = "NotAccepted"
 	// DGDL2ReasonMember: at least one frontend replica is a member of a Stargate replica.
 	DGDL2ReasonMember = "Member"
 	// DGDL2ReasonNotMember: frontend replicas report no Stargate membership.

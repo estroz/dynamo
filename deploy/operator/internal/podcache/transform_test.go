@@ -7,6 +7,7 @@ package podcache
 
 import (
 	"testing"
+	"time"
 
 	podcontract "github.com/ai-dynamo/snapshot/api/podcontract"
 	"github.com/stretchr/testify/assert"
@@ -122,6 +123,10 @@ func TestProjectConsumerContract(t *testing.T) {
 					}},
 				},
 				{
+					Name:  "main",
+					State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{StartedAt: metav1.NewTime(time.Date(2026, 12, 7, 9, 0, 0, 0, time.UTC))}},
+				},
+				{
 					Name:         "worker",
 					RestartCount: 2,
 					State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{
@@ -169,10 +174,12 @@ func TestProjectConsumerContract(t *testing.T) {
 		assert.Equal(t, corev1.Container{Name: "main", Command: []string{"python"}, Args: []string{"-m", "dynamo"},
 			Ports: []corev1.ContainerPort{{Name: "http", ContainerPort: 8000}}}, got.Spec.Containers[0])
 	})
-	t.Run("L2 membership retains the Pod IP, named container ports and the service account", func(t *testing.T) {
+	t.Run("L2 membership retains the Pod IP, named container ports, the service account and the container start", func(t *testing.T) {
 		assert.Equal(t, "graph-l2", got.Spec.ServiceAccountName)
 		assert.Equal(t, "10.0.0.1", got.Status.PodIP)
 		assert.Equal(t, []corev1.ContainerPort{{Name: "http", ContainerPort: 8000}}, got.Spec.Containers[0].Ports)
+		assert.Equal(t, corev1.ContainerState{Running: &corev1.ContainerStateRunning{StartedAt: metav1.NewTime(time.Date(2026, 12, 7, 9, 0, 0, 0, time.UTC))}},
+			got.Status.ContainerStatuses[1].State)
 	})
 	t.Run("snapshot retains restore state", func(t *testing.T) {
 		assert.Empty(t, got.Spec.SchedulerName)
@@ -187,10 +194,10 @@ func TestProjectConsumerContract(t *testing.T) {
 	})
 	t.Run("failover DGDR GMS replacement and Recreate retain status state", func(t *testing.T) {
 		assert.Equal(t, corev1.PodRunning, got.Status.Phase)
-		require.Len(t, got.Status.ContainerStatuses, 2)
+		require.Len(t, got.Status.ContainerStatuses, 3)
 		assert.Equal(t, "ImagePullBackOff", got.Status.ContainerStatuses[0].State.Waiting.Reason)
-		assert.Equal(t, int32(17), got.Status.ContainerStatuses[1].State.Terminated.ExitCode)
-		assert.Equal(t, "worker failed", got.Status.ContainerStatuses[1].State.Terminated.Message)
+		assert.Equal(t, int32(17), got.Status.ContainerStatuses[2].State.Terminated.ExitCode)
+		assert.Equal(t, "worker failed", got.Status.ContainerStatuses[2].State.Terminated.Message)
 		require.Len(t, got.Status.InitContainerStatuses, 2)
 		assert.Equal(t, "ErrImagePull", got.Status.InitContainerStatuses[0].State.Waiting.Reason)
 		assert.Equal(t, "GMS failed", got.Status.InitContainerStatuses[1].State.Terminated.Message)
@@ -198,10 +205,10 @@ func TestProjectConsumerContract(t *testing.T) {
 	})
 	t.Run("crash-loop detection retains restart counts and last exit", func(t *testing.T) {
 		assert.Equal(t, int32(7), got.Status.ContainerStatuses[0].RestartCount)
-		assert.Equal(t, int32(2), got.Status.ContainerStatuses[1].RestartCount)
+		assert.Equal(t, int32(2), got.Status.ContainerStatuses[2].RestartCount)
 		assert.Equal(t, corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{
 			ExitCode: 1, Reason: "Error",
-		}}, got.Status.ContainerStatuses[1].LastTerminationState)
+		}}, got.Status.ContainerStatuses[2].LastTerminationState)
 		assert.Nil(t, got.Status.ContainerStatuses[0].LastTerminationState.Terminated)
 		assert.Equal(t, int32(3), got.Status.InitContainerStatuses[0].RestartCount)
 	})
@@ -224,8 +231,8 @@ func TestProjectConsumerContract(t *testing.T) {
 		assert.Empty(t, got.Spec.Containers[0].Env)
 		assert.Empty(t, got.Spec.Containers[0].Resources)
 		assert.Empty(t, got.Status.ContainerStatuses[0].Image)
-		assert.Zero(t, got.Status.ContainerStatuses[1].State.Terminated.Signal)
-		assert.Empty(t, got.Status.ContainerStatuses[1].State.Terminated.ContainerID)
+		assert.Zero(t, got.Status.ContainerStatuses[2].State.Terminated.Signal)
+		assert.Empty(t, got.Status.ContainerStatuses[2].State.Terminated.ContainerID)
 	})
 
 	first := got.DeepCopy()

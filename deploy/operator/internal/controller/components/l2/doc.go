@@ -53,8 +53,22 @@
 //     refusal ranks above both, Pods being deleted are not counted, and the
 //     Member message names such replicas. A replica with an empty Stargate
 //     replica list covers nothing (its one tracked entry may be the list
-//     seed's refusal), and with no listed replica L2Coverage is False. The L2Routable reasons follow the order both
-//     operators share (Snapshot.Conditions). The names follow the Pylon
+//     seed's refusal), and with no listed replica L2Coverage is Unknown with
+//     reason Pending; so is L2Routable while the replicas whose pool proxy
+//     runs report no Stargate replica, for 3 minutes from the later of
+//     status.l2.declaredAt and the earliest start among those running Pods
+//     (a routine restart is a fresh start), then False with reason NotMember
+//     naming the seed and ingress to check (Pending is always Unknown). A
+//     replica without L2 metrics is reported from readiness (ProxyNotRunning,
+//     NoReplicas), never as NotMember, and without that bound. The Pod cache
+//     keeps the containers' start for it. While the declaration is refused or
+//     removed, during the withdrawal and, with spec.l2 still set, after its
+//     release, L2Routable is False with reason NotAccepted, ranked first
+//     whatever the replicas report, and L2Coverage False with reason
+//     NotRoutable; they are removed only with spec.l2. An Unknown L2Routable is requeued with a backoff of one to
+//     four status intervals, and at the end of a window or grace. The
+//     L2Routable reasons follow the order both operators share
+//     (Snapshot.Conditions). The names follow the Pylon
 //     Operator's: coverage AllStargates or Partial, L2Accepted
 //     FeaturesDropped, status.l2.withdrawnAt, the PoolRedeclared event, and
 //     one event per L2 condition status or reason change (Normal to True,
