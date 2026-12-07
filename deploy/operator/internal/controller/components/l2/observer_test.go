@@ -50,6 +50,23 @@ func (f *fakeMembership) scrape(_ context.Context, pod *corev1.Pod) (ReplicaMemb
 	return reading, nil
 }
 
+// gatedMembership answers every scrape with reading once a token arrives on
+// gate, after signalling started, so a test can act while a pass is in
+// flight.
+type gatedMembership struct {
+	reading ReplicaMembership
+	started chan struct{}
+	gate    chan struct{}
+}
+
+func (g *gatedMembership) scrape(_ context.Context, pod *corev1.Pod) (ReplicaMembership, error) {
+	g.started <- struct{}{}
+	<-g.gate
+	reading := g.reading
+	reading.Pod = pod.Name
+	return reading, nil
+}
+
 // controllerRef is a controller owner reference to kind/name/uid.
 func controllerRef(apiVersion, kind, name string, uid types.UID) []metav1.OwnerReference {
 	return []metav1.OwnerReference{{APIVersion: apiVersion, Kind: kind, Name: name, UID: uid, Controller: new(true)}}
@@ -195,4 +212,138 @@ func TestObserverStartRunsPasses(t *testing.T) {
 	t.Log("Stopping the manager stops the Observer")
 	cancel()
 	require.NoError(t, <-done)
+}
+
+// D-DEP-13 (SRD MDL-16, PRL-02): Invalidate discards the Snapshot and a pass
+// already in flight, never a pass begun after it, and wakes the graph at the
+// next pass even when it reads the same.
+func TestObserverInvalidate(t *testing.T) {
+	t.Log("A graph with one DCD-backed frontend Pod that reports no pool proxy")
+	scheme := runtime.NewScheme()
+	require.NoError(t, clientgoscheme.AddToScheme(scheme))
+	require.NoError(t, v1beta1.AddToScheme(scheme))
+	const graphUID = types.UID("graph-uid")
+	reader := fake.NewClientBuilder().WithScheme(scheme).
+		WithIndex(&corev1.Pod{}, podcontroller.ComponentIndex, podcontroller.ComponentIndexValues).
+		WithObjects(
+			&v1beta1.DynamoComponentDeployment{Name: "graph-frontend", Namespace: "ns", UID: "dcd-uid",
+				OwnerReferences: controllerRef("nvidia.com/v1beta1", "DynamoGraphDeployment", "graph", graphUID)},
+			&appsv1.Deployment{Name: "graph-frontend", Namespace: "ns", UID: "deploy-uid",
+				OwnerReferences: controllerRef("nvidia.com/v1beta1", "DynamoComponentDeployment", "graph-frontend", "dcd-uid")},
+			frontendPod("deployment-pod", "abc12", controllerRef("apps/v1", "ReplicaSet", "graph-frontend-abc12", "rs-uid")),
+		).Build()
+	membership := &gatedMembership{started: make(chan struct{}, 4), gate: make(chan struct{}, 4)}
+	observer := NewObserver(reader, membership.scrape, 10*time.Second)
+	graph := types.NamespacedName{Namespace: "ns", Name: "graph"}
+
+	t.Log("Invalidating a graph that is not tracked does nothing")
+	observer.Invalidate(graph)
+	_, found := observer.Snapshot(graph)
+	require.False(t, found)
+
+	t.Log("A pass records a Snapshot and wakes the graph")
+	observer.Track(ObserverTarget{Graph: graph, UID: graphUID, Frontends: []string{"frontend"}})
+	membership.gate <- struct{}{}
+	observer.Observe(t.Context(), graph)
+	<-membership.started
+	_, found = observer.Snapshot(graph)
+	require.True(t, found)
+	require.Len(t, observer.Events(), 1)
+	<-observer.Events()
+
+	t.Log("Invalidate discards the Snapshot")
+	observer.Invalidate(graph)
+	_, found = observer.Snapshot(graph)
+	require.False(t, found)
+
+	t.Log("A pass in flight when Invalidate comes records nothing")
+	done := make(chan struct{})
+	go func() {
+		observer.Observe(t.Context(), graph)
+		close(done)
+	}()
+	<-membership.started
+	observer.Invalidate(graph)
+	membership.gate <- struct{}{}
+	<-done
+	_, found = observer.Snapshot(graph)
+	require.False(t, found)
+	require.Empty(t, observer.Events())
+
+	t.Log("A pass begun after Invalidate records its Snapshot and wakes the graph, though it reads the same")
+	membership.gate <- struct{}{}
+	observer.Observe(t.Context(), graph)
+	<-membership.started
+	snapshot, found := observer.Snapshot(graph)
+	require.True(t, found)
+	require.Len(t, snapshot.Pods, 1)
+	require.True(t, snapshot.Pods[0].Scraped)
+	require.Len(t, observer.Events(), 1)
+	<-observer.Events()
+
+	t.Log("A DGD of the same name created again starts afresh: no Snapshot, and a pass in flight for the earlier DGD records nothing")
+	done = make(chan struct{})
+	go func() {
+		observer.Observe(t.Context(), graph)
+		close(done)
+	}()
+	<-membership.started
+	observer.Track(ObserverTarget{Graph: graph, UID: "graph-uid-2", Frontends: []string{"frontend"}})
+	_, found = observer.Snapshot(graph)
+	require.False(t, found)
+	membership.gate <- struct{}{}
+	<-done
+	_, found = observer.Snapshot(graph)
+	require.False(t, found)
+}
+
+// D-DEP-12 (SRD MDL-15, OBS-11): a re-declaration window lasts
+// RedeclarationGrace unless closed, survives Invalidate, and ends with the
+// graph's observation.
+func TestObserverRedeclarationWindow(t *testing.T) {
+	t.Log("An Observer with a settable clock and one tracked graph")
+	observer := NewObserver(nil, nil, 10*time.Second)
+	clock := time.Date(2026, 12, 7, 10, 0, 0, 0, time.UTC)
+	observer.now = func() time.Time { return clock }
+	graph := types.NamespacedName{Namespace: "ns", Name: "graph"}
+
+	t.Log("A graph that is not tracked opens no window")
+	observer.OpenRedeclaration(graph, 7)
+	_, open := observer.Redeclaration(graph)
+	require.False(t, open)
+
+	t.Log("An open window stands across Invalidate until the grace passes")
+	observer.Track(ObserverTarget{Graph: graph})
+	observer.OpenRedeclaration(graph, 7)
+	observer.Invalidate(graph)
+	clock = clock.Add(RedeclarationGrace - time.Second)
+	window, open := observer.Redeclaration(graph)
+	require.True(t, open)
+	require.Equal(t, Redeclaration{At: clock.Add(-RedeclarationGrace + time.Second), Generation: 7}, window)
+	clock = clock.Add(time.Second)
+	_, open = observer.Redeclaration(graph)
+	require.False(t, open)
+
+	t.Log("Closing a window ends it at once")
+	observer.OpenRedeclaration(graph, 8)
+	observer.CloseRedeclaration(graph)
+	_, open = observer.Redeclaration(graph)
+	require.False(t, open)
+
+	t.Log("Untrack forgets the window")
+	observer.OpenRedeclaration(graph, 9)
+	observer.Untrack(graph)
+	observer.Track(ObserverTarget{Graph: graph})
+	_, open = observer.Redeclaration(graph)
+	require.False(t, open)
+
+	t.Log("A DGD of the same name created again (another UID) inherits neither the window nor the epoch")
+	observer.OpenRedeclaration(graph, 10)
+	observer.Track(ObserverTarget{Graph: graph, UID: "graph-uid-2"})
+	_, open = observer.Redeclaration(graph)
+	require.False(t, open)
+	observer.OpenRedeclaration(graph, 11)
+	observer.Track(ObserverTarget{Graph: graph, UID: "graph-uid-2", Frontends: []string{"frontend"}})
+	_, open = observer.Redeclaration(graph)
+	require.True(t, open, "the same DGD keeps its window when its target is updated")
 }

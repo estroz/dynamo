@@ -227,3 +227,177 @@ func TestL2PoolWithdrawnByStargateEventOnTransition(t *testing.T) {
 		})
 	}
 }
+
+// D-DEP-13 (SRD MDL-16, PRL-02): removing pool.json discards every reading
+// begun before it, also when the server applied the removal but the client
+// saw it fail, so only a pass begun after the removal releases the
+// finalizer; a removal that succeeded is reported with PoolWithdrawing.
+func TestL2RemovalInvalidatesEarlierReadings(t *testing.T) {
+	for _, test := range []struct {
+		name          string
+		failAfterSave bool
+		wantEvent     bool
+	}{
+		{name: "the removal succeeds", wantEvent: true},
+		{name: "the server applies the removal but the client sees an error", failAfterSave: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Log("A DGD whose spec.l2 was removed 30 s ago, pool.json still declared, and a pass of its (no) frontend Pods from after that")
+			scheme := runtime.NewScheme()
+			require.NoError(t, clientgoscheme.AddToScheme(scheme))
+			require.NoError(t, v1beta1.AddToScheme(scheme))
+			now := time.Now().Truncate(time.Second)
+			declaredAt := metav1.NewTime(now.Add(-time.Hour))
+			withdrawnSince := metav1.NewTime(now.Add(-30 * time.Second))
+			dgd := &v1beta1.DynamoGraphDeployment{Name: "graph", Namespace: "ns", UID: "graph-uid", Generation: 3,
+				CreationTimestamp: metav1.NewTime(now.Add(-3 * time.Hour)), Finalizers: []string{l2.Finalizer},
+				Spec: v1beta1.DynamoGraphDeploymentSpec{Components: []v1beta1.DynamoComponentDeploymentSharedSpec{
+					{ComponentName: "frontend", ComponentType: v1beta1.ComponentTypeFrontend}}},
+				Status: v1beta1.DynamoGraphDeploymentStatus{L2: &v1beta1.L2Status{Generation: 1796119200000, DeclaredAt: &declaredAt, WithdrawnSince: &withdrawnSince}}}
+			declaration := &corev1.ConfigMap{Name: "graph-l2", Namespace: "ns", Labels: map[string]string{"app.kubernetes.io/component": l2.ComponentLabelValue},
+				OwnerReferences: []metav1.OwnerReference{{APIVersion: v1beta1.GroupVersion.String(), Kind: "DynamoGraphDeployment", Name: "graph", UID: "graph-uid", Controller: new(true)}},
+				Data:            map[string]string{l2.DeclarationFileKey: `{"backend_kind":"dynamo","routing_key":"k","models":[{"name":"m"}],"desired_state":"active","generation":1796119200000}`}}
+			builder := fake.NewClientBuilder().WithScheme(scheme).WithObjects(dgd, declaration).WithStatusSubresource(dgd).
+				WithIndex(&corev1.Pod{}, podcontroller.ComponentIndex, podcontroller.ComponentIndexValues)
+			if test.failAfterSave {
+				builder = builder.WithInterceptorFuncs(interceptor.Funcs{Update: saveDeclarationThenFail})
+			}
+			kube := builder.Build()
+			config := &configv1alpha1.OperatorConfiguration{L2: configv1alpha1.L2Configuration{
+				Seed: "stargate:4433", TLS: configv1alpha1.L2TLSConfiguration{Insecure: true},
+				WithdrawalTimeout: metav1.Duration{Duration: time.Hour}, StatusInterval: metav1.Duration{Duration: 15 * time.Second}}}
+			observer := l2.NewObserver(kube, nil, time.Second)
+			recorder := events.NewFakeRecorder(100)
+			reconciler := newDGDL2Reconciler(kube, recorder, config, observer)
+			require.NoError(t, kube.Get(t.Context(), client.ObjectKeyFromObject(dgd), dgd))
+			observer.Track(observerTarget(dgd))
+			observer.Observe(t.Context(), client.ObjectKeyFromObject(dgd))
+			snapshot, found := observer.Snapshot(client.ObjectKeyFromObject(dgd))
+			require.True(t, found)
+			require.True(t, snapshot.Withdrawn(withdrawnSince.Time, 1796119200000), "the pass alone would count as evidence")
+			observer.OpenRedeclaration(client.ObjectKeyFromObject(dgd), 1796119200000)
+
+			t.Log("Reconcile the removal: the pass begun before it no longer counts")
+			_, err := reconciler.Reconcile(t.Context(), dgd)
+			require.Equal(t, test.failAfterSave, err != nil, "reconcile error: %v", err)
+			require.True(t, controllerutil.ContainsFinalizer(dgd, l2.Finalizer))
+			_, found = observer.Snapshot(client.ObjectKeyFromObject(dgd))
+			require.False(t, found)
+			_, open := observer.Redeclaration(client.ObjectKeyFromObject(dgd))
+			require.False(t, open, "a withdrawal closes the re-declaration window")
+			current := &corev1.ConfigMap{}
+			require.NoError(t, kube.Get(t.Context(), client.ObjectKeyFromObject(declaration), current))
+			require.NotContains(t, current.Data, l2.DeclarationFileKey)
+			withdrawing := 0
+			for len(recorder.Events) > 0 {
+				if strings.Contains(<-recorder.Events, "PoolWithdrawing") {
+					withdrawing++
+				}
+			}
+			require.Equal(t, test.wantEvent, withdrawing == 1)
+
+			t.Log("Reconciling again before a new pass still holds the finalizer")
+			require.NoError(t, kube.Get(t.Context(), client.ObjectKeyFromObject(dgd), dgd))
+			_, err = reconciler.Reconcile(t.Context(), dgd)
+			require.NoError(t, err)
+			require.True(t, controllerutil.ContainsFinalizer(dgd, l2.Finalizer))
+
+			t.Log("A pass begun after the removal is evidence: the finalizer is released")
+			observer.Observe(t.Context(), client.ObjectKeyFromObject(dgd))
+			require.NoError(t, kube.Get(t.Context(), client.ObjectKeyFromObject(dgd), dgd))
+			_, err = reconciler.Reconcile(t.Context(), dgd)
+			require.NoError(t, err)
+			require.False(t, controllerutil.ContainsFinalizer(dgd, l2.Finalizer))
+		})
+	}
+}
+
+// saveDeclarationThenFail applies an update of the declaration ConfigMap
+// `graph-l2` and then reports an error, as when the server applied a write
+// whose response the client lost.
+func saveDeclarationThenFail(ctx context.Context, kube client.WithWatch, object client.Object, opts ...client.UpdateOption) error {
+	if err := kube.Update(ctx, object, opts...); err != nil {
+		return err
+	}
+	if _, isConfigMap := object.(*corev1.ConfigMap); isConfigMap && object.GetName() == "graph-l2" {
+		return apierrors.NewTimeoutError("the response was lost", 1)
+	}
+	return nil
+}
+
+// D-DEP-12 (SRD MDL-15, OBS-11): a new generation's frontends are judged
+// only by readings begun after it was written, and a pool declared again
+// after an in-place withdrawal is Unknown with reason Pending, never a stale
+// False, until a read shows a member or the grace passes; a declaration
+// change at the same generation (weight, models, features) keeps the
+// readings and opens no window, and a first declaration opens none either.
+func TestL2NewGenerationInvalidatesReadings(t *testing.T) {
+	for _, test := range []struct {
+		name          string
+		status        *v1beta1.L2Status
+		poolJSON      string
+		wantGenerated bool
+		wantKept      bool
+		wantReason    string
+	}{
+		{name: "declared again after an in-place withdrawal: Pending", wantGenerated: true, wantReason: v1beta1.DGDL2ReasonPending,
+			status: &v1beta1.L2Status{Generation: 1796119200000, WithdrawnSince: new(metav1.NewTime(time.Now().Add(-time.Minute)))}},
+		{name: "the weight changes at the same generation: no window", wantKept: true, wantReason: v1beta1.DGDL2ReasonNoReplicas,
+			status:   &v1beta1.L2Status{Generation: 1796119200000, DeclaredAt: new(metav1.NewTime(time.Now().Add(-time.Hour)))},
+			poolJSON: `{"backend_kind":"dynamo","routing_key":"k","models":[{"name":"m"}],"desired_state":"active","generation":1796119200000}`},
+		{name: "a first declaration: no window", wantGenerated: true, wantReason: v1beta1.DGDL2ReasonMetricsUnavailable},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Log("A declared DGD with weight 50, its declaration ConfigMap and a pass of its frontend Pods")
+			scheme := runtime.NewScheme()
+			require.NoError(t, clientgoscheme.AddToScheme(scheme))
+			require.NoError(t, v1beta1.AddToScheme(scheme))
+			dgd := &v1beta1.DynamoGraphDeployment{Name: "graph", Namespace: "ns", UID: "graph-uid", Generation: 2,
+				CreationTimestamp: metav1.NewTime(time.Now().Add(-3 * time.Hour)), Finalizers: []string{l2.Finalizer},
+				Spec: v1beta1.DynamoGraphDeploymentSpec{L2: &v1beta1.L2Spec{Models: []string{"m"}, Weight: new(int32(50))}, Components: []v1beta1.DynamoComponentDeploymentSharedSpec{
+					{ComponentName: "frontend", ComponentType: v1beta1.ComponentTypeFrontend}}},
+				Status: v1beta1.DynamoGraphDeploymentStatus{L2: test.status}}
+			namespace := &corev1.Namespace{Name: "ns", Labels: map[string]string{l2.RoutingKeyLabel: "k"}}
+			declaration := &corev1.ConfigMap{Name: "graph-l2", Namespace: "ns", Labels: map[string]string{"app.kubernetes.io/component": l2.ComponentLabelValue},
+				OwnerReferences: []metav1.OwnerReference{{APIVersion: v1beta1.GroupVersion.String(), Kind: "DynamoGraphDeployment", Name: "graph", UID: "graph-uid", Controller: new(true)}}}
+			if test.poolJSON != "" {
+				declaration.Data = map[string]string{l2.DeclarationFileKey: test.poolJSON}
+			}
+			kube := fake.NewClientBuilder().WithScheme(scheme).WithObjects(dgd, namespace, declaration).WithStatusSubresource(dgd).
+				WithIndex(&corev1.Pod{}, podcontroller.ComponentIndex, podcontroller.ComponentIndexValues).Build()
+			config := &configv1alpha1.OperatorConfiguration{L2: configv1alpha1.L2Configuration{
+				Seed: "stargate:4433", TLS: configv1alpha1.L2TLSConfiguration{Insecure: true}, ClusterID: "cluster-a",
+				WithdrawalTimeout: metav1.Duration{Duration: time.Hour}, StatusInterval: metav1.Duration{Duration: 15 * time.Second}}}
+			observer := l2.NewObserver(kube, nil, time.Second)
+			reconciler := newDGDL2Reconciler(kube, nil, config, observer)
+			require.NoError(t, kube.Get(t.Context(), client.ObjectKeyFromObject(dgd), dgd))
+			observer.Track(observerTarget(dgd))
+			observer.Observe(t.Context(), client.ObjectKeyFromObject(dgd))
+
+			t.Log("Reconcile the declaration")
+			result, err := reconciler.Reconcile(t.Context(), dgd)
+			require.NoError(t, err)
+			require.NotNil(t, result.Status)
+			require.Equal(t, test.wantGenerated, result.Status.Generation > 1796119200000)
+			require.Equal(t, "cluster-a/ns/graph-l2", result.Status.PoolID)
+			require.Equal(t, "k", result.Status.RoutingKey)
+			current := &corev1.ConfigMap{}
+			require.NoError(t, kube.Get(t.Context(), client.ObjectKeyFromObject(declaration), current))
+			require.Contains(t, current.Data[l2.DeclarationFileKey], `"weight":50`, "the declaration was written")
+			_, found := observer.Snapshot(client.ObjectKeyFromObject(dgd))
+			require.Equal(t, test.wantKept, found)
+			require.Equal(t, test.wantReason, result.Routable.Reason, result.Routable.Message)
+			if test.wantReason == v1beta1.DGDL2ReasonPending {
+				require.Equal(t, metav1.ConditionUnknown, result.Routable.Status)
+				require.Equal(t, metav1.ConditionUnknown, result.Coverage.Status)
+				require.Equal(t, v1beta1.DGDL2ReasonPending, result.Coverage.Reason)
+			}
+			_, open := observer.Redeclaration(client.ObjectKeyFromObject(dgd))
+			require.Equal(t, test.wantReason == v1beta1.DGDL2ReasonPending, open)
+			if open {
+				t.Log("The window's end is requeued, so its expiry is reported without a new pass")
+				require.Greater(t, result.RequeueAfter, 50*time.Second)
+			}
+		})
+	}
+}

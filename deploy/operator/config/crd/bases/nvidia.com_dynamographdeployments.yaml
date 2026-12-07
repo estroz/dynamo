@@ -21302,6 +21302,18 @@ spec:
                         a first declaration again.
                       format: int64
                       type: integer
+                    poolId:
+                      description: |-
+                        poolId is the pool's identity at Stargate, <clusterID>/<namespace>/<dgd>-l2
+                        (without the cluster when the operator has none configured), derived from
+                        the frontend's ServiceAccount token. Kept while the pool is withdrawn.
+                      type: string
+                    routingKey:
+                      description: |-
+                        routingKey is the routing key the current declaration carries, from the
+                        namespace label l2.nvidia.com/routing-key. Empty while the pool is
+                        withdrawn.
+                      type: string
                     withdrawnSince:
                       description: |-
                         withdrawnSince is when the operator started removing the pool's
@@ -40199,6 +40211,18 @@ spec:
                         a first declaration again.
                       format: int64
                       type: integer
+                    poolId:
+                      description: |-
+                        poolId is the pool's identity at Stargate, <clusterID>/<namespace>/<dgd>-l2
+                        (without the cluster when the operator has none configured), derived from
+                        the frontend's ServiceAccount token. Kept while the pool is withdrawn.
+                      type: string
+                    routingKey:
+                      description: |-
+                        routingKey is the routing key the current declaration carries, from the
+                        namespace label l2.nvidia.com/routing-key. Empty while the pool is
+                        withdrawn.
+                      type: string
                     withdrawnSince:
                       description: |-
                         withdrawnSince is when the operator started removing the pool's

@@ -78,9 +78,14 @@ type observed struct {
 	target   ObserverTarget
 	due      time.Time
 	inFlight bool
+	// epoch counts Invalidate calls; a pass records its readings only when no
+	// Invalidate came since it began.
+	epoch    uint64
 	snapshot *Snapshot
 	digest   string
 	last     map[types.UID]lastReading
+	// redeclared is the window after the graph's latest re-declaration.
+	redeclared *Redeclaration
 }
 
 // Observer reads the L2 membership of tracked graphs' frontend Pods in the
@@ -123,15 +128,24 @@ func (o *Observer) Events() <-chan event.GenericEvent {
 }
 
 // Track starts, or updates, the observation of target. A new target is
-// observed at once.
+// observed at once. A target whose DGD UID changed (a DGD of the same name
+// created again) starts afresh: nothing observed of the earlier DGD, its
+// Snapshot, readings, a pass in flight or a re-declaration window, carries
+// over.
 func (o *Observer) Track(target ObserverTarget) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	if current, found := o.targets[target.Graph]; found {
+	current, found := o.targets[target.Graph]
+	if found && current.target.UID == target.UID {
 		current.target = target
 		return
 	}
-	o.targets[target.Graph] = &observed{target: target, last: map[types.UID]lastReading{}}
+	fresh := &observed{target: target, last: map[types.UID]lastReading{}}
+	if found {
+		fresh.epoch = current.epoch + 1
+		fresh.inFlight = current.inFlight
+	}
+	o.targets[target.Graph] = fresh
 	select {
 	case o.wake <- struct{}{}:
 	default:
@@ -143,6 +157,67 @@ func (o *Observer) Untrack(graph types.NamespacedName) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	delete(o.targets, graph)
+}
+
+// D-DEP-13 (SRD MDL-16, PRL-02): no reading begun before a declaration
+// change counts after it, as in the Pylon Operator's Poller.
+//
+// Invalidate discards graph's Snapshot, its last good readings and the
+// readings of a pass already in flight, and makes its next pass due at once,
+// so every reading Snapshot returns afterwards began after the call. It is
+// called before pool.json is removed (a removal the server applied but the
+// client saw fail is covered too) and when a new generation is declared. A
+// graph that is not tracked is left alone.
+func (o *Observer) Invalidate(graph types.NamespacedName) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	current, found := o.targets[graph]
+	if !found {
+		return
+	}
+	current.epoch++
+	current.snapshot, current.digest = nil, ""
+	current.last = map[types.UID]lastReading{}
+	current.due = o.now()
+	select {
+	case o.wake <- struct{}{}:
+	default:
+	}
+}
+
+// OpenRedeclaration starts graph's re-declaration window now, for the raised
+// generation it declared; a graph that is not tracked is left alone.
+func (o *Observer) OpenRedeclaration(graph types.NamespacedName, generation uint64) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if current, found := o.targets[graph]; found {
+		current.redeclared = &Redeclaration{At: o.now(), Generation: generation}
+	}
+}
+
+// Redeclaration returns graph's re-declaration window while it lasts, false
+// when none is open or RedeclarationGrace has passed.
+func (o *Observer) Redeclaration(graph types.NamespacedName) (Redeclaration, bool) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	current, found := o.targets[graph]
+	if !found || current.redeclared == nil {
+		return Redeclaration{}, false
+	}
+	if !o.now().Before(current.redeclared.At.Add(RedeclarationGrace)) {
+		current.redeclared = nil
+		return Redeclaration{}, false
+	}
+	return *current.redeclared, true
+}
+
+// CloseRedeclaration ends graph's re-declaration window.
+func (o *Observer) CloseRedeclaration(graph types.NamespacedName) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if current, found := o.targets[graph]; found {
+		current.redeclared = nil
+	}
 }
 
 // Snapshot returns the latest pass of graph, or false before its first pass.
@@ -217,7 +292,7 @@ func (o *Observer) Observe(ctx context.Context, graph types.NamespacedName) {
 		o.mu.Unlock()
 		return
 	}
-	target := current.target
+	target, epoch := current.target, current.epoch
 	o.mu.Unlock()
 	start := o.now()
 	passCtx, cancel := context.WithTimeout(ctx, observerPassTimeout)
@@ -227,7 +302,7 @@ func (o *Observer) Observe(ctx context.Context, graph types.NamespacedName) {
 	pods, err := OwnedFrontendPods(passCtx, o.reader, target)
 	if err != nil {
 		log.FromContext(ctx).Error(err, "listing L2 frontend Pods failed; keeping the last observation", "dgd", graph)
-		o.record(ctx, graph, nil, start)
+		o.record(ctx, graph, nil, start, epoch)
 		return
 	}
 
@@ -255,14 +330,16 @@ func (o *Observer) Observe(ctx context.Context, graph types.NamespacedName) {
 		}(i, pod)
 	}
 	wait.Wait()
-	o.record(ctx, graph, readings, start)
+	o.record(ctx, graph, readings, start, epoch)
 }
 
 // record stores a pass's readings (nil after a failed listing), fills in the
 // last good reading of a running Pod whose scrape failed when it is at most
 // the reuse window old, drops older and vanished readings, schedules the next
-// pass and enqueues the graph when the Snapshot changed.
-func (o *Observer) record(ctx context.Context, graph types.NamespacedName, readings []PodReading, start time.Time) {
+// pass and enqueues the graph when the Snapshot changed. A pass begun at
+// another epoch (Invalidate came since) records nothing, and the next pass
+// is due at once.
+func (o *Observer) record(ctx context.Context, graph types.NamespacedName, readings []PodReading, start time.Time, epoch uint64) {
 	now := o.now()
 	o.mu.Lock()
 	current, found := o.targets[graph]
@@ -271,6 +348,11 @@ func (o *Observer) record(ctx context.Context, graph types.NamespacedName, readi
 		return
 	}
 	current.inFlight = false
+	if current.epoch != epoch {
+		current.due = now
+		o.mu.Unlock()
+		return
+	}
 	current.due = now.Add(time.Duration(float64(o.interval) * (1 + observerJitter*(2*rand.Float64()-1))))
 	if readings == nil {
 		o.mu.Unlock()

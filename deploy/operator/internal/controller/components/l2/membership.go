@@ -385,7 +385,9 @@ func (s Snapshot) Withdrawn(since time.Time, generation uint64) bool {
 // gauges, the replica has left when it withdrew the pool at generation,
 // because it read the deletion (`deleted`) or because a Stargate replica
 // refused it as withdrawn at generation (`refused`), or when it never had a
-// declaration (`undeclared`, it announced nothing). Without the gauges (a
+// declaration (`undeclared`, it announced nothing). A withdrawal at an
+// unknown generation (0, on either side) never counts, as in the Pylon
+// Operator: the removal then waits for the bound. Without the gauges (a
 // frontend from before them) it has left when it is a member of no Stargate
 // replica and none counts it joining or unresponsive: a joining replica may
 // still be accepted, and an unresponsive one may rejoin when Stargate answers
@@ -410,11 +412,39 @@ func (m ReplicaMembership) Left(generation uint64) bool {
 	}
 	switch m.Withdrawal.Cause {
 	case WithdrawalDeleted, WithdrawalRefused:
-		return m.Withdrawal.Generation == generation
+		return generation > 0 && m.Withdrawal.Generation == generation
 	case WithdrawalUndeclared:
 		return true
 	}
 	return false
+}
+
+// D-DEP-12 (SRD MDL-15, OBS-11): after a declaration change, a replica that
+// has not read the new declaration yet says nothing about it.
+//
+// pendingAt returns the running Pods, read in this pass, whose replica has
+// not applied the declaration of generation yet: its withdrawal gauges show
+// it withdrawn at a lower generation, or started without a declaration
+// (`undeclared`); the kubelet has not refreshed its mounted ConfigMap yet.
+// None when generation is 0 (no declared generation) or from a frontend
+// without the withdrawal gauges.
+func (s Snapshot) pendingAt(generation uint64) []string {
+	var names []string
+	for _, pod := range s.Pods {
+		withdrawal := pod.Membership.Withdrawal
+		if generation == 0 || !pod.Running || !pod.Scraped || withdrawal == nil {
+			continue
+		}
+		switch withdrawal.Cause {
+		case WithdrawalUndeclared:
+			names = append(names, pod.Pod)
+		case WithdrawalDeleted, WithdrawalRefused:
+			if withdrawal.Generation < generation {
+				names = append(names, pod.Pod)
+			}
+		}
+	}
+	return names
 }
 
 // D-DEP-12 (SRD MDL-15, MDL-02, OBS-11), D-DEP-03 (SRD MDL-01): replicas that
@@ -473,17 +503,19 @@ func (s Snapshot) RefusalMessage() string {
 // refused declared as withdrawn; Member when any Pod is known to be a
 // member; NoReplicas when no Pod runs; MetricsUnavailable (Unknown) while a
 // running Pod's membership is unknown, since it may be the member;
-// ProxyNotRunning when no Pod exposes L2 series; NotMember otherwise.
-// Messages name the refusal codes the replicas report. Coverage is Unknown
-// while routability is, False with NotRoutable while it is False, and
-// otherwise True when one known Pod is a member of every Stargate replica it
-// tracks.
+// ProxyNotRunning when no Pod exposes L2 series; Pending (Unknown) while a
+// replica read in this pass has not applied the declared generation yet, so
+// the window after a re-declaration is not reported as False; NotMember
+// otherwise. Messages name the refusal codes the replicas report. Coverage
+// is Unknown, with the same reason, while routability is, False with
+// NotRoutable while it is False, and otherwise True with AllStargates when
+// one known Pod is a member of every Stargate replica it tracks.
 func (s Snapshot) Conditions(generation int64, declared uint64) (routable, coverage metav1.Condition) {
 	routable = s.routable(generation, declared)
 	coverage = metav1.Condition{Type: v1beta1.DGDConditionL2Coverage, ObservedGeneration: generation}
 	switch routable.Status {
 	case metav1.ConditionUnknown:
-		coverage.Status, coverage.Reason = metav1.ConditionUnknown, v1beta1.DGDL2ReasonMetricsUnavailable
+		coverage.Status, coverage.Reason = metav1.ConditionUnknown, routable.Reason
 		coverage.Message = "L2Routable is Unknown with reason " + routable.Reason
 		return routable, coverage
 	case metav1.ConditionFalse:
@@ -495,7 +527,7 @@ func (s Snapshot) Conditions(generation int64, declared uint64) (routable, cover
 	// Full coverage needs one known Pod that is a member everywhere it knows.
 	for _, pod := range s.Pods {
 		if pod.Known() && pod.Membership.covers() {
-			coverage.Status, coverage.Reason = metav1.ConditionTrue, v1beta1.DGDL2ReasonFullCoverage
+			coverage.Status, coverage.Reason = metav1.ConditionTrue, v1beta1.DGDL2ReasonAllStargates
 			coverage.Message = fmt.Sprintf("frontend replica %s is a member of all %d Stargate replicas", pod.Pod, pod.Membership.Member)
 			return routable, coverage
 		}
@@ -549,6 +581,10 @@ func (s Snapshot) routable(generation int64, declared uint64) metav1.Condition {
 	case s.count(func(p PodReading) bool { return p.Known() && p.Membership.Proxy }) == 0:
 		routable.Status, routable.Reason = metav1.ConditionFalse, v1beta1.DGDL2ReasonProxyNotRunning
 		routable.Message = "no running frontend replica exposes L2 metrics: the pool proxy is starting, or the frontend image lacks it"
+	case len(s.pendingAt(declared)) > 0:
+		routable.Status, routable.Reason = metav1.ConditionUnknown, v1beta1.DGDL2ReasonPending
+		routable.Message = fmt.Sprintf("frontend replicas %s have not read the declaration of generation %d yet (the kubelet refreshes a mounted ConfigMap within about a minute); no replica is a member yet",
+			strings.Join(s.pendingAt(declared), ", "), declared)
 	default:
 		var joining, unresponsive int64
 		for _, pod := range s.Pods {

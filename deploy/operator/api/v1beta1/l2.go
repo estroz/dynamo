@@ -103,6 +103,18 @@ type L2SessionAffinitySpec struct {
 // withdrawal. It stays after spec.l2 is removed, so a later re-declaration
 // still rises above the last generation.
 type L2Status struct {
+	// poolId is the pool's identity at Stargate, <clusterID>/<namespace>/<dgd>-l2
+	// (without the cluster when the operator has none configured), derived from
+	// the frontend's ServiceAccount token. Kept while the pool is withdrawn.
+	// +optional
+	PoolID string `json:"poolId,omitempty"`
+
+	// routingKey is the routing key the current declaration carries, from the
+	// namespace label l2.nvidia.com/routing-key. Empty while the pool is
+	// withdrawn.
+	// +optional
+	RoutingKey string `json:"routingKey,omitempty"`
+
 	// generation is the withdrawal-fence generation of the pool's current or
 	// last declaration, in Unix milliseconds. The first declaration takes the
 	// current time (never below the DGD's creation time); a declaration after
@@ -178,8 +190,14 @@ const (
 	// DGDL2ReasonMetricsUnavailable: a running frontend replica's metrics could not be read for
 	// several intervals, so the condition is Unknown.
 	DGDL2ReasonMetricsUnavailable = "MetricsUnavailable"
-	// DGDL2ReasonFullCoverage: one frontend replica is a member of every Stargate replica it knows.
-	DGDL2ReasonFullCoverage = "FullCoverage"
+	// DGDL2ReasonAllStargates: one frontend replica is a member of every Stargate replica it knows
+	// (the Pylon Operator's reason for the same state).
+	DGDL2ReasonAllStargates = "AllStargates"
+	// DGDL2ReasonPending (L2Routable and L2Coverage, Unknown): the pool was declared again and no read
+	// shows a frontend replica a member yet (at most one minute, as in the Pylon Operator), or frontend
+	// replicas have not applied the current declaration yet (the kubelet refreshes a mounted ConfigMap
+	// within about a minute), so their membership says nothing about it.
+	DGDL2ReasonPending = "Pending"
 	// DGDL2ReasonPartialCoverage: no frontend replica is a member of every Stargate replica.
 	DGDL2ReasonPartialCoverage = "PartialCoverage"
 )

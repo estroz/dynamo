@@ -191,9 +191,9 @@ func TestSnapshotConditions(t *testing.T) {
 		{name: "no running replica",
 			wantRoutable: metav1.ConditionFalse, wantReason: v1beta1.DGDL2ReasonNoReplicas, wantCoverage: metav1.ConditionFalse, wantCovReason: v1beta1.DGDL2ReasonNotRoutable},
 		{name: "a member read in this pass", pods: []PodReading{{Pod: "f-0", Running: true, Scraped: true, Membership: member}},
-			wantRoutable: metav1.ConditionTrue, wantReason: v1beta1.DGDL2ReasonMember, wantCoverage: metav1.ConditionTrue, wantCovReason: v1beta1.DGDL2ReasonFullCoverage},
+			wantRoutable: metav1.ConditionTrue, wantReason: v1beta1.DGDL2ReasonMember, wantCoverage: metav1.ConditionTrue, wantCovReason: v1beta1.DGDL2ReasonAllStargates},
 		{name: "one failed scrape reuses the last reading", pods: []PodReading{{Pod: "f-0", Running: true, Reused: true, Membership: member}},
-			wantRoutable: metav1.ConditionTrue, wantReason: v1beta1.DGDL2ReasonMember, wantCoverage: metav1.ConditionTrue, wantCovReason: v1beta1.DGDL2ReasonFullCoverage},
+			wantRoutable: metav1.ConditionTrue, wantReason: v1beta1.DGDL2ReasonMember, wantCoverage: metav1.ConditionTrue, wantCovReason: v1beta1.DGDL2ReasonAllStargates},
 		{name: "a long outage is Unknown", pods: []PodReading{{Pod: "f-0", Running: true}},
 			wantRoutable: metav1.ConditionUnknown, wantReason: v1beta1.DGDL2ReasonMetricsUnavailable, wantCoverage: metav1.ConditionUnknown, wantCovReason: v1beta1.DGDL2ReasonMetricsUnavailable},
 		{name: "an unreadable replica beside a joining one is Unknown, not NotMember", pods: []PodReading{
@@ -217,14 +217,27 @@ func TestSnapshotConditions(t *testing.T) {
 			{Pod: "f-0", Running: true, Scraped: true, Membership: member},
 			{Pod: "f-1", Running: true, Scraped: true, Membership: ReplicaMembership{Proxy: true, NotMember: 1, Refusals: map[string]int64{RefusalStaleIncarnation: 1}}}},
 			wantRoutable: metav1.ConditionTrue, wantReason: v1beta1.DGDL2ReasonMember, wantMessage: "Stargate replicas refused 1 announcements: stale_incarnation (1)",
-			wantCoverage: metav1.ConditionTrue, wantCovReason: v1beta1.DGDL2ReasonFullCoverage},
+			wantCoverage: metav1.ConditionTrue, wantCovReason: v1beta1.DGDL2ReasonAllStargates},
 		{name: "a replica Stargate refused as withdrawn at the declared generation: the pool is withdrawn, also beside a member", declared: declared, pods: []PodReading{
 			{Pod: "f-0", Running: true, Scraped: true, Membership: member},
 			{Pod: "f-1", Running: true, Scraped: true, Membership: refusedAsWithdrawn}},
 			wantRoutable: metav1.ConditionFalse, wantReason: v1beta1.DGDL2ReasonPoolWithdrawnByStargate, wantMessage: "frontend replicas f-1 withdrew the pool because Stargate refused generation 1796119200000 as withdrawn",
 			wantCoverage: metav1.ConditionFalse, wantCovReason: v1beta1.DGDL2ReasonNotRoutable},
-		{name: "a withdrawal refused at an older generation is not the declared pool's", declared: declared + 1, pods: []PodReading{
+		{name: "after a re-declaration, a replica withdrawn at the older generation has not read it yet: Pending, not False", declared: declared + 1, pods: []PodReading{
 			{Pod: "f-0", Running: true, Scraped: true, Membership: refusedAsWithdrawn}},
+			wantRoutable: metav1.ConditionUnknown, wantReason: v1beta1.DGDL2ReasonPending, wantMessage: "frontend replicas f-0 have not read the declaration of generation 1796119200001 yet",
+			wantCoverage: metav1.ConditionUnknown, wantCovReason: v1beta1.DGDL2ReasonPending},
+		{name: "a replica that started without a declaration has not read it yet: Pending", declared: declared, pods: []PodReading{
+			{Pod: "f-0", Running: true, Scraped: true, Membership: withdrawnMembership(WithdrawalUndeclared, 0, 0)}},
+			wantRoutable: metav1.ConditionUnknown, wantReason: v1beta1.DGDL2ReasonPending,
+			wantCoverage: metav1.ConditionUnknown, wantCovReason: v1beta1.DGDL2ReasonPending},
+		{name: "a replica that rejoined settles routability beside one still pending", declared: declared + 1, pods: []PodReading{
+			{Pod: "f-0", Running: true, Scraped: true, Membership: refusedAsWithdrawn},
+			{Pod: "f-1", Running: true, Scraped: true, Membership: ReplicaMembership{Proxy: true, Member: 1, Withdrawal: &ReplicaWithdrawal{}}}},
+			wantRoutable: metav1.ConditionTrue, wantReason: v1beta1.DGDL2ReasonMember,
+			wantCoverage: metav1.ConditionTrue, wantCovReason: v1beta1.DGDL2ReasonAllStargates},
+		{name: "a reused reading never shows a replica pending", declared: declared + 1, pods: []PodReading{
+			{Pod: "f-0", Running: true, Reused: true, Membership: refusedAsWithdrawn}},
 			wantRoutable: metav1.ConditionFalse, wantReason: v1beta1.DGDL2ReasonNotMember, wantMessage: "pool_withdrawn (2)",
 			wantCoverage: metav1.ConditionFalse, wantCovReason: v1beta1.DGDL2ReasonNotRoutable},
 		{name: "while the pool withdraws, a refused withdrawal is expected", pods: []PodReading{
@@ -318,6 +331,29 @@ func TestSnapshotWithdrawn(t *testing.T) {
 	}
 }
 
+// D-DEP-13 (SRD MDL-16, PRL-02): a withdrawal at an unknown generation (0)
+// never counts as left, as in the Pylon Operator; a replica that never had a
+// declaration has left whatever the generation.
+func TestReplicaLeftUnknownGeneration(t *testing.T) {
+	for _, test := range []struct {
+		name       string
+		membership ReplicaMembership
+		generation uint64
+		want       bool
+	}{
+		{name: "deleted without a generation, withdrawing an unknown generation", membership: withdrawnMembership(WithdrawalDeleted, 0, 0)},
+		{name: "refused without a generation, withdrawing an unknown generation", membership: withdrawnMembership(WithdrawalRefused, 0, 0)},
+		{name: "deleted at a generation, withdrawing an unknown generation", membership: withdrawnMembership(WithdrawalDeleted, 1796119200000, 0)},
+		{name: "deleted at the withdrawn generation", membership: withdrawnMembership(WithdrawalDeleted, 1796119200000, 0), generation: 1796119200000, want: true},
+		{name: "undeclared, withdrawing an unknown generation", membership: withdrawnMembership(WithdrawalUndeclared, 0, 0), want: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Log("Decide whether the replica has left")
+			require.Equal(t, test.want, test.membership.Left(test.generation))
+		})
+	}
+}
+
 // D-DEP-12 (SRD MDL-15, OBS-11): a pass whose refusal codes or withdrawal
 // changed enqueues the graph; the same content does not.
 func TestSnapshotDigestSeesRefusalsAndWithdrawal(t *testing.T) {
@@ -342,6 +378,62 @@ func TestSnapshotDigestSeesRefusalsAndWithdrawal(t *testing.T) {
 			changed := base
 			changed.Membership = test.changed
 			require.Equal(t, test.wantSame, snapshotDigest([]PodReading{base}) == snapshotDigest([]PodReading{changed}))
+		})
+	}
+}
+
+// D-DEP-12 (SRD MDL-15, MDL-02, OBS-11): inside the window after a
+// re-declaration both conditions are Unknown with reason Pending until a
+// read shows a member or Stargate's refusal of the declared generation,
+// which end the window; Unknown readings are reported as they are.
+func TestRedeclarationConditions(t *testing.T) {
+	const declared = uint64(1796119300000)
+	window := Redeclaration{At: time.Date(2026, 12, 7, 10, 0, 0, 0, time.UTC), Generation: declared}
+	for _, test := range []struct {
+		name       string
+		observed   bool
+		pods       []PodReading
+		wantStatus metav1.ConditionStatus
+		wantReason string
+		wantClosed bool
+	}{
+		{name: "no pass yet: Pending", wantStatus: metav1.ConditionUnknown, wantReason: v1beta1.DGDL2ReasonPending},
+		{name: "a pass shows no member yet: Pending, not NotMember", observed: true,
+			pods:       []PodReading{{Pod: "f-0", Running: true, Scraped: true, Membership: ReplicaMembership{Proxy: true, NotMember: 2}}},
+			wantStatus: metav1.ConditionUnknown, wantReason: v1beta1.DGDL2ReasonPending},
+		{name: "a pass shows no pool proxy yet: Pending, not ProxyNotRunning", observed: true,
+			pods:       []PodReading{{Pod: "f-0", Running: true, Scraped: true}},
+			wantStatus: metav1.ConditionUnknown, wantReason: v1beta1.DGDL2ReasonPending},
+		{name: "a member ends the window", observed: true, wantClosed: true,
+			pods:       []PodReading{{Pod: "f-0", Running: true, Scraped: true, Membership: ReplicaMembership{Proxy: true, Member: 1}}},
+			wantStatus: metav1.ConditionTrue, wantReason: v1beta1.DGDL2ReasonMember},
+		{name: "Stargate refusing the declared generation as withdrawn ends the window", observed: true, wantClosed: true,
+			pods: []PodReading{{Pod: "f-0", Running: true, Scraped: true, Membership: ReplicaMembership{Proxy: true, NotMember: 1,
+				Withdrawal: &ReplicaWithdrawal{Cause: WithdrawalRefused, Generation: declared}}}},
+			wantStatus: metav1.ConditionFalse, wantReason: v1beta1.DGDL2ReasonPoolWithdrawnByStargate},
+		{name: "a configuration refusal ends the window and is reported at once", observed: true, wantClosed: true,
+			pods:       []PodReading{{Pod: "f-0", Running: true, Scraped: true, Membership: ReplicaMembership{Proxy: true, NotMember: 2, Refusals: map[string]int64{RefusalRoutingKeyConflict: 2}}}},
+			wantStatus: metav1.ConditionFalse, wantReason: v1beta1.DGDL2ReasonNotMember},
+		{name: "a refusal by the old tombstone stays Pending", observed: true,
+			pods: []PodReading{{Pod: "f-0", Running: true, Scraped: true, Membership: ReplicaMembership{Proxy: true, NotMember: 2,
+				Refusals: map[string]int64{RefusalPoolWithdrawn: 1, RefusalStaleIncarnation: 1}}}},
+			wantStatus: metav1.ConditionUnknown, wantReason: v1beta1.DGDL2ReasonPending},
+		{name: "unreadable metrics are reported as they are", observed: true,
+			pods:       []PodReading{{Pod: "f-0", Running: true}},
+			wantStatus: metav1.ConditionUnknown, wantReason: v1beta1.DGDL2ReasonMetricsUnavailable},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Log("Derive both conditions inside the window")
+			routable, coverage, closed := window.Conditions(Snapshot{At: window.At.Add(time.Second), Pods: test.pods}, test.observed, 7, declared)
+			require.Equal(t, test.wantStatus, routable.Status, routable.Message)
+			require.Equal(t, test.wantReason, routable.Reason)
+			require.Equal(t, test.wantClosed, closed)
+			require.Equal(t, int64(7), routable.ObservedGeneration)
+			if test.wantReason == v1beta1.DGDL2ReasonPending {
+				require.Equal(t, metav1.ConditionUnknown, coverage.Status)
+				require.Equal(t, v1beta1.DGDL2ReasonPending, coverage.Reason)
+				require.Contains(t, routable.Message, "declared again at generation 1796119300000")
+			}
 		})
 	}
 }
