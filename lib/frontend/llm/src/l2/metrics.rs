@@ -24,7 +24,12 @@
 //! not-member replica whatever its refusal. Compatibility: before the `refusal` label each state
 //! had one series, so a consumer that reads a state's count from one sample must now sum the
 //! samples of that state (the Dynamo operator's `ParseMembership` keeps the last sample of a
-//! state, and needs that change).
+//! state, and needs that change). A Stargate replica that refuses the tunnel handshake (for
+//! example `authentication failed`: a pool token it does not accept) counts as `not_member` with
+//! its code from the refused attempt on; with a discovery seed, so does the seed while it refuses
+//! the pool's token (pool-link's `discovery::SEED_STATUS_KEY`): then no replica is listed, and
+//! this is the only series that says why. A transient failure (dial, TLS, timeout, a seed outage)
+//! counts nowhere.
 //!
 //! SDD 3.6, D-PRL-02 (SRD PRL-02, DSC-07), D-DEP-12 (SRD MDL-15, OBS-11): the withdrawal, so an
 //! operator sees when every replica has seen a deletion, and which replicas withdrew because a

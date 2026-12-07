@@ -45,8 +45,8 @@ use l2_frontend::{
 };
 use l2_stargate::{
     ControlPeer, REPLICA_ID, SERVER_NAME, TestStargate, assert_draining_refusal,
-    assert_no_internal_headers, chat, chat_body, read_head, read_response, send_request,
-    stargate_headers, streamed_content, tunnel_headers,
+    assert_no_internal_headers, chat, chat_body, read_head, read_response, refuse_handshake,
+    send_request, stargate_headers, streamed_content, tunnel_headers,
 };
 use serde_json::json;
 use tokio::sync::watch;
@@ -1850,4 +1850,69 @@ async fn neither_a_declaration_nor_its_file_fails_the_start() {
     assert!(error.contains("needs its declaration file"), "{error}");
     let dialed = tokio::time::timeout(Duration::from_millis(300), stargate.endpoint.accept()).await;
     assert!(dialed.is_err(), "dialed without a declaration");
+}
+
+/// Waits until the frontend's metrics hold `line`, and returns them.
+async fn metrics_with(frontend: &Frontend, line: &str) -> String {
+    within(async {
+        loop {
+            let (_, metrics) = get(frontend, "/metrics").await;
+            if metrics.lines().any(|candidate| candidate == line) {
+                return metrics;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+}
+
+// D-DEP-12 (SRD MDL-15, OBS-11), D-SEC-05 (SRD PSA-09, PSA-10): a Stargate replica that refuses
+// the tunnel handshake (`authentication failed`: it does not accept the pool token) shows in the
+// membership metric as `not_member` with the refusal `not_authorized` within that attempt, before
+// the next one is answered; the frontend never joined, so it stays not ready. A later accepted
+// handshake replaces the refusal with membership.
+#[tokio::test]
+async fn a_refused_handshake_shows_as_not_authorized() {
+    let frontend = frontend();
+    let stargate = TestStargate::start();
+    let shutdown = CancellationToken::new();
+    let tunnel = start_tunnel(
+        &frontend.service,
+        stargate.target(),
+        stargate.client_config(),
+        pool(),
+        None,
+        options(&shutdown),
+    )
+    .unwrap();
+
+    let incoming = within(stargate.endpoint.accept()).await.unwrap();
+    let refused = within(incoming.into_future()).await.unwrap();
+    refuse_handshake(&refused, "authentication failed").await;
+    let metrics = metrics_with(
+        &frontend,
+        "dynamo_frontend_l2_stargate_replicas{refusal=\"not_authorized\",state=\"not_member\"} 1",
+    )
+    .await;
+    assert!(
+        metrics.contains("dynamo_frontend_l2_stargate_replicas{refusal=\"\",state=\"member\"} 0"),
+        "{metrics}"
+    );
+    assert_eq!(get(&frontend, "/health").await.0, 503, "never joined");
+
+    let connection = stargate.accept().await;
+    let _control = ControlPeer::accept(&connection).await;
+    wait_member(&tunnel).await;
+    metrics_with(
+        &frontend,
+        "dynamo_frontend_l2_stargate_replicas{refusal=\"not_authorized\",state=\"not_member\"} 0",
+    )
+    .await;
+    metrics_with(
+        &frontend,
+        "dynamo_frontend_l2_stargate_replicas{refusal=\"\",state=\"member\"} 1",
+    )
+    .await;
+    assert_eq!(get(&frontend, "/health").await.0, 200);
+    tunnel.stop().await;
 }

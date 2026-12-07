@@ -785,6 +785,66 @@ async fn a_missing_declaration_dials_no_listed_replica_until_one_appears() {
     tunnel.stop().await;
 }
 
+// D-DEP-12 (SRD MDL-15, OBS-11), D-SEC-05 (SRD PSA-09, PSA-10): a seed that refuses the pool's
+// token (`UNAUTHENTICATED`, as Stargate answers a namespace its issuer registry does not bind)
+// lists no replica, so nothing is dialed; the membership metric shows the seed as `not_member`
+// with the refusal `not_authorized` within the first attempt, and the frontend is not ready. Once
+// the seed answers, the refusal goes and the listed replica joins.
+#[tokio::test]
+async fn a_seed_that_refuses_the_token_shows_as_not_authorized() {
+    let frontend = frontend();
+    let ca = TestCa::new();
+    let a = ListedStargate::start(&ca, SG_A);
+    let seed = TestSeed::start().await;
+    seed.publish(environment(vec![a.info(REPLICA_READY)]));
+    seed.set_refusing_token(true);
+    let shutdown = CancellationToken::new();
+    let tunnel = start_discovery(
+        &frontend.service,
+        discovery_config(&seed),
+        ca.client_config(),
+        pool(),
+        None,
+        options(&shutdown),
+    )
+    .unwrap();
+
+    let refused =
+        "dynamo_frontend_l2_stargate_replicas{refusal=\"not_authorized\",state=\"not_member\"} 1";
+    within(async {
+        while !get(&frontend, "/metrics")
+            .await
+            .1
+            .lines()
+            .any(|line| line == refused)
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert_eq!(a.accepted(), 0, "nothing listed, nothing dialed");
+    assert_eq!(get(&frontend, "/health").await.0, 503);
+
+    seed.set_refusing_token(false);
+    a.tunnel(1).await;
+    wait_until("a member", || member(&tunnel, SG_A)).await;
+    wait_until("the seed's refusal gone", || {
+        tunnel.role().status().len() == 1
+    })
+    .await;
+    let metrics = get(&frontend, "/metrics").await.1;
+    assert_metric(
+        &metrics,
+        "dynamo_frontend_l2_stargate_replicas{refusal=\"not_authorized\",state=\"not_member\"} 0",
+    );
+    assert_metric(
+        &metrics,
+        "dynamo_frontend_l2_stargate_replicas{refusal=\"\",state=\"member\"} 1",
+    );
+    assert_eq!(get(&frontend, "/health").await.0, 200);
+    tunnel.stop().await;
+}
+
 // ---------------------------------------------------------------------------------------------
 // The withdrawal fence across two Stargate replicas
 
