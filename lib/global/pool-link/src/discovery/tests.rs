@@ -1422,6 +1422,46 @@ async fn credential_refusals_of_the_seed_and_a_replica_are_statuses() {
     assert!(role.status().is_empty());
 }
 
+// D-DEP-12 (SRD MDL-15, OBS-11), D-DSC-04 (SRD DSC-09, RES-03): a seed that refuses the pool's
+// token while a listed replica serves keeps the list and the tunnel; the refusal stays on the
+// follower's status, and the relay's status holds that replica only: the seed is no Stargate
+// replica, so it never counts in coverage while replicas are listed.
+#[tokio::test]
+async fn a_seed_refusal_is_no_relay_status_while_a_replica_is_listed() {
+    let seed = TestSeed::start().await;
+    let serving = FakeReplica::start("east/sg-0", true);
+    seed.publish(environment(
+        vec![serving.info("east", StargateReplicaState::Ready)],
+        &[],
+    ));
+    let (role, client) = relay(&serving);
+    let mut config = discovery_config(&seed);
+    config.backoff.initial = Duration::from_millis(500);
+    config.backoff.max = Duration::from_secs(1);
+    let discovery = Discovery::new(config).unwrap();
+    let tunnels = TunnelSet::new(client, discovery.subscribe());
+    let running = Running::start(discovery, tunnels);
+    let member = member_of("east/sg-0", MemberState::Member);
+    wait_until("membership", || role.status() == member).await;
+
+    seed.refuse((0..20).map(|_| Status::unauthenticated("authentication failed")));
+    seed.end_streams();
+    let check = &running;
+    let refused = |status: &DiscoveryStatus| {
+        matches!(status, DiscoveryStatus::Unavailable { reason, .. }
+            if reason.starts_with("the pool token was not accepted"))
+    };
+    wait_until("the seed's refusal on the follower", || {
+        refused(&check.discovery.status())
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(role.status(), member, "only the listed replica");
+    assert!(refused(&running.discovery.status()));
+    assert_eq!(running.ids(), ["east/sg-0"], "the list stays");
+    running.stop().await;
+}
+
 // D-PXY-13 (SRD PXY-12, PRC-03), D-DSC-02 (SRD DSC-02): the configuration is checked when the
 // follower is built.
 #[test]

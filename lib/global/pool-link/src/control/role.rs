@@ -833,8 +833,9 @@ impl RelayRole {
     /// `NotMember` with its reason, from the refused attempt until a handshake is accepted
     /// ([`ControlStreamHook::refused`]; keyed by the replica's listed Stargate ID, else its server
     /// name). With `crate::discovery::TunnelSet`, so has the replica-list seed while it refuses
-    /// the pool's credential (`crate::discovery::SEED_STATUS_KEY`). A transient failure (dial,
-    /// TLS, timeout, a seed outage) adds no entry.
+    /// the pool's credential and no replica is listed (`crate::discovery::SEED_STATUS_KEY`); once
+    /// a replica is listed, only Stargate replicas have entries. A transient failure (dial, TLS,
+    /// timeout, a seed outage) adds no entry.
     ///
     /// Readiness rule (D-PXY-05): a replica that is a `Member` of no Stargate replica receives no
     /// requests, so a proxy reports itself unready (Kubernetes readiness) until at least one entry

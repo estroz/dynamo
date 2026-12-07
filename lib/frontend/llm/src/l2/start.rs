@@ -412,12 +412,17 @@ impl RefusalLog {
     /// Logs every `NotMember` reason in `status` that differs from the one last logged for its
     /// replica: at `warn` when it is a configuration refusal (any refusal code but `other` and
     /// `pool_withdrawn`, for example `not_authorized` for a pool token Stargate does not accept),
-    /// else at `info`. A replica that is no longer `NotMember` is forgotten, so a later refusal is
-    /// logged again. The role's status changes only when a reason does, so a refusal repeated on
-    /// every retry is logged once. Returns the `(replica, reason)` pairs logged.
+    /// else at `info`. The last reason is kept per replica through every state but `Member`
+    /// (`Joining` and `Unresponsive` included), so a refusal repeated on every retry or redial is
+    /// logged once: a refused handshake keeps its entry across attempts, and a refused
+    /// `poolHello` passes through `Joining` on each new control stream. A replica that became a
+    /// member, or is gone from the status, is forgotten, so a later refusal is logged again.
+    /// Returns the `(replica, reason)` pairs logged.
     fn observe(&mut self, status: &BTreeMap<String, MemberState>) -> Vec<(String, String)> {
         self.logged.retain(|stargate_id, _| {
-            matches!(status.get(stargate_id), Some(MemberState::NotMember { .. }))
+            status
+                .get(stargate_id)
+                .is_some_and(|state| *state != MemberState::Member)
         });
         let mut logged = Vec::new();
         for (stargate_id, state) in status {
@@ -1355,7 +1360,8 @@ mod tests {
     }
 
     // D-DEP-12 (SRD MDL-15, OBS-11): a refusal is logged on its first appearance and on every
-    // change of reason, never again while it stands, and again after the replica was a member.
+    // change of reason, never again while it stands (through `Joining` on a redial too), and
+    // again after the replica was a member.
     #[test]
     fn refusals_are_logged_once_per_change_of_reason() {
         let mut log = RefusalLog::default();
@@ -1374,6 +1380,13 @@ mod tests {
             logged(&[("sg-a", "authentication failed")])
         );
         assert!(log.observe(&status).is_empty(), "not again on a retry");
+        // A redial passes through `Joining` and is refused alike: not again either.
+        status.insert("sg-a".to_owned(), MemberState::Joining);
+        assert!(log.observe(&status).is_empty());
+        status.insert("sg-a".to_owned(), MemberState::Unresponsive);
+        assert!(log.observe(&status).is_empty());
+        status.insert("sg-a".to_owned(), not_member("authentication failed"));
+        assert!(log.observe(&status).is_empty(), "not again after a redial");
 
         status.insert("sg-b".to_owned(), not_member("Stargate is going away"));
         assert_eq!(

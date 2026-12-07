@@ -21,9 +21,9 @@
 //! l2-sdd-poc 73a983941, `tunnel/reverse/handshake.rs`: `authentication failed` for a pool token
 //! Stargate does not accept, and the reasons below; `crate::client::ControlStreamHook::refused`)
 //! and the replica-list seed's credential refusals (`UNAUTHENTICATED`, `PERMISSION_DENIED`;
-//! `crate::discovery`). They are matched by prefix, as the relay already sorts permanent from transient refusals; every
-//! permanent refusal has a code of its own (tested), so `other` never hides a configuration error
-//! the relay knows:
+//! `crate::discovery`). They are matched by prefix, as the relay already sorts permanent from
+//! transient refusals; every permanent refusal has a code of its own (tested), so `other` never
+//! hides a configuration error the relay knows:
 //!
 //! | Code | The reason starts with | What to fix |
 //! |---|---|---|

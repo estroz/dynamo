@@ -845,6 +845,59 @@ async fn a_seed_that_refuses_the_token_shows_as_not_authorized() {
     tunnel.stop().await;
 }
 
+// D-DEP-12 (SRD MDL-15, OBS-11), D-DSC-04 (SRD DSC-09, RES-03): a seed that refuses the pool's
+// token while a listed replica serves changes no membership series: the replica-state series show
+// only that replica, a member, and no `not_member`, so an operator's coverage counts Stargate
+// replicas only. The refusal stays on the follower's status, and the frontend stays ready.
+#[tokio::test]
+async fn a_seed_refusal_counts_in_no_series_while_a_replica_is_listed() {
+    let frontend = frontend();
+    let ca = TestCa::new();
+    let a = ListedStargate::start(&ca, SG_A);
+    let seed = TestSeed::start().await;
+    seed.publish(environment(vec![a.info(REPLICA_READY)]));
+    let shutdown = CancellationToken::new();
+    let tunnel = start_discovery(
+        &frontend.service,
+        discovery_config(&seed),
+        ca.client_config(),
+        pool(),
+        None,
+        options(&shutdown),
+    )
+    .unwrap();
+    a.tunnel(1).await;
+    wait_until("a member", || member(&tunnel, SG_A)).await;
+
+    seed.set_refusing_token(true);
+    wait_until("the seed's refusal on the follower", || {
+        matches!(discovery_status(&tunnel), DiscoveryStatus::Unavailable { reason, .. }
+            if reason.starts_with("the pool token was not accepted"))
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let metrics = get(&frontend, "/metrics").await.1;
+    assert_metric(
+        &metrics,
+        "dynamo_frontend_l2_stargate_replicas{refusal=\"\",state=\"member\"} 1",
+    );
+    let not_member: Vec<&str> = metrics
+        .lines()
+        .filter(|line| {
+            line.starts_with("dynamo_frontend_l2_stargate_replicas{")
+                && line.contains("state=\"not_member\"")
+        })
+        .collect();
+    assert_eq!(not_member.len(), 7, "{metrics}");
+    assert!(
+        not_member.iter().all(|line| line.ends_with(" 0")),
+        "{not_member:?}"
+    );
+    assert_eq!(tunnel.role().status().len(), 1);
+    assert_eq!(get(&frontend, "/health").await.0, 200);
+    tunnel.stop().await;
+}
+
 // ---------------------------------------------------------------------------------------------
 // The withdrawal fence across two Stargate replicas
 

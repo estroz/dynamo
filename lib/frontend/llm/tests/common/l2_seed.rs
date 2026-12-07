@@ -406,9 +406,12 @@ impl TestSeed {
     }
 
     /// Refuses every new stream with `UNAUTHENTICATED` (`authentication failed`, Stargate's
-    /// answer to a pool token it does not accept), or stops refusing.
+    /// answer to a pool token it does not accept), ending the open ones, or stops refusing.
     pub fn set_refusing_token(&self, refuse: bool) {
         self.seed.state.lock().unwrap().refuse_token = refuse;
+        if refuse {
+            self.seed.epoch.send_modify(|epoch| *epoch += 1);
+        }
     }
 
     /// Makes every new stream wait `delay` before it answers.
