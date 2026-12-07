@@ -9,10 +9,12 @@
 //   - D-DEP-03 (SRD MDL-01, SVC-06, MDL-06): the operator, not the owner,
 //     produces every pool component. The declaration's generation starts at
 //     the DGD's creation time in Unix milliseconds, never
-//     metadata.generation, and rises to the current time whenever the pool is
-//     declared again after an in-place withdrawal; it is kept in
-//     status.l2.generation and never lowered. D-PRL-02 (SRD PRL-02, DSC-07)
-//     fences withdrawals with it.
+//     metadata.generation, and rises to the current time, at least one above
+//     the last, whenever the pool is declared again after an in-place
+//     withdrawal. It is kept in status.l2.generation and never lowered: its
+//     floor is the higher of that and the generation in the declaration
+//     ConfigMap's `pool.json`, the creation time only when both are lost.
+//     D-PRL-02 (SRD PRL-02, DSC-07) fences withdrawals with it.
 //   - D-DEP-08 (SRD MDL-11, MDL-12, UC-2, UC-4): the owner writes only models,
 //     features, weight and sessionAffinity; the routing key comes from the
 //     namespace label `l2.nvidia.com/routing-key`; D-SEC-05 (SRD PSA-08, PSA-09, PSA-10)

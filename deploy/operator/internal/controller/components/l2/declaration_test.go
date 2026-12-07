@@ -159,8 +159,9 @@ func TestGenerationRisesAcrossRecreation(t *testing.T) {
 }
 
 // D-DEP-03 (SRD MDL-01, SVC-06), D-PRL-02 (SRD PRL-02, DSC-07): the
-// generation starts at the creation time, never falls, and rises to the
-// current time for a declaration after an in-place withdrawal.
+// generation's floor is the higher of status.l2.generation and the declared
+// pool.json's, the creation time only when both are lost, and a declaration
+// after an in-place withdrawal rises to max(floor+1, now ms).
 func TestNextGeneration(t *testing.T) {
 	dgd := poolGraph(nil)
 	created, _ := CreationGeneration(dgd)
@@ -170,28 +171,38 @@ func TestNextGeneration(t *testing.T) {
 	for _, test := range []struct {
 		name     string
 		previous *v1beta1.L2Status
-		declared *uint64
+		current  CurrentDeclaration
 		want     uint64
 	}{
+		// First declarations and declared pools: the floor, never lowered.
 		{name: "first declaration stamps the creation time", want: created},
-		{name: "a declared pool keeps its generation", previous: &v1beta1.L2Status{Generation: int64(created + 5000)}, declared: new(created + 5000), want: created + 5000},
-		{name: "re-declared after an in-place withdrawal rises to now", previous: &v1beta1.L2Status{Generation: int64(created), WithdrawnSince: withdrawn}, want: nowMillis},
-		{name: "a re-declaration whose status is not visible yet keeps the file's generation",
-			previous: &v1beta1.L2Status{Generation: int64(created), WithdrawnSince: withdrawn}, declared: new(nowMillis - 10), want: nowMillis - 10},
-		{name: "a recorded generation ahead of the clock still rises", previous: &v1beta1.L2Status{Generation: int64(nowMillis + 7), WithdrawnSince: withdrawn}, want: nowMillis + 8},
-		{name: "status lost falls back to the creation time", declared: nil, want: created},
+		{name: "a declared pool keeps its generation", previous: &v1beta1.L2Status{Generation: int64(created + 5000)},
+			current: CurrentDeclaration{Exists: true, Declared: true, Generation: new(created + 5000)}, want: created + 5000},
 		{name: "never lowered below the recorded generation", previous: &v1beta1.L2Status{Generation: int64(created + 1)}, want: created + 1},
+		{name: "both lost: the creation time", current: CurrentDeclaration{}, want: created},
+
+		// Status lost: the ConfigMap's generation is the floor, not the creation time.
+		{name: "status lost, the ConfigMap still holds a higher generation: a re-declaration stays at it",
+			current: CurrentDeclaration{Exists: true, Declared: true, Generation: new(created + 9000)}, want: created + 9000},
+		{name: "status stale, the ConfigMap holds the raised generation: no second raise",
+			previous: &v1beta1.L2Status{Generation: int64(created), WithdrawnSince: withdrawn},
+			current:  CurrentDeclaration{Exists: true, Declared: true, Generation: new(nowMillis - 10)}, want: nowMillis - 10},
+
+		// Re-declaration after an in-place withdrawal: max(floor+1, now).
+		{name: "withdrawn in place per status rises to now", previous: &v1beta1.L2Status{Generation: int64(created), WithdrawnSince: withdrawn}, want: nowMillis},
+		{name: "status lost, a ConfigMap without pool.json still shows the withdrawal", current: CurrentDeclaration{Exists: true}, want: nowMillis},
+		{name: "a floor ahead of the clock still rises by one", previous: &v1beta1.L2Status{Generation: int64(nowMillis + 7), WithdrawnSince: withdrawn}, want: nowMillis + 8},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			t.Log("Compute the next generation")
-			generation, ok := NextGeneration(dgd, test.previous, test.declared, now)
+			generation, ok := NextGeneration(dgd, test.previous, &test.current, now)
 			require.True(t, ok)
 			require.Equal(t, test.want, generation)
 		})
 	}
 
 	t.Log("A DGD without a creation time has no generation")
-	_, ok := NextGeneration(poolGraph(func(dgd *v1beta1.DynamoGraphDeployment) { dgd.CreationTimestamp = metav1.Time{} }), nil, nil, now)
+	_, ok := NextGeneration(poolGraph(func(dgd *v1beta1.DynamoGraphDeployment) { dgd.CreationTimestamp = metav1.Time{} }), nil, &CurrentDeclaration{}, now)
 	require.False(t, ok)
 
 	t.Log("Only a rendered file with a generation counts as declared")

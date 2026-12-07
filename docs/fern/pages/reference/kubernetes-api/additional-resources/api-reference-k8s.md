@@ -2760,7 +2760,7 @@ _Appears in:_
 
 | Field | Description | Default | Validation |
 | --- | --- | --- | --- |
-| `generation` _integer_ | generation is the withdrawal-fence generation of the pool's current or<br />last declaration, in Unix milliseconds. It starts at the DGD's creation<br />time and rises to the current time whenever the pool is declared again<br />after the operator withdrew it while the DGD stayed. It is never lowered. |  | Optional: \{\} <br /> |
+| `generation` _integer_ | generation is the withdrawal-fence generation of the pool's current or<br />last declaration, in Unix milliseconds. It starts at the DGD's creation<br />time and rises to the current time, at least one above the last,<br />whenever the pool is declared again after the operator withdrew it while<br />the DGD stayed. It is never lowered: its floor is the higher of this<br />field and the generation in the declaration ConfigMap's pool.json, and<br />only when both are lost does it fall back to the creation time. |  | Optional: \{\} <br /> |
 | `withdrawnSince` _[Time](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.28/#time-v1-meta)_ | withdrawnSince is when the operator removed the pool's declaration while<br />the DGD stayed (spec.l2 removed, or the declaration refused). It also<br />starts the withdrawal bound. Absent while the pool is declared. |  | Optional: \{\} <br /> |
 
 

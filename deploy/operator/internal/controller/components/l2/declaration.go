@@ -113,40 +113,61 @@ func CreationGeneration(dgd *v1beta1.DynamoGraphDeployment) (uint64, bool) {
 	return uint64(millis), true
 }
 
+// CurrentDeclaration is what the DGD's own declaration ConfigMap holds now. A
+// ConfigMap the DGD does not control counts as absent.
+type CurrentDeclaration struct {
+	// Exists is true when the DGD's declaration ConfigMap exists.
+	Exists bool
+	// Declared is true when it holds `pool.json`. An existing ConfigMap
+	// without the key is a pool withdrawn in place, or being removed.
+	Declared bool
+	// Generation is the generation of that `pool.json`; nil when there is
+	// none.
+	Generation *uint64
+}
+
 // D-DEP-03 (SRD MDL-01, SVC-06), D-PRL-02 (SRD PRL-02, DSC-07): a pool
 // declared again after the operator withdrew it in place (spec.l2 removed and
 // restored, the routing-key label removed and restored, a refusal cleared, L2
-// turned back on) rises to the current time, above Stargate's tombstone of
-// the withdrawn generation, so its replicas rejoin at once. The generation is
-// kept in status and never lowered; with status lost it falls back to the
-// creation time, and a pool withdrawn in the last hold then waits out the
-// tombstone.
+// turned back on) rises to the current time in milliseconds, at least one
+// above the last generation, so its replicas pass Stargate's tombstone of the
+// withdrawn generation at once. The floor is the higher of status.l2.generation
+// and the generation in the declaration ConfigMap's `pool.json`; only when
+// both are lost does it fall back to the creation time, and a pool withdrawn
+// in the last hold then waits out the tombstone. The same rule as the Pylon
+// Operator's.
 //
 // NextGeneration returns the generation of the declaration about to be
-// rendered for dgd. previous is status.l2 (nil when absent); declared is the
-// generation of the `pool.json` the declaration ConfigMap holds now, when
-// present (it settles a re-declaration whose status write is not visible
-// yet); now is the clock. It returns false when dgd has no creation time.
-// dgd must not be nil; nothing is mutated.
-func NextGeneration(dgd *v1beta1.DynamoGraphDeployment, previous *v1beta1.L2Status, declared *uint64, now time.Time) (uint64, bool) {
-	generation, ok := CreationGeneration(dgd)
-	if !ok {
-		return 0, false
-	}
-
-	// Never lower: the creation time, the recorded generation and the file's.
+// rendered for dgd. previous is status.l2 (nil when absent); current is what
+// dgd's own declaration ConfigMap holds now; now is the clock. The pool was
+// withdrawn in place when the ConfigMap holds no `pool.json` and either exists
+// or status.l2.withdrawnSince is set; the generation then rises to
+// max(floor+1, now ms). Otherwise it is the floor. It returns false when it
+// must fall back to the creation time and dgd has none. dgd and current must
+// not be nil; nothing is mutated.
+func NextGeneration(dgd *v1beta1.DynamoGraphDeployment, previous *v1beta1.L2Status, current *CurrentDeclaration, now time.Time) (uint64, bool) {
+	// The floor: the recorded and the declared generation, else the creation time.
+	var floor uint64
 	if previous != nil && previous.Generation > 0 {
-		generation = max(generation, uint64(previous.Generation))
+		floor = uint64(previous.Generation)
 	}
-	if declared != nil {
-		generation = max(generation, *declared)
+	if current.Generation != nil {
+		floor = max(floor, *current.Generation)
+	}
+	if floor == 0 {
+		created, ok := CreationGeneration(dgd)
+		if !ok {
+			return 0, false
+		}
+		floor = created
 	}
 
-	// A declaration after an in-place withdrawal, not yet rendered, rises to now.
-	if previous != nil && previous.WithdrawnSince != nil && declared == nil {
-		generation = max(generation+1, uint64(now.UnixMilli()))
+	// A declaration after an in-place withdrawal rises above the floor, to now.
+	withdrawn := !current.Declared && (current.Exists || (previous != nil && previous.WithdrawnSince != nil))
+	if withdrawn {
+		return max(floor+1, uint64(now.UnixMilli())), true
 	}
-	return generation, true
+	return floor, true
 }
 
 // DeclaredGeneration returns the generation of a rendered `pool.json`, or

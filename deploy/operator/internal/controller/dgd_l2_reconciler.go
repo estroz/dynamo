@@ -115,11 +115,11 @@ func (r *dgdL2Reconciler) Reconcile(ctx context.Context, dgd *nvidiacomv1beta1.D
 			}
 			namespaceLabels = namespace.Labels
 		}
-		declared, err := r.declaredGeneration(ctx, dgd)
+		current, err := r.currentDeclaration(ctx, dgd)
 		if err != nil {
 			return dgdL2Result{KeepConditions: true}, err
 		}
-		generation, _ := l2.NextGeneration(dgd, dgd.Status.L2, declared, time.Now())
+		generation, _ := l2.NextGeneration(dgd, dgd.Status.L2, current, time.Now())
 		resolved := l2.ResolveDeclaration(dgd, namespaceLabels, servedModelNames(dgd), platform, generation)
 		resolution = &resolved
 	}
@@ -148,23 +148,28 @@ func (r *dgdL2Reconciler) Reconcile(ctx context.Context, dgd *nvidiacomv1beta1.D
 	return dgdL2Result{Accepted: &accepted}, nil
 }
 
-// declaredGeneration returns the generation of the `pool.json` dgd's
-// declaration ConfigMap holds now, or nil when it holds none. dgd must not be
-// nil.
-func (r *dgdL2Reconciler) declaredGeneration(ctx context.Context, dgd *nvidiacomv1beta1.DynamoGraphDeployment) (*uint64, error) {
+// currentDeclaration reads what dgd's declaration ConfigMap holds now, for
+// the generation floor. A ConfigMap dgd does not control (for example one of
+// an earlier DGD of the same name, not yet garbage-collected) counts as
+// absent. dgd must not be nil.
+func (r *dgdL2Reconciler) currentDeclaration(ctx context.Context, dgd *nvidiacomv1beta1.DynamoGraphDeployment) (*l2.CurrentDeclaration, error) {
 	configMap := &corev1.ConfigMap{}
 	err := r.Get(ctx, types.NamespacedName{Namespace: dgd.Namespace, Name: l2.DeclarationConfigMapName(dgd.Name)}, configMap)
 	if apierrors.IsNotFound(err) {
-		return nil, nil
+		return &l2.CurrentDeclaration{}, nil
 	}
 	if err != nil {
 		return nil, fmt.Errorf("read the L2 declaration ConfigMap: %w", err)
 	}
-	file, found := configMap.Data[l2.DeclarationFileKey]
-	if !found {
-		return nil, nil
+	if !metav1.IsControlledBy(configMap, dgd) {
+		return &l2.CurrentDeclaration{}, nil
 	}
-	return l2.DeclaredGeneration(file), nil
+	current := &l2.CurrentDeclaration{Exists: true}
+	if file, found := configMap.Data[l2.DeclarationFileKey]; found {
+		current.Declared = true
+		current.Generation = l2.DeclaredGeneration(file)
+	}
+	return current, nil
 }
 
 // D-DEP-10 (SRD MDL-01, MDL-13, PSA-08), D-DEP-11 (SRD MDL-14): identity,
@@ -300,6 +305,15 @@ func (r *dgdL2Reconciler) reconcileWithdrawal(ctx context.Context, dgd *nvidiaco
 	status := &nvidiacomv1beta1.L2Status{}
 	if dgd.Status.L2 != nil {
 		status = dgd.Status.L2.DeepCopy()
+	}
+
+	// D-DEP-03 (SRD MDL-01): carry the declared generation into status before
+	// the key goes, so the floor survives a lost status. Best effort: a failed
+	// read must not hold the bound.
+	if current, err := r.currentDeclaration(ctx, dgd); err != nil {
+		log.FromContext(ctx).V(1).Info("reading the declared L2 generation failed", "dgd", dgd.Name, "error", err.Error())
+	} else if current.Generation != nil && int64(*current.Generation) > status.Generation {
+		status.Generation = int64(*current.Generation)
 	}
 	start := now
 	switch {
