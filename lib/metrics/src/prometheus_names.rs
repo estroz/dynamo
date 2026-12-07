@@ -163,6 +163,17 @@ pub mod labels {
     /// `member`, `not_member` or `unresponsive`.
     pub const L2_MEMBER_STATE: &str = "state";
 
+    /// Label for why a Stargate replica does not count this L2 pool proxy replica a member, as a
+    /// bounded code (pool-link's `control::REFUSAL_CODES`): `pool_withdrawn`, `not_authorized`,
+    /// `routing_key_conflict`, `stale_incarnation`, `registration_conflict`,
+    /// `invalid_announcement` or `other` with `state="not_member"`; empty with every other state.
+    pub const L2_REFUSAL: &str = "refusal";
+
+    /// Label for why an L2 pool proxy replica's pool is withdrawn: `deleted` (the replica read
+    /// the declaration's deletion), `refused` (a Stargate replica refused it as withdrawn) or
+    /// `undeclared` (no declaration file yet).
+    pub const L2_WITHDRAWAL_CAUSE: &str = "cause";
+
     /// Label for what an L2 pool proxy does about one Stargate replica's tunnel: `idle`,
     /// `connecting`, `connected`, `retrying`, `stopped`, `stopping`, `gone_away`, `not_dialed`,
     /// `restarting` or `other`.
@@ -270,9 +281,19 @@ pub mod frontend_service {
     /// registered only when the frontend is configured as an L2 pool proxy)
     pub const L2_RELAY_EVENTS_TOTAL: &str = "l2_relay_events_total";
 
-    /// L2 pool proxy: Stargate replicas by what they make of this replica, by `state` (gauge;
-    /// registered only when the frontend is configured as an L2 pool proxy)
+    /// L2 pool proxy: Stargate replicas by what they make of this replica, by `state` and
+    /// `refusal` (gauge; registered only when the frontend is configured as an L2 pool proxy)
     pub const L2_STARGATE_REPLICAS: &str = "l2_stargate_replicas";
+
+    /// L2 pool proxy: 1 for why the pool is withdrawn on this replica, by `cause`, 0 for the other
+    /// causes; all 0 while it is not withdrawn (gauge; registered only when the frontend is
+    /// configured as an L2 pool proxy)
+    pub const L2_WITHDRAWN: &str = "l2_withdrawn";
+
+    /// L2 pool proxy: the declaration generation the pool is withdrawn at on this replica; 0 while
+    /// it is not withdrawn, or withdrawn without a generation (gauge; registered only when the
+    /// frontend is configured as an L2 pool proxy)
+    pub const L2_WITHDRAWN_GENERATION: &str = "l2_withdrawn_generation";
 
     /// L2 pool proxy: tunnels to Stargate replicas by `state` (gauge; registered only when the
     /// frontend is configured as an L2 pool proxy)

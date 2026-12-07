@@ -41,9 +41,11 @@
 //! value must be positive and finite.
 //!
 //! D-PXY-05 (SRD PXY-08): `/health`, the readiness probe, reports not ready until the replica first
-//! becomes a member of a Stargate replica. A replica that starts while Stargate is unreachable (a
-//! rollout during an outage) therefore stays not ready, and out of its Service's endpoints for
-//! direct clients too, until Stargate is back; a rollout pauses instead of replacing serving pods.
+//! becomes a member of a Stargate replica (unless the declaration file does not exist at start:
+//! then the frontend is withdrawn and ready for direct clients, see below). A replica that starts
+//! while Stargate is unreachable (a rollout during an outage) therefore stays not ready, and out
+//! of its Service's endpoints for direct clients too, until Stargate is back; a rollout pauses
+//! instead of replacing serving pods.
 //!
 //! D-DSC-02 (SRD DSC-02), D-SEC-02 (SRD SEC-L2-02): the discovery seed is the environment's, never
 //! the pool's: adding a Stargate replica or region changes no pool setting. An `https` seed is
@@ -80,6 +82,22 @@
 //! pool-link's module docs (`control::declaration`) state the rules; the reader also checks that
 //! the declaration fits one `poolHello` with this replica's ID, so a bad file fails startup. The
 //! running tunnel watches the file and announces changes (`super::start`).
+//!
+//! A file that does not exist at start (D-PRL-02, D-PRL-06; for example a ConfigMap whose key the
+//! operator has not written yet, or removed) does not fail startup: the frontend starts
+//! withdrawn. It announces nothing and dials no Stargate replica, `/health` is ready for direct
+//! clients (as after a withdraw, D-PXY-05), and the first valid declaration that appears joins,
+//! with or without a `generation`. A file that exists but cannot be read or is not a valid
+//! declaration still fails startup. The frontend reports itself withdrawn meanwhile
+//! (`dynamo_frontend_l2_withdrawn{cause="undeclared"}`, `super::metrics`).
+//!
+//! Design note (D-PRL-02, D-PXY-05): the SDD does not say what a proxy does when its declaration
+//! is missing at start. A missing file is what every replica sees after a deletion (D-DEP-13
+//! removes the key), so it is handled as a deletion that came before the start: there is no
+//! declaration to announce and nothing to withdraw, the frontend keeps serving direct clients,
+//! and a pod restarted during a removal neither crash-loops nor announces a deleted pool. A
+//! frontend that never announced withdrew nothing, so any valid declaration joins, without
+//! waiting for a higher generation.
 //!
 //! Withdrawing a pool (D-PRL-02, SRD PRL-02): a declaration file that disappears (missing on two
 //! polls in a row, about 10 s) is a deleted declaration, and every replica sends `withdraw`, which
@@ -449,15 +467,30 @@ impl L2Settings {
         }
 
         // D-PRL-06 (SRD DSC-11): pool-link's bounded reader, with the `poolHello` size check.
-        let read = read_declaration(pool_path, BackendKind::Dynamo, &replica_id)?;
-        if !read.unknown_features.is_empty() {
-            tracing::warn!(
-                unknown = ?read.unknown_features,
-                "L2 pool declaration names features this build does not know; they are not \
-                 announced"
-            );
-        }
-        let pool = read.declaration;
+        // D-PRL-02 (SRD PRL-02, DSC-07): a file that does not exist yet starts the frontend
+        // withdrawn; any other read or parse error fails startup.
+        let pool = match read_declaration(pool_path, BackendKind::Dynamo, &replica_id) {
+            Ok(read) => {
+                if !read.unknown_features.is_empty() {
+                    tracing::warn!(
+                        unknown = ?read.unknown_features,
+                        "L2 pool declaration names features this build does not know; they are \
+                         not announced"
+                    );
+                }
+                Some(read.declaration)
+            }
+            Err(error) if error.is_not_found() => {
+                tracing::warn!(
+                    path = %pool_path.display(),
+                    "the L2 pool declaration does not exist yet; the frontend starts withdrawn: \
+                     it announces nothing and dials no Stargate replica until a valid \
+                     declaration appears there, and serves direct HTTP clients meanwhile"
+                );
+                None
+            }
+            Err(error) => return Err(error.into()),
+        };
         Ok(Some(L2Config {
             target,
             pool,
@@ -509,8 +542,9 @@ pub enum L2Target {
 pub struct L2Config {
     /// The Stargate replicas to dial.
     pub target: L2Target,
-    /// The pool declaration, validated.
-    pub pool: PoolDeclaration,
+    /// The pool declaration, validated; `None` when the file did not exist (the frontend then
+    /// starts withdrawn, and joins when a valid declaration appears in [`Self::pool_path`]).
+    pub pool: Option<PoolDeclaration>,
     /// The declaration file, watched for changes and deletion while the tunnel runs.
     pub pool_path: PathBuf,
     /// This replica's ID, sent in the handshake.
@@ -747,8 +781,9 @@ mod tests {
         assert_eq!(config.replica_id, "uid-1");
         assert!(matches!(config.token, Some(TokenProvider::File(_))));
         assert!(matches!(config.tls, TlsTrust::Roots(ref roots) if roots.len() == 1));
-        assert_eq!(config.pool.models[0].name, "model-a");
-        assert_eq!(config.pool.backend_kind, BackendKind::Dynamo);
+        let pool = config.pool.as_ref().unwrap();
+        assert_eq!(pool.models[0].name, "model-a");
+        assert_eq!(pool.backend_kind, BackendKind::Dynamo);
         let client = config.client_config(Duration::from_secs(7));
         assert_eq!(client.replica_id, "uid-1");
         assert_eq!(client.drain_timeout, Duration::from_secs(7));
@@ -807,6 +842,23 @@ mod tests {
         let error = settings.resolve(lookup(&[])).unwrap_err().to_string();
         assert!(error.contains(file.path().to_str().unwrap()), "{error}");
         assert!(error.contains("does not fit one poolHello"), "{error}");
+    }
+
+    // D-PRL-02 (SRD PRL-02, DSC-07), D-PRL-06 (SRD DSC-11): a declaration file that does not exist
+    // yet resolves without a declaration (the frontend starts withdrawn); its path is kept.
+    #[test]
+    fn a_missing_declaration_resolves_without_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pool.json");
+        let settings = L2Settings::from_lookup(lookup(&[
+            (DYN_L2_SEED, "127.0.0.1:4433"),
+            (DYN_L2_POOL_CONFIG, path.to_str().unwrap()),
+            (DYN_L2_TLS_INSECURE, "1"),
+            (DYN_L2_REPLICA_ID, "pod-1"),
+        ]));
+        let config = settings.resolve(lookup(&[])).unwrap().unwrap();
+        assert!(config.pool.is_none());
+        assert_eq!(config.pool_path, path);
     }
 
     // D-PRL-06 (SRD DSC-11): the file is read by pool-link's parser with this proxy's kind.

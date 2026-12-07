@@ -1294,7 +1294,9 @@ class FrontendArgGroup(ArgGroup):
                 "the same file. Removing the file withdraws the pool from Stargate; "
                 "with a ConfigMap mount, remove the key (deleting the whole ConfigMap "
                 "usually leaves the mounted file in place). The pool rejoins when the "
-                "file comes back with a higher generation (stamped by the automation)."
+                "file comes back with a higher generation (stamped by the automation). "
+                "A file missing at start does not fail it: the frontend starts "
+                "withdrawn, serves direct clients, and joins when a valid file appears."
             ),
             env=self.env,
         )
