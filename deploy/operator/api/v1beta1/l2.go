@@ -170,6 +170,9 @@ const (
 	DGDL2ReasonMember = "Member"
 	// DGDL2ReasonNotMember: frontend replicas report no Stargate membership.
 	DGDL2ReasonNotMember = "NotMember"
+	// DGDL2ReasonPoolWithdrawnByStargate: a frontend replica withdrew the pool because Stargate
+	// refused its declared generation as withdrawn; a higher generation is needed to rejoin.
+	DGDL2ReasonPoolWithdrawnByStargate = "PoolWithdrawnByStargate"
 	// DGDL2ReasonNoReplicas: no running frontend replica could be observed.
 	DGDL2ReasonNoReplicas = "NoReplicas"
 	// DGDL2ReasonMetricsUnavailable: a running frontend replica's metrics could not be read for

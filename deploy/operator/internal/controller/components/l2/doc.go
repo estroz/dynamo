@@ -30,15 +30,24 @@
 //     change never changes the template or restarts a Pod.
 //   - D-DEP-12 (SRD MDL-15, MDL-02, OBS-11): L2Accepted, L2Routable and
 //     L2Coverage, read from the frontends' `dynamo_frontend_l2_stargate_replicas`
-//     metric by the Observer, off the reconcile path, from the graph's own
-//     frontend Pods only. A failed scrape is Unknown, never "not a member":
-//     a Pod's last good reading stands in for ReuseIntervals intervals.
+//     metric (summed per state, so both of its shapes read alike) and the
+//     withdrawal gauges `dynamo_frontend_l2_withdrawn{cause}` and
+//     `dynamo_frontend_l2_withdrawn_generation`, by the Observer, off the
+//     reconcile path, from the graph's own frontend Pods only. A failed
+//     scrape is Unknown, never "not a member": a Pod's last good reading
+//     stands in for ReuseIntervals intervals. A refused announcement surfaces
+//     with Stargate's refusal code (the `refusal` label) on L2Routable and
+//     L2Accepted, and a replica withdrawn because Stargate refused the
+//     declared generation as withdrawn sets L2Routable False with reason
+//     PoolWithdrawnByStargate and one Warning event.
 //   - D-DEP-13 (SRD MDL-16, PRL-02): withdrawal removes the `pool.json` key,
 //     never the ConfigMap, and the finalizer `l2.nvidia.com/pool` is the
 //     durable marker that the frontend carries L2 wiring. The finalizer is
 //     held until every running frontend Pod was read in one pass and has
-//     left (a member of none, and neither joining nor unresponsive), or until
-//     the bound, measured from the DGD's deletion or status.l2.withdrawnSince
+//     left (ReplicaMembership.Left: with the withdrawal gauges, withdrawn at
+//     the last declared generation, or never declared; from an older
+//     frontend, a member of none, and neither joining nor unresponsive), or
+//     until the bound, measured from the DGD's deletion or status.l2.withdrawnSince
 //     (restarted only when it predates status.l2.declaredAt), never from a
 //     write. After an in-place release the empty declaration ConfigMap stays
 //     until no Pod runs as the pool identity, since a deleted ConfigMap leaves
@@ -81,10 +90,25 @@
 // discovery Role to it; its other grants (RBAC bindings, workload-identity
 // annotations) do not apply to an L2 frontend.
 //
-// Design note (D-DEP-13): the frontend refuses to start when DYN_L2_POOL_CONFIG
-// names a missing file. A frontend Pod created while a pool is withdrawing (the
-// key is removed but the wiring is still rendered) therefore fails to start
-// until the finalizer is released and the wiring removed, at most
-// withdrawalTimeout later; running Pods are unaffected. Such a Pod is running
-// but cannot be read, so the withdrawal then waits for the full bound.
+// Design note (D-DEP-13): a frontend Pod created while a pool is withdrawing
+// (the key is removed but the wiring is still rendered) finds no
+// declaration file. A frontend that exports the withdrawal gauges starts
+// withdrawn (`cause="undeclared"`), announces nothing and counts as left. An
+// older frontend refuses to start until the finalizer is released and the
+// wiring removed, at most withdrawalTimeout later; such a Pod is running but
+// cannot be read, so the withdrawal then waits for the full bound.
+//
+// Design note for the coordinator (D-DEP-03, D-DEP-12): the SDD names "a
+// refusal cleared" as a trigger for raising the generation, and D-DEP-12 has
+// the operator detect replicas withdrawn by a refusal. The operator detects
+// them (a replica's `withdrawn{cause="refused"}` at the declared generation)
+// and reports them as L2Routable False with reason PoolWithdrawnByStargate
+// and a Warning event, but it does not raise the generation on its own:
+// Stargate refuses the generation because it holds a withdrawal of it, and a
+// raise without a withdrawal of the operator's own would fight Stargate's
+// fence (for example after a transient loss of the mounted file made a
+// replica withdraw). The owner, or a later slice with a rule for when the
+// fence may be overridden, declares a higher generation by removing spec.l2
+// and restoring it once the withdrawal finished; the operator raises the
+// generation on that re-declaration.
 package l2

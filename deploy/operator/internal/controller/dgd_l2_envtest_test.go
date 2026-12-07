@@ -39,22 +39,34 @@ import (
 )
 
 // fakeL2Membership stands in for the frontends' metrics: the number of
-// Stargate replicas each frontend Pod is a member of, of one known replica,
-// or a failed scrape.
+// Stargate replicas each frontend Pod is a member of, of one known replica
+// (the older metrics shape), a withdrawal (the newer shape), or a failed
+// scrape.
 type fakeL2Membership struct {
-	mu      sync.Mutex
-	members map[string]int64
-	failing map[string]bool
+	mu          sync.Mutex
+	members     map[string]int64
+	failing     map[string]bool
+	withdrawals map[string]l2.ReplicaWithdrawal
 }
 
 func newFakeL2Membership() *fakeL2Membership {
-	return &fakeL2Membership{members: map[string]int64{}, failing: map[string]bool{}}
+	return &fakeL2Membership{members: map[string]int64{}, failing: map[string]bool{}, withdrawals: map[string]l2.ReplicaWithdrawal{}}
 }
 
 func (f *fakeL2Membership) set(pod string, member int64) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.members[pod], f.failing[pod] = member, false
+	delete(f.withdrawals, pod)
+}
+
+// withdraw makes pod report, in the newer metrics shape, that it withdrew the
+// pool with cause at generation; its one Stargate replica answers `pool
+// withdrawn`.
+func (f *fakeL2Membership) withdraw(pod, cause string, generation uint64) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.withdrawals[pod], f.failing[pod] = l2.ReplicaWithdrawal{Cause: cause, Generation: generation}, false
 }
 
 func (f *fakeL2Membership) fail(pod string) {
@@ -68,6 +80,9 @@ func (f *fakeL2Membership) scrape(_ context.Context, pod *corev1.Pod) (l2.Replic
 	defer f.mu.Unlock()
 	if f.failing[pod.Name] {
 		return l2.ReplicaMembership{}, errors.New("connection refused")
+	}
+	if withdrawal, found := f.withdrawals[pod.Name]; found {
+		return l2.ReplicaMembership{Pod: pod.Name, Proxy: true, NotMember: 1, Refusals: map[string]int64{l2.RefusalPoolWithdrawn: 1}, Withdrawal: &withdrawal}, nil
 	}
 	member := f.members[pod.Name]
 	return l2.ReplicaMembership{Pod: pod.Name, Proxy: true, Member: member, NotMember: 1 - member}, nil
@@ -503,6 +518,94 @@ func TestL2PoolWithdrawalAndRedeclarationThroughDGDController(t *testing.T) {
 	membership.set("pool-gateway-1", 0)
 	require.EventuallyWithT(t, func(c *assert.CollectT) {
 		assert.True(c, apierrors.IsNotFound(kube.Get(t.Context(), key, source)))
+	}, 20*time.Second, 50*time.Millisecond)
+}
+
+// D-DEP-12 (SRD MDL-15, MDL-02, OBS-11), D-DEP-03 (SRD MDL-01): a replica
+// that Stargate refused as withdrawn at the declared generation is reported
+// as PoolWithdrawnByStargate, with one Warning event and the refusal code on
+// L2Accepted, and the operator does not raise the generation on its own.
+// D-DEP-13 (SRD MDL-16, PRL-02): removing spec.l2 then counts that
+// withdrawal as the replica's, so the finalizer goes well before the bound.
+func TestL2PoolWithdrawnByStargateIsReportedNotRaised(t *testing.T) {
+	t.Log("Declare a pool with an hour bound, whose one replica is a member")
+	membership := newFakeL2Membership()
+	env := l2StartController(t, configv1alpha1.L2Configuration{
+		Seed: "stargate.l2.svc:4433", TLS: configv1alpha1.L2TLSConfiguration{Insecure: true},
+		WithdrawalTimeout: metav1.Duration{Duration: time.Hour}, StatusInterval: metav1.Duration{Duration: 100 * time.Millisecond},
+	}, membership)
+	kube := env.Client()
+	l2SetRoutingKey(t, kube, env.Namespace(), "function-19")
+	source := l2PoolDGD("fenced", env.Namespace(), &v1beta1.L2Spec{})
+	require.NoError(t, kube.Create(t.Context(), source))
+	key := client.ObjectKeyFromObject(source)
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		if assert.NoError(c, kube.Get(t.Context(), key, source)) && assert.NotNil(c, source.Status.L2) {
+			assert.True(c, controllerutil.ContainsFinalizer(source, l2.Finalizer))
+		}
+		_, err := l2FrontendDCD(t.Context(), kube, source)
+		assert.NoError(c, err)
+	}, 20*time.Second, 50*time.Millisecond)
+	declared := uint64(source.Status.L2.Generation)
+	l2RunningFrontendPod(t, kube, source, "fenced-gateway-0", "fenced-l2")
+	membership.set("fenced-gateway-0", 1)
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		if assert.NoError(c, kube.Get(t.Context(), key, source)) {
+			routable := meta.FindStatusCondition(source.Status.Conditions, v1beta1.DGDConditionL2Routable)
+			if assert.NotNil(c, routable) {
+				assert.Equal(c, v1beta1.DGDL2ReasonMember, routable.Reason)
+			}
+		}
+	}, 20*time.Second, 50*time.Millisecond)
+
+	t.Log("Stargate refuses the declared generation as withdrawn: L2Routable says so, L2Accepted names the code, and a Warning is recorded")
+	membership.withdraw("fenced-gateway-0", l2.WithdrawalRefused, declared)
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		if !assert.NoError(c, kube.Get(t.Context(), key, source)) {
+			return
+		}
+		routable := meta.FindStatusCondition(source.Status.Conditions, v1beta1.DGDConditionL2Routable)
+		if assert.NotNil(c, routable) {
+			assert.Equal(c, metav1.ConditionFalse, routable.Status)
+			assert.Equal(c, v1beta1.DGDL2ReasonPoolWithdrawnByStargate, routable.Reason)
+		}
+		accepted := meta.FindStatusCondition(source.Status.Conditions, v1beta1.DGDConditionL2Accepted)
+		if assert.NotNil(c, accepted) {
+			assert.Equal(c, metav1.ConditionTrue, accepted.Status)
+			assert.Contains(c, accepted.Message, "pool_withdrawn (1)")
+		}
+		recorded := &eventsv1.EventList{}
+		if assert.NoError(c, kube.List(t.Context(), recorded, client.InNamespace(env.Namespace()))) {
+			reasons := []string{}
+			for _, item := range recorded.Items {
+				reasons = append(reasons, item.Reason)
+			}
+			assert.Contains(c, reasons, v1beta1.DGDL2ReasonPoolWithdrawnByStargate)
+		}
+	}, 20*time.Second, 50*time.Millisecond)
+
+	t.Log("The operator keeps the declared generation: no raise without a withdrawal of its own")
+	file, declaredNow, err := l2DeclaredFile(t.Context(), kube, key)
+	require.NoError(t, err)
+	require.True(t, declaredNow)
+	require.Equal(t, declared, file.Generation)
+	require.Equal(t, int64(declared), source.Status.L2.Generation)
+
+	t.Log("Removing spec.l2 counts the refused withdrawal of the declared generation: the finalizer goes before the bound")
+	l2SetSpec(t, kube, key, nil)
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		if assert.NoError(c, kube.Get(t.Context(), key, source)) {
+			assert.False(c, controllerutil.ContainsFinalizer(source, l2.Finalizer))
+		}
+		recorded := &eventsv1.EventList{}
+		if assert.NoError(c, kube.List(t.Context(), recorded, client.InNamespace(env.Namespace()))) {
+			reasons := []string{}
+			for _, item := range recorded.Items {
+				reasons = append(reasons, item.Reason)
+			}
+			assert.Contains(c, reasons, "PoolWithdrawn")
+			assert.NotContains(c, reasons, "PoolWithdrawalTimedOut")
+		}
 	}, 20*time.Second, 50*time.Millisecond)
 }
 

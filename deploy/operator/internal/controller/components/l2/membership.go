@@ -9,8 +9,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
+	"math"
 	"net"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -27,16 +30,63 @@ import (
 )
 
 // Metric names and labels of the frontend's L2 collector
-// (lib/frontend/llm/src/l2/metrics.rs, `RelayMetrics`). Compatibility kept:
-// the operator reads exactly these series and labels.
+// (lib/frontend/llm/src/l2/metrics.rs, `RelayMetrics`, and the metrics
+// catalog). Compatibility kept: the operator reads exactly these series and
+// labels, in both shapes the frontend has exported. The older shape has one
+// `stargate_replicas` series per `state` and no withdrawal gauges; the newer
+// one splits `state="not_member"` by a `refusal` code and adds
+// `withdrawn{cause}` and `withdrawn_generation`.
 const (
-	// stargateReplicasMetric is a gauge per `state`: Stargate replicas by what
-	// they make of this frontend replica (`RelayRole::status`).
+	// stargateReplicasMetric is a gauge per `state` (and, in the newer shape,
+	// `refusal`): Stargate replicas by what they make of this frontend replica
+	// (`RelayRole::status`).
 	stargateReplicasMetric = "dynamo_frontend_l2_stargate_replicas"
+	// withdrawnMetric is a gauge per `cause`: 1 for why the pool is withdrawn on
+	// this replica, 0 for the other causes, all 0 while it is not withdrawn.
+	withdrawnMetric = "dynamo_frontend_l2_withdrawn"
+	// withdrawnGenerationMetric is a gauge: the generation the pool is
+	// withdrawn at, in Unix milliseconds; 0 while not withdrawn, or withdrawn
+	// without a generation.
+	withdrawnGenerationMetric = "dynamo_frontend_l2_withdrawn_generation"
 	// listedReplicasMetric is a gauge: replicas in the followed replica list,
 	// present only with a discovery seed.
 	listedReplicasMetric = "dynamo_frontend_l2_discovery_listed_replicas"
 	memberStateLabel     = "state"
+	refusalLabel         = "refusal"
+	withdrawalCauseLabel = "cause"
+)
+
+// Refusal codes of a not-member Stargate replica: pool-link's
+// `control::REFUSAL_CODES`, the frontend's `refusal` label values.
+const (
+	RefusalPoolWithdrawn        = "pool_withdrawn"
+	RefusalNotAuthorized        = "not_authorized"
+	RefusalRoutingKeyConflict   = "routing_key_conflict"
+	RefusalStaleIncarnation     = "stale_incarnation"
+	RefusalRegistrationConflict = "registration_conflict"
+	RefusalInvalidAnnouncement  = "invalid_announcement"
+	RefusalOther                = "other"
+)
+
+// refusalCodes is the bounded set of refusal codes the operator keeps; any
+// other label value (a later frontend, or an owner's image) counts as
+// RefusalOther, so a frontend cannot grow the status messages.
+var refusalCodes = []string{RefusalPoolWithdrawn, RefusalNotAuthorized, RefusalRoutingKeyConflict,
+	RefusalStaleIncarnation, RefusalRegistrationConflict, RefusalInvalidAnnouncement, RefusalOther}
+
+// Withdrawal causes of a frontend replica: pool-link's `WithdrawalCause`, the
+// frontend's `cause` label values.
+const (
+	// WithdrawalDeleted: the replica read the declaration's deletion and sent
+	// `withdraw` on every stream.
+	WithdrawalDeleted = "deleted"
+	// WithdrawalRefused: a Stargate replica refused the announcement with
+	// `pool withdrawn` (it holds a withdrawal of the declared generation); the
+	// replica withdrew on its own and sent `withdraw` on its other streams.
+	WithdrawalRefused = "refused"
+	// WithdrawalUndeclared: the replica started without a declaration file and
+	// has had none since; it announced nothing.
+	WithdrawalUndeclared = "undeclared"
 )
 
 // ReplicaMembership is one frontend replica's L2 membership, read from its
@@ -53,10 +103,27 @@ type ReplicaMembership struct {
 	Member int64
 	// NotMember: refused, the control stream ended, or `pool withdrawn`.
 	NotMember int64
+	// Refusals counts the NotMember Stargate replicas by refusal code, only
+	// the codes with a non-zero count; nil when there are none, or from a
+	// frontend without the `refusal` label.
+	Refusals map[string]int64
 	// Unresponsive: Stargate stopped answering control frames.
 	Unresponsive int64
 	// Listed is the replica-list size; nil with a single-replica seed.
 	Listed *int64
+	// Withdrawal is the replica's withdrawal; nil from a frontend without the
+	// withdrawal gauges.
+	Withdrawal *ReplicaWithdrawal
+}
+
+// ReplicaWithdrawal is what a frontend replica's withdrawal gauges report.
+type ReplicaWithdrawal struct {
+	// Cause is WithdrawalDeleted, WithdrawalRefused or WithdrawalUndeclared;
+	// empty while the pool is not withdrawn on the replica.
+	Cause string
+	// Generation is the withdrawn generation in Unix milliseconds; 0 while
+	// not withdrawn, or withdrawn without a generation.
+	Generation uint64
 }
 
 // Tracked is the number of Stargate replicas the frontend replica tracks.
@@ -73,8 +140,15 @@ func (m ReplicaMembership) covers() bool {
 	return m.Listed == nil || m.Member >= *m.Listed
 }
 
+// D-DEP-12 (SRD MDL-15, MDL-02, OBS-11): the membership, the refusal codes
+// and the withdrawal are read from the frontend's metrics, in both shapes.
+//
 // ParseMembership reads one replica's membership from a Prometheus text
-// exposition. A body without the L2 series yields Proxy false and no error.
+// exposition. The samples of one `state` are summed, so the newer shape (one
+// `not_member` series per refusal code) and the older one (one series per
+// state) give the same counts; unknown states (a later frontend) are
+// ignored. A body without the L2 series yields Proxy false and no error; one
+// without `dynamo_frontend_l2_withdrawn` yields a nil Withdrawal.
 func ParseMembership(pod string, body io.Reader) (ReplicaMembership, error) {
 	parser := expfmt.NewTextParser(model.UTF8Validation)
 	families, err := parser.TextToMetricFamilies(body)
@@ -88,30 +162,64 @@ func ParseMembership(pod string, body io.Reader) (ReplicaMembership, error) {
 	}
 	membership.Proxy = true
 
-	// One gauge per member state; unknown states (a later frontend) are ignored.
+	// Sum each state's samples, and the not-member ones by refusal code.
 	for _, metric := range replicas.GetMetric() {
 		value := int64(gaugeValue(metric))
-		for _, label := range metric.GetLabel() {
-			if label.GetName() != memberStateLabel {
-				continue
+		switch labelValue(metric, memberStateLabel) {
+		case "joining":
+			membership.Joining += value
+		case "member":
+			membership.Member += value
+		case "not_member":
+			membership.NotMember += value
+			if code := labelValue(metric, refusalLabel); code != "" && value > 0 {
+				if !slices.Contains(refusalCodes, code) {
+					code = RefusalOther
+				}
+				if membership.Refusals == nil {
+					membership.Refusals = map[string]int64{}
+				}
+				membership.Refusals[code] += value
 			}
-			switch label.GetValue() {
-			case "joining":
-				membership.Joining = value
-			case "member":
-				membership.Member = value
-			case "not_member":
-				membership.NotMember = value
-			case "unresponsive":
-				membership.Unresponsive = value
-			}
+		case "unresponsive":
+			membership.Unresponsive += value
 		}
 	}
 	if listed, found := families[listedReplicasMetric]; found && len(listed.GetMetric()) > 0 {
 		value := int64(gaugeValue(listed.GetMetric()[0]))
 		membership.Listed = &value
 	}
+
+	// The withdrawal gauges, when the frontend exports them.
+	withdrawn, found := families[withdrawnMetric]
+	if !found {
+		return membership, nil
+	}
+	membership.Withdrawal = &ReplicaWithdrawal{}
+	for _, cause := range []string{WithdrawalDeleted, WithdrawalRefused, WithdrawalUndeclared} {
+		for _, metric := range withdrawn.GetMetric() {
+			if membership.Withdrawal.Cause == "" && labelValue(metric, withdrawalCauseLabel) == cause && gaugeValue(metric) == 1 {
+				membership.Withdrawal.Cause = cause
+			}
+		}
+	}
+	if generation, found := families[withdrawnGenerationMetric]; found && len(generation.GetMetric()) > 0 {
+		value := gaugeValue(generation.GetMetric()[0])
+		if value >= 1 && value < math.MaxUint64 {
+			membership.Withdrawal.Generation = uint64(value)
+		}
+	}
 	return membership, nil
+}
+
+// labelValue returns the value of a sample's label name, empty when absent.
+func labelValue(metric *dto.Metric, name string) string {
+	for _, label := range metric.GetLabel() {
+		if label.GetName() == name {
+			return label.GetValue()
+		}
+	}
+	return ""
 }
 
 // gaugeValue returns a gauge or untyped sample's value.
@@ -249,18 +357,12 @@ func (s Snapshot) unknown() int {
 // D-DEP-13 (SRD MDL-16, PRL-02), D-DEP-12 (SRD MDL-15): removal waits for
 // positive evidence: an earlier reading never proves a Pod left.
 //
-// Withdrawn reports whether the pool is known to have left L2 after since:
-// the pass started at least a second after since (metav1 times have second
-// resolution), and every running Pod was scraped in this pass and has left:
-// it runs no pool proxy, or it is a member of no Stargate replica and none
-// counts it joining or unresponsive. A joining replica may still be accepted,
-// and an unresponsive one may rejoin when Stargate answers again, so neither
-// is evidence of a withdrawal. With no running Pod nothing announces the pool.
-//
-// Design note: "a member of none" stands in for the frontend's withdrawn
-// generation (D-DEP-12), which the operator will read once the frontend
-// exports it.
-func (s Snapshot) Withdrawn(since time.Time) bool {
+// Withdrawn reports whether the pool, declared at generation, is known to
+// have left L2 after since: the pass started at least a second after since
+// (metav1 times have second resolution), and every running Pod was scraped
+// in this pass and has left (ReplicaMembership.Left). With no running Pod
+// nothing announces the pool.
+func (s Snapshot) Withdrawn(since time.Time, generation uint64) bool {
 	if s.At.Before(since.Add(time.Second)) {
 		return false
 	}
@@ -268,34 +370,116 @@ func (s Snapshot) Withdrawn(since time.Time) bool {
 		if !pod.Running {
 			continue
 		}
-		if !pod.Scraped {
-			return false
-		}
-		membership := pod.Membership
-		if membership.Proxy && (membership.Member > 0 || membership.Joining > 0 || membership.Unresponsive > 0) {
+		if !pod.Scraped || !pod.Membership.Left(generation) {
 			return false
 		}
 	}
 	return true
 }
 
-// D-DEP-12 (SRD MDL-15, MDL-02, OBS-11): L2Routable and L2Coverage from the
-// Pods' membership. A failed scrape is Unknown, never "not a member".
+// D-DEP-13 (SRD MDL-16, PRL-02): a replica has applied the withdrawal of
+// generation, read from its withdrawal gauges where it exports them.
 //
-// Design note: the frontend's metrics count refusals (`not_member`) but carry
-// no reason; Stargate's refusal reason is only in the frontend's log (the
-// `NotMember { reason }` state), so the condition message points there.
+// Left reports whether the replica has left the pool withdrawn at
+// generation. A replica without a pool proxy has left. With the withdrawal
+// gauges, the replica has left when it withdrew the pool at generation,
+// because it read the deletion (`deleted`) or because a Stargate replica
+// refused it as withdrawn at generation (`refused`), or when it never had a
+// declaration (`undeclared`, it announced nothing). Without the gauges (a
+// frontend from before them) it has left when it is a member of no Stargate
+// replica and none counts it joining or unresponsive: a joining replica may
+// still be accepted, and an unresponsive one may rejoin when Stargate answers
+// again.
+//
+// Design note (D-DEP-13): a `refused` withdrawal at the generation counts as
+// well as a `deleted` one. Stargate refuses with `pool withdrawn` only while
+// it holds a withdrawal of that generation, which only a replica that read
+// the deletion sends, and pool-link keeps the `refused` cause when the
+// replica reads the deletion later (`RelayRole::withdraw` does nothing once
+// the role is withdrawn). Requiring `deleted` would hold every pool whose
+// replicas learned the withdrawal from Stargate first until the bound. A
+// replica withdrawn at another generation (a lower one, after a quick
+// re-declaration and removal) does not count, so such a removal waits for
+// the bound.
+func (m ReplicaMembership) Left(generation uint64) bool {
+	switch {
+	case !m.Proxy:
+		return true
+	case m.Withdrawal == nil:
+		return m.Member == 0 && m.Joining == 0 && m.Unresponsive == 0
+	}
+	switch m.Withdrawal.Cause {
+	case WithdrawalDeleted, WithdrawalRefused:
+		return m.Withdrawal.Generation == generation
+	case WithdrawalUndeclared:
+		return true
+	}
+	return false
+}
+
+// D-DEP-12 (SRD MDL-15, MDL-02, OBS-11), D-DEP-03 (SRD MDL-01): replicas that
+// withdrew because Stargate refused the declared generation as withdrawn.
+//
+// refusedAt returns the running, known Pods whose replica withdrew the pool
+// at generation because a Stargate replica refused it as withdrawn, by name.
+// None when generation is 0 (no declared generation).
+func (s Snapshot) refusedAt(generation uint64) []string {
+	var names []string
+	for _, pod := range s.Pods {
+		withdrawal := pod.Membership.Withdrawal
+		if generation != 0 && pod.Running && pod.Known() && withdrawal != nil &&
+			withdrawal.Cause == WithdrawalRefused && withdrawal.Generation == generation {
+			names = append(names, pod.Pod)
+		}
+	}
+	return names
+}
+
+// RefusalMessage describes the not-member answers in every Pod's reading,
+// for L2Routable and L2Accepted: by refusal code where the frontend reports
+// one, the rest as without a code (a frontend from before the `refusal`
+// label). Empty when no Stargate replica counts a replica as not a member.
+func (s Snapshot) RefusalMessage() string {
+	var notMember, coded int64
+	byCode := map[string]int64{}
+	for _, pod := range s.Pods {
+		notMember += pod.Membership.NotMember
+		for code, count := range pod.Membership.Refusals {
+			byCode[code] += count
+			coded += count
+		}
+	}
+	if notMember == 0 && coded == 0 {
+		return ""
+	}
+	parts := []string{}
+	for _, code := range slices.Sorted(maps.Keys(byCode)) {
+		parts = append(parts, fmt.Sprintf("%s (%d)", code, byCode[code]))
+	}
+	if uncoded := notMember - coded; uncoded > 0 {
+		parts = append(parts, fmt.Sprintf("without a refusal code (%d)", uncoded))
+	}
+	return fmt.Sprintf("Stargate replicas refused %d announcements: %s", max(notMember, coded), strings.Join(parts, ", "))
+}
+
+// D-DEP-12 (SRD MDL-15, MDL-02, OBS-11): L2Routable and L2Coverage from the
+// Pods' membership. A failed scrape is Unknown, never "not a member", and a
+// refused announcement surfaces with Stargate's refusal code.
 //
 // Conditions returns the L2Routable and L2Coverage conditions of s at
-// generation, in this order of reasons: Member when any Pod is known to be a
+// generation (the DGD's metadata.generation), for a pool declared at
+// declared (0 while it is withdrawing), in this order of reasons:
+// PoolWithdrawnByStargate when a known replica withdrew because Stargate
+// refused declared as withdrawn; Member when any Pod is known to be a
 // member; NoReplicas when no Pod runs; MetricsUnavailable (Unknown) while a
 // running Pod's membership is unknown, since it may be the member;
 // ProxyNotRunning when no Pod exposes L2 series; NotMember otherwise.
-// Coverage is Unknown while routability is, False with NotRoutable while it
-// is False, and otherwise True when one known Pod is a member of every
-// Stargate replica it tracks.
-func (s Snapshot) Conditions(generation int64) (routable, coverage metav1.Condition) {
-	routable = s.routable(generation)
+// Messages name the refusal codes the replicas report. Coverage is Unknown
+// while routability is, False with NotRoutable while it is False, and
+// otherwise True when one known Pod is a member of every Stargate replica it
+// tracks.
+func (s Snapshot) Conditions(generation int64, declared uint64) (routable, coverage metav1.Condition) {
+	routable = s.routable(generation, declared)
 	coverage = metav1.Condition{Type: v1beta1.DGDConditionL2Coverage, ObservedGeneration: generation}
 	switch routable.Status {
 	case metav1.ConditionUnknown:
@@ -333,16 +517,28 @@ func (s Snapshot) Conditions(generation int64) (routable, coverage metav1.Condit
 }
 
 // routable derives L2Routable.
-func (s Snapshot) routable(generation int64) metav1.Condition {
+func (s Snapshot) routable(generation int64, declared uint64) metav1.Condition {
 	routable := metav1.Condition{Type: v1beta1.DGDConditionL2Routable, ObservedGeneration: generation}
 	members := s.count(func(p PodReading) bool { return p.Known() && p.Membership.Member > 0 })
 	running := s.count(func(p PodReading) bool { return p.Running })
+	refusals := s.RefusalMessage()
+	refused := s.refusedAt(declared)
 	switch {
+	case len(refused) > 0:
+		// D-DEP-03 (SRD MDL-01): reported, never answered by raising the generation.
+		routable.Status, routable.Reason = metav1.ConditionFalse, v1beta1.DGDL2ReasonPoolWithdrawnByStargate
+		routable.Message = fmt.Sprintf("frontend replicas %s withdrew the pool because Stargate refused generation %d as withdrawn "+
+			"(it holds a withdrawal of this generation); no replica rejoins until a higher generation is declared, "+
+			"which the operator does when spec.l2 is removed and, once the withdrawal finished, restored",
+			strings.Join(refused, ", "), declared)
 	case members > 0:
 		routable.Status, routable.Reason = metav1.ConditionTrue, v1beta1.DGDL2ReasonMember
 		routable.Message = fmt.Sprintf("%d of %d running frontend replicas are members of at least one Stargate replica", members, running)
 		if unknown := s.unknown(); unknown > 0 {
 			routable.Message += fmt.Sprintf("; the membership of %d is unknown", unknown)
+		}
+		if refusals != "" {
+			routable.Message += "; " + refusals
 		}
 	case running == 0:
 		routable.Status, routable.Reason = metav1.ConditionFalse, v1beta1.DGDL2ReasonNoReplicas
@@ -354,16 +550,16 @@ func (s Snapshot) routable(generation int64) metav1.Condition {
 		routable.Status, routable.Reason = metav1.ConditionFalse, v1beta1.DGDL2ReasonProxyNotRunning
 		routable.Message = "no running frontend replica exposes L2 metrics: the pool proxy is starting, or the frontend image lacks it"
 	default:
-		var joining, refused, unresponsive int64
+		var joining, unresponsive int64
 		for _, pod := range s.Pods {
 			joining += pod.Membership.Joining
-			refused += pod.Membership.NotMember
 			unresponsive += pod.Membership.Unresponsive
 		}
 		routable.Status, routable.Reason = metav1.ConditionFalse, v1beta1.DGDL2ReasonNotMember
-		routable.Message = fmt.Sprintf(
-			"no frontend replica is a member of a Stargate replica (joining: %d, refused or ended: %d, unresponsive: %d); Stargate's refusal reason is in the frontend log",
-			joining, refused, unresponsive)
+		routable.Message = fmt.Sprintf("no frontend replica is a member of a Stargate replica (joining: %d, unresponsive: %d)", joining, unresponsive)
+		if refusals != "" {
+			routable.Message += "; " + refusals
+		}
 	}
 	return routable
 }

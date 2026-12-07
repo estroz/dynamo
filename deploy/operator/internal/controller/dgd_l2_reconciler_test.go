@@ -191,3 +191,39 @@ func TestL2RetentionRequeueBacksOff(t *testing.T) {
 		})
 	}
 }
+
+// D-DEP-12 (SRD MDL-15, OBS-11), D-DEP-03 (SRD MDL-01): a pool Stargate
+// withdrew is reported by one Warning event when L2Routable enters reason
+// PoolWithdrawnByStargate, not on every reconcile while it stays there.
+func TestL2PoolWithdrawnByStargateEventOnTransition(t *testing.T) {
+	for _, test := range []struct {
+		name       string
+		previous   string
+		next       string
+		wantEvents int
+	}{
+		{name: "entering the reason from Member", previous: v1beta1.DGDL2ReasonMember, next: v1beta1.DGDL2ReasonPoolWithdrawnByStargate, wantEvents: 1},
+		{name: "entering the reason without an earlier condition", next: v1beta1.DGDL2ReasonPoolWithdrawnByStargate, wantEvents: 1},
+		{name: "staying in the reason", previous: v1beta1.DGDL2ReasonPoolWithdrawnByStargate, next: v1beta1.DGDL2ReasonPoolWithdrawnByStargate},
+		{name: "leaving the reason", previous: v1beta1.DGDL2ReasonPoolWithdrawnByStargate, next: v1beta1.DGDL2ReasonMember},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Log("A program result initialized from the persisted status")
+			dgd := &v1beta1.DynamoGraphDeployment{Name: "graph", Namespace: "ns", Generation: 4}
+			if test.previous != "" {
+				dgd.Status.Conditions = []metav1.Condition{{Type: v1beta1.DGDConditionL2Routable, Status: metav1.ConditionFalse, Reason: test.previous, Message: "before"}}
+			}
+			result := newWorkloadProgramResult(dgd)
+
+			t.Log("Apply the L2 result and count the queued events")
+			routable := metav1.Condition{Type: v1beta1.DGDConditionL2Routable, Status: metav1.ConditionFalse, ObservedGeneration: 4, Reason: test.next, Message: "frontend replicas f-0 withdrew the pool"}
+			result.applyL2Status(dgdL2Result{Routable: &routable})
+			require.Len(t, result.Events, test.wantEvents)
+			for _, queued := range result.Events {
+				require.Equal(t, corev1.EventTypeWarning, queued.Type)
+				require.Equal(t, v1beta1.DGDL2ReasonPoolWithdrawnByStargate, queued.Reason)
+				require.Equal(t, routable.Message, queued.Message)
+			}
+		})
+	}
+}
