@@ -30,8 +30,8 @@ func l2DGDForAdmission(change func(*v1beta1.DynamoGraphDeployment)) *v1beta1.Dyn
 // settings, flags or identity on the frontend, in both source APIs.
 func l2DGDAdmissionCases(t *testing.T) []dgdAdmissionTestCase {
 	t.Helper()
-	const ownedEnv = "DYN_L2_* variables are set by the operator when spec.l2 is set"
-	const ownedArgs = "--l2-* arguments are set by the operator when spec.l2 is set"
+	const ownedEnv = "DYN_L2_* and DYN_ROUTER_SESSION_AFFINITY_* variables are set by the operator when spec.l2 is set"
+	const ownedArgs = "--l2-* and --router-session-affinity-* arguments are set by the operator when spec.l2 is set; tune affinity with spec.l2.sessionAffinity"
 	frontendSpec := field.NewPath("spec", "components").Index(0).Child("podTemplate", "spec")
 	mainContainer := frontendSpec.Child("containers").Index(0)
 	var tests []dgdAdmissionTestCase
@@ -86,6 +86,17 @@ func l2DGDAdmissionCases(t *testing.T) []dgdAdmissionTestCase {
 				main.Args = []string{"--http-port", "8000", "--l2-seed=stargate:4433"}
 			}), wantWebhookErrs: []string{
 				field.Forbidden(mainContainer.Child("command").Index(2), ownedArgs).Error(),
+				field.Forbidden(mainContainer.Child("args").Index(2), ownedArgs).Error(),
+			}},
+			{name: "owner session affinity flags and variables", deployment: l2DGDForAdmission(func(dgd *v1beta1.DynamoGraphDeployment) {
+				main := &dgd.Spec.Components[0].PodTemplate.Spec.Containers[0]
+				main.Args = []string{"--router-session-affinity-mode", "hard", "--router-session-affinity-ttl-secs=60"}
+				main.Env = []corev1.EnvVar{{Name: "DYN_ROUTER_SESSION_AFFINITY_MODE", Value: "hard"}}
+				dgd.Spec.Env = []corev1.EnvVar{{Name: "DYN_ROUTER_SESSION_AFFINITY_TTL_SECS", Value: "60"}}
+			}), wantWebhookErrs: []string{
+				field.Forbidden(field.NewPath("spec", "env").Index(0).Child("name"), ownedEnv).Error(),
+				field.Forbidden(mainContainer.Child("env").Index(0).Child("name"), ownedEnv).Error(),
+				field.Forbidden(mainContainer.Child("args").Index(0), ownedArgs).Error(),
 				field.Forbidden(mainContainer.Child("args").Index(2), ownedArgs).Error(),
 			}},
 			{name: "owner identity and env aggregate", deployment: l2DGDForAdmission(func(dgd *v1beta1.DynamoGraphDeployment) {

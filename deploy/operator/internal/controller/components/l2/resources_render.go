@@ -5,7 +5,6 @@ package l2
 
 import (
 	"strconv"
-	"time"
 
 	configv1alpha1 "github.com/ai-dynamo/dynamo/deploy/operator/api/config/v1alpha1"
 	"github.com/ai-dynamo/dynamo/deploy/operator/api/v1beta1"
@@ -23,11 +22,6 @@ const (
 	// ComponentLabelValue is the `app.kubernetes.io/component` value of every
 	// object this package renders; the DGD controller watches only these.
 	ComponentLabelValue = "l2-pool"
-
-	// WithdrawalStartedAnnotation records, on the declaration ConfigMap, when
-	// the operator removed `pool.json` (RFC 3339). It is the durable start of
-	// the withdrawal bound (D-DEP-13).
-	WithdrawalStartedAnnotation = "l2.nvidia.com/withdrawal-started-at"
 )
 
 // objectMeta returns the metadata of an L2 object of dgd named name. The owner
@@ -47,10 +41,19 @@ func objectMeta(dgd *v1beta1.DynamoGraphDeployment, name string) metav1.ObjectMe
 // D-SEC-05 (SRD PSA-08, PSA-09): one ServiceAccount per pool; the pool ID is
 // derived from it.
 //
-// RenderServiceAccount renders the pool ServiceAccount `<dgd>-l2`. dgd must not
-// be nil.
-func RenderServiceAccount(dgd *v1beta1.DynamoGraphDeployment) *corev1.ServiceAccount {
-	return &corev1.ServiceAccount{ObjectMeta: objectMeta(dgd, ServiceAccountName(dgd.Name))}
+// RenderServiceAccount renders the pool ServiceAccount `<dgd>-l2` with
+// imagePullSecrets, the pull secrets of the ServiceAccount the frontend would
+// run as without L2 (the namespace's Dynamo component ServiceAccount, else
+// `default`; none with Kubernetes discovery), so a private frontend image
+// still pulls. Other grants of that ServiceAccount (RBAC, workload-identity
+// annotations) do not carry over. dgd must not be nil; imagePullSecrets is
+// not mutated.
+func RenderServiceAccount(dgd *v1beta1.DynamoGraphDeployment, imagePullSecrets []corev1.LocalObjectReference) *corev1.ServiceAccount {
+	serviceAccount := &corev1.ServiceAccount{ObjectMeta: objectMeta(dgd, ServiceAccountName(dgd.Name))}
+	if len(imagePullSecrets) > 0 {
+		serviceAccount.ImagePullSecrets = append([]corev1.LocalObjectReference(nil), imagePullSecrets...)
+	}
+	return serviceAccount
 }
 
 // D-DEP-11 (SRD MDL-14, BKD-07): `pool.json` is the only key.
@@ -69,15 +72,13 @@ func RenderDeclarationConfigMap(dgd *v1beta1.DynamoGraphDeployment, file string)
 // ConfigMap: a deleted ConfigMap leaves the mounted file in place.
 //
 // RenderWithdrawnDeclarationConfigMap renders the declaration ConfigMap with no
-// `pool.json`, stamped with the time startedAt the withdrawal began. dgd must
-// not be nil.
-func RenderWithdrawnDeclarationConfigMap(dgd *v1beta1.DynamoGraphDeployment, startedAt time.Time) *corev1.ConfigMap {
-	configMap := &corev1.ConfigMap{ObjectMeta: objectMeta(dgd, DeclarationConfigMapName(dgd.Name))}
-	configMap.Annotations = map[string]string{WithdrawalStartedAnnotation: startedAt.UTC().Format(time.RFC3339)}
-	return configMap
+// `pool.json`. The withdrawal's start is kept in the DGD's status.l2, not
+// here, so the bound never depends on this write. dgd must not be nil.
+func RenderWithdrawnDeclarationConfigMap(dgd *v1beta1.DynamoGraphDeployment) *corev1.ConfigMap {
+	return &corev1.ConfigMap{ObjectMeta: objectMeta(dgd, DeclarationConfigMapName(dgd.Name))}
 }
 
-// D-DEP-10 (SRD MDL-12, MDL-13, DSC-02), D-SEC-02 (SRD SEC-L2-02): the
+// D-DEP-08 (SRD MDL-12), D-DEP-10 (SRD MDL-13), D-DSC-02 (SRD DSC-02), D-SEC-02 (SRD SEC-L2-02): the
 // per-environment settings, never the owner's.
 //
 // RenderPlatformConfigMap renders `<dgd>-l2-platform`: one key per platform

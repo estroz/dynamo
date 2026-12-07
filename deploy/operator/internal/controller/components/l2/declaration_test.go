@@ -124,7 +124,8 @@ func TestResolveDeclaration(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			t.Log("Resolve the declaration without touching the input DGD")
 			original := test.dgd.DeepCopy()
-			resolution := ResolveDeclaration(test.dgd, test.labels, test.served, test.platform)
+			generation, _ := CreationGeneration(test.dgd)
+			resolution := ResolveDeclaration(test.dgd, test.labels, test.served, test.platform, generation)
 			require.Equal(t, original, test.dgd)
 
 			t.Log("Compare the declaration, the L2Accepted reason and message, and the dropped features")
@@ -146,15 +147,57 @@ func TestGenerationRisesAcrossRecreation(t *testing.T) {
 		dgd.Generation = 1
 		dgd.CreationTimestamp = metav1.NewTime(original.CreationTimestamp.Add(time.Second))
 	})
-	first, ok := Generation(original)
+	first, ok := CreationGeneration(original)
 	require.True(t, ok)
-	second, ok := Generation(recreated)
+	second, ok := CreationGeneration(recreated)
 	require.True(t, ok)
 
 	t.Log("The stamp is the creation time in milliseconds and rises across the recreate")
 	require.Equal(t, uint64(original.CreationTimestamp.UnixMilli()), first)
 	require.Greater(t, second, first)
 	require.EqualValues(t, 1000, second-first)
+}
+
+// D-DEP-03 (SRD MDL-01, SVC-06), D-PRL-02 (SRD PRL-02, DSC-07): the
+// generation starts at the creation time, never falls, and rises to the
+// current time for a declaration after an in-place withdrawal.
+func TestNextGeneration(t *testing.T) {
+	dgd := poolGraph(nil)
+	created, _ := CreationGeneration(dgd)
+	now := dgd.CreationTimestamp.Add(time.Hour)
+	nowMillis := uint64(now.UnixMilli())
+	withdrawn := new(metav1.NewTime(dgd.CreationTimestamp.Add(30 * time.Minute)))
+	for _, test := range []struct {
+		name     string
+		previous *v1beta1.L2Status
+		declared *uint64
+		want     uint64
+	}{
+		{name: "first declaration stamps the creation time", want: created},
+		{name: "a declared pool keeps its generation", previous: &v1beta1.L2Status{Generation: int64(created + 5000)}, declared: new(created + 5000), want: created + 5000},
+		{name: "re-declared after an in-place withdrawal rises to now", previous: &v1beta1.L2Status{Generation: int64(created), WithdrawnSince: withdrawn}, want: nowMillis},
+		{name: "a re-declaration whose status is not visible yet keeps the file's generation",
+			previous: &v1beta1.L2Status{Generation: int64(created), WithdrawnSince: withdrawn}, declared: new(nowMillis - 10), want: nowMillis - 10},
+		{name: "a recorded generation ahead of the clock still rises", previous: &v1beta1.L2Status{Generation: int64(nowMillis + 7), WithdrawnSince: withdrawn}, want: nowMillis + 8},
+		{name: "status lost falls back to the creation time", declared: nil, want: created},
+		{name: "never lowered below the recorded generation", previous: &v1beta1.L2Status{Generation: int64(created + 1)}, want: created + 1},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Log("Compute the next generation")
+			generation, ok := NextGeneration(dgd, test.previous, test.declared, now)
+			require.True(t, ok)
+			require.Equal(t, test.want, generation)
+		})
+	}
+
+	t.Log("A DGD without a creation time has no generation")
+	_, ok := NextGeneration(poolGraph(func(dgd *v1beta1.DynamoGraphDeployment) { dgd.CreationTimestamp = metav1.Time{} }), nil, nil, now)
+	require.False(t, ok)
+
+	t.Log("Only a rendered file with a generation counts as declared")
+	require.Equal(t, new(uint64(1796119200000)), DeclaredGeneration(`{"backend_kind":"dynamo","routing_key":"k","models":[{"name":"m"}],"desired_state":"active","generation":1796119200000}`))
+	require.Nil(t, DeclaredGeneration(`{"models":[{"name":"m"}]}`))
+	require.Nil(t, DeclaredGeneration(`not json`))
 }
 
 // D-DEP-11 (SRD MDL-14): the file encoding is pool-link's format and stable.

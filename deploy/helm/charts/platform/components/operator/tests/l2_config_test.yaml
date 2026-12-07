@@ -46,10 +46,18 @@ tests:
           path: data["config.yaml"]
           pattern: '(?m)^  withdrawalTimeout: "30s"$'
 
+  - it: grants no namespace reads when L2 is not configured
+    template: templates/manager-rbac.yaml
+    asserts:
+      - notMatchRegex:
+          path: metadata.name
+          pattern: 'namespace-reader'
+
   - it: grants namespace reads through a separate cluster role, also in namespace-restricted mode
     template: templates/manager-rbac.yaml
     set:
       namespaceRestriction.enabled: true
+      l2.seed: stargate.l2.svc:4433
     documentSelector:
       path: metadata.name
       value: dynamo-dynamo-operator-dynamo-system-namespace-reader

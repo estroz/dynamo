@@ -4,12 +4,14 @@
 package l2
 
 import (
+	"errors"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ai-dynamo/dynamo/deploy/operator/api/v1beta1"
 	"github.com/stretchr/testify/require"
@@ -40,9 +42,9 @@ func TestParseMembership(t *testing.T) {
 	t.Log("Read every member state and the listed replica count")
 	membership, err := ParseMembership("frontend-0", strings.NewReader(frontendL2Metrics))
 	require.NoError(t, err)
-	require.Equal(t, ReplicaMembership{Pod: "frontend-0", Running: true, Joining: 1, Member: 2, NotMember: 3, Unresponsive: 4, Listed: new(int64(10))}, membership)
+	require.Equal(t, ReplicaMembership{Pod: "frontend-0", Proxy: true, Joining: 1, Member: 2, NotMember: 3, Unresponsive: 4, Listed: new(int64(10))}, membership)
 
-	t.Log("A frontend without L2 series is not running L2")
+	t.Log("A frontend without L2 series runs no pool proxy")
 	membership, err = ParseMembership("frontend-1", strings.NewReader("# TYPE dynamo_frontend_requests_total counter\ndynamo_frontend_requests_total 1\n"))
 	require.NoError(t, err)
 	require.Equal(t, ReplicaMembership{Pod: "frontend-1"}, membership)
@@ -53,15 +55,22 @@ func TestParseMembership(t *testing.T) {
 }
 
 // D-DEP-12 (SRD MDL-15, OBS-11): the production scraper reads /metrics from
-// the main container's http port at the Pod IP.
+// the main container's http port at the Pod IP, bounded in size, and follows
+// no redirect.
 func TestScrapeFrontendMembership(t *testing.T) {
-	t.Log("Serve the frontend exposition on a local port")
+	t.Log("Serve the frontend exposition, an oversized body and a redirect on a local port")
 	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
-		if request.URL.Path != "/metrics" {
+		switch request.URL.Path {
+		case "/metrics":
+			_, _ = writer.Write([]byte(frontendL2Metrics))
+		case "/huge":
+			_, _ = writer.Write([]byte("# TYPE x gauge\n"))
+			_, _ = writer.Write([]byte(strings.Repeat("x 1\n", MaxScrapeBytes/4+1)))
+		case "/redirect":
+			http.Redirect(writer, request, "/metrics", http.StatusFound)
+		default:
 			writer.WriteHeader(http.StatusNotFound)
-			return
 		}
-		_, _ = writer.Write([]byte(frontendL2Metrics))
 	}))
 	defer server.Close()
 	host, port, err := net.SplitHostPort(strings.TrimPrefix(server.URL, "http://"))
@@ -79,66 +88,96 @@ func TestScrapeFrontendMembership(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, int64(2), membership.Member)
 
-	t.Log("A closed port is an error, which the reconciler records as unreadable")
+	t.Log("A body over the cap is refused unparsed")
+	_, err = scrapeEndpoint(t.Context(), scrapeClient, "frontend-0", server.URL+"/huge")
+	require.True(t, errors.Is(err, ErrScrapeTooLarge), "%v", err)
+
+	t.Log("A redirect is not followed and fails the scrape")
+	_, err = scrapeEndpoint(t.Context(), scrapeClient, "frontend-0", server.URL+"/redirect")
+	require.ErrorContains(t, err, "HTTP 302")
+
+	t.Log("A closed port is an error, which the Observer records as unreadable")
 	server.Close()
 	_, err = ScrapeFrontendMembership(t.Context(), pod)
 	require.Error(t, err)
 }
 
-// D-DEP-12 (SRD MDL-15, MDL-02, OBS-11), D-DEP-13 (SRD MDL-16): conditions and
-// the withdrawal decision from the replicas' membership.
-func TestObservationConditions(t *testing.T) {
+// D-DEP-12 (SRD MDL-15, MDL-02, OBS-11): conditions from a pass. A failed
+// scrape is Unknown, never "not a member".
+func TestSnapshotConditions(t *testing.T) {
+	member := ReplicaMembership{Proxy: true, Member: 1}
 	for _, test := range []struct {
 		name          string
-		observation   Observation
+		pods          []PodReading
 		wantRoutable  metav1.ConditionStatus
 		wantReason    string
 		wantCoverage  metav1.ConditionStatus
 		wantCovReason string
-		wantMessage   string
-		wantWithdrawn bool
 	}{
-		{name: "no running replica", observation: NewObservation(nil, nil),
-			wantRoutable: metav1.ConditionFalse, wantReason: v1beta1.DGDL2ReasonNoReplicas, wantCoverage: metav1.ConditionFalse, wantCovReason: v1beta1.DGDL2ReasonNoReplicas,
-			wantMessage: "no running frontend replica", wantWithdrawn: true},
-		{name: "only unreadable replicas", observation: NewObservation(nil, []string{"f-1", "f-0"}),
-			wantRoutable: metav1.ConditionFalse, wantReason: v1beta1.DGDL2ReasonMetricsUnavailable, wantCoverage: metav1.ConditionFalse, wantCovReason: v1beta1.DGDL2ReasonMetricsUnavailable,
-			wantMessage: "no running frontend replica exposes L2 metrics yet; metrics unreadable from f-0, f-1"},
-		{name: "L2 not started yet", observation: NewObservation([]ReplicaMembership{{Pod: "f-0"}}, nil),
-			wantRoutable: metav1.ConditionFalse, wantReason: v1beta1.DGDL2ReasonMetricsUnavailable, wantCoverage: metav1.ConditionFalse, wantCovReason: v1beta1.DGDL2ReasonMetricsUnavailable,
-			wantMessage: "no running frontend replica exposes L2 metrics yet", wantWithdrawn: true},
-		{name: "refused everywhere", observation: NewObservation([]ReplicaMembership{{Pod: "f-0", Running: true, NotMember: 2, Joining: 1}}, nil),
-			wantRoutable: metav1.ConditionFalse, wantReason: v1beta1.DGDL2ReasonNotMember, wantCoverage: metav1.ConditionFalse, wantCovReason: v1beta1.DGDL2ReasonPartialCoverage,
-			wantMessage:   "no frontend replica is a member of a Stargate replica (joining: 1, refused or ended: 2, unresponsive: 0); Stargate's refusal reason is in the frontend log",
-			wantWithdrawn: true},
-		{name: "member of some Stargate replicas", observation: NewObservation([]ReplicaMembership{
-			{Pod: "f-1", Running: true, Member: 1, NotMember: 1}, {Pod: "f-0", Running: true, Member: 1, Unresponsive: 1}}, nil),
-			wantRoutable: metav1.ConditionTrue, wantReason: v1beta1.DGDL2ReasonMember, wantCoverage: metav1.ConditionFalse, wantCovReason: v1beta1.DGDL2ReasonPartialCoverage,
-			wantMessage: "2 of 2 frontend replicas are members of at least one Stargate replica"},
-		{name: "one replica covers every known Stargate replica", observation: NewObservation([]ReplicaMembership{
-			{Pod: "f-0", Running: true, Member: 1, Joining: 1}, {Pod: "f-1", Running: true, Member: 2}}, []string{"f-2"}),
-			wantRoutable: metav1.ConditionTrue, wantReason: v1beta1.DGDL2ReasonMember, wantCoverage: metav1.ConditionTrue, wantCovReason: v1beta1.DGDL2ReasonFullCoverage,
-			wantMessage: "2 of 2 frontend replicas are members of at least one Stargate replica; metrics unreadable from f-2"},
-		{name: "the replica list names more Stargate replicas than the replica tracks", observation: NewObservation([]ReplicaMembership{
-			{Pod: "f-0", Running: true, Member: 2, Listed: new(int64(3))}}, nil),
-			wantRoutable: metav1.ConditionTrue, wantReason: v1beta1.DGDL2ReasonMember, wantCoverage: metav1.ConditionFalse, wantCovReason: v1beta1.DGDL2ReasonPartialCoverage,
-			wantMessage: "1 of 1 frontend replicas are members of at least one Stargate replica"},
+		{name: "no running replica",
+			wantRoutable: metav1.ConditionFalse, wantReason: v1beta1.DGDL2ReasonNoReplicas, wantCoverage: metav1.ConditionFalse, wantCovReason: v1beta1.DGDL2ReasonNotRoutable},
+		{name: "a member read in this pass", pods: []PodReading{{Pod: "f-0", Running: true, Scraped: true, Membership: member}},
+			wantRoutable: metav1.ConditionTrue, wantReason: v1beta1.DGDL2ReasonMember, wantCoverage: metav1.ConditionTrue, wantCovReason: v1beta1.DGDL2ReasonFullCoverage},
+		{name: "one failed scrape reuses the last reading", pods: []PodReading{{Pod: "f-0", Running: true, Reused: true, Membership: member}},
+			wantRoutable: metav1.ConditionTrue, wantReason: v1beta1.DGDL2ReasonMember, wantCoverage: metav1.ConditionTrue, wantCovReason: v1beta1.DGDL2ReasonFullCoverage},
+		{name: "a long outage is Unknown", pods: []PodReading{{Pod: "f-0", Running: true}},
+			wantRoutable: metav1.ConditionUnknown, wantReason: v1beta1.DGDL2ReasonMetricsUnavailable, wantCoverage: metav1.ConditionUnknown, wantCovReason: v1beta1.DGDL2ReasonMetricsUnavailable},
+		{name: "an unreadable replica beside a joining one is Unknown, not NotMember", pods: []PodReading{
+			{Pod: "f-0", Running: true}, {Pod: "f-1", Running: true, Scraped: true, Membership: ReplicaMembership{Proxy: true, Joining: 1}}},
+			wantRoutable: metav1.ConditionUnknown, wantReason: v1beta1.DGDL2ReasonMetricsUnavailable, wantCoverage: metav1.ConditionUnknown, wantCovReason: v1beta1.DGDL2ReasonMetricsUnavailable},
+		{name: "a member settles routability while another replica is unknown", pods: []PodReading{
+			{Pod: "f-0", Running: true}, {Pod: "f-1", Running: true, Scraped: true, Membership: ReplicaMembership{Proxy: true, Member: 1, NotMember: 1}}},
+			wantRoutable: metav1.ConditionTrue, wantReason: v1beta1.DGDL2ReasonMember, wantCoverage: metav1.ConditionUnknown, wantCovReason: v1beta1.DGDL2ReasonMetricsUnavailable},
+		{name: "no pool proxy yet", pods: []PodReading{{Pod: "f-0", Running: true, Scraped: true}},
+			wantRoutable: metav1.ConditionFalse, wantReason: v1beta1.DGDL2ReasonProxyNotRunning, wantCoverage: metav1.ConditionFalse, wantCovReason: v1beta1.DGDL2ReasonNotRoutable},
+		{name: "refused everywhere", pods: []PodReading{{Pod: "f-0", Running: true, Scraped: true, Membership: ReplicaMembership{Proxy: true, NotMember: 2}}},
+			wantRoutable: metav1.ConditionFalse, wantReason: v1beta1.DGDL2ReasonNotMember, wantCoverage: metav1.ConditionFalse, wantCovReason: v1beta1.DGDL2ReasonNotRoutable},
+		{name: "members of some Stargate replicas only", pods: []PodReading{
+			{Pod: "f-0", Running: true, Scraped: true, Membership: ReplicaMembership{Proxy: true, Member: 1, Unresponsive: 1}},
+			{Pod: "f-1", Running: true, Scraped: true, Membership: ReplicaMembership{Proxy: true, Member: 2, Listed: new(int64(3))}}},
+			wantRoutable: metav1.ConditionTrue, wantReason: v1beta1.DGDL2ReasonMember, wantCoverage: metav1.ConditionFalse, wantCovReason: v1beta1.DGDL2ReasonPartialCoverage},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			t.Log("Derive both conditions at the DGD generation")
-			routable, coverage := test.observation.Conditions(7)
+			routable, coverage := Snapshot{At: time.Now(), Pods: test.pods}.Conditions(7)
 			require.Equal(t, v1beta1.DGDConditionL2Routable, routable.Type)
 			require.Equal(t, v1beta1.DGDConditionL2Coverage, coverage.Type)
 			require.Equal(t, int64(7), routable.ObservedGeneration)
 			require.Equal(t, int64(7), coverage.ObservedGeneration)
-			require.Equal(t, test.wantRoutable, routable.Status)
+			require.Equal(t, test.wantRoutable, routable.Status, routable.Message)
 			require.Equal(t, test.wantReason, routable.Reason)
-			require.Equal(t, test.wantMessage, routable.Message)
-			require.Equal(t, test.wantCoverage, coverage.Status)
+			require.Equal(t, test.wantCoverage, coverage.Status, coverage.Message)
 			require.Equal(t, test.wantCovReason, coverage.Reason)
+		})
+	}
+}
 
-			t.Log("The pool counts as withdrawn only when every running replica was read and none is a member")
-			require.Equal(t, test.wantWithdrawn, test.observation.Withdrawn())
+// D-DEP-13 (SRD MDL-16, PRL-02): removal waits for positive evidence from one
+// pass that started after the withdrawal.
+func TestSnapshotWithdrawn(t *testing.T) {
+	since := time.Date(2026, 12, 6, 10, 0, 0, 0, time.UTC)
+	after := since.Add(5 * time.Second)
+	for _, test := range []struct {
+		name string
+		at   time.Time
+		pods []PodReading
+		want bool
+	}{
+		{name: "no running replica", at: after, want: true},
+		{name: "every running replica read and a member of none", at: after, want: true, pods: []PodReading{
+			{Pod: "f-0", Running: true, Scraped: true, Membership: ReplicaMembership{Proxy: true, NotMember: 2}}, {Pod: "f-1"}}},
+		{name: "a pass from before the withdrawal proves nothing", at: since, pods: []PodReading{
+			{Pod: "f-0", Running: true, Scraped: true}}},
+		{name: "a replica is still a member", at: after, pods: []PodReading{
+			{Pod: "f-0", Running: true, Scraped: true, Membership: ReplicaMembership{Proxy: true, Member: 1}}}},
+		{name: "an earlier reading of no membership does not prove the replica left", at: after, pods: []PodReading{
+			{Pod: "f-0", Running: true, Reused: true}}},
+		{name: "an unreadable replica holds the removal", at: after, pods: []PodReading{
+			{Pod: "f-0", Running: true}, {Pod: "f-1", Running: true, Scraped: true}}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Log("Decide the withdrawal from one pass")
+			require.Equal(t, test.want, Snapshot{At: test.at, Pods: test.pods}.Withdrawn(since))
 		})
 	}
 }

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"time"
 
 	configv1alpha1 "github.com/ai-dynamo/dynamo/deploy/operator/api/config/v1alpha1"
 	"github.com/ai-dynamo/dynamo/deploy/operator/api/v1beta1"
@@ -83,9 +84,9 @@ type Resolution struct {
 	Dropped []DroppedFeature
 }
 
-// D-DEP-15 (SRD MDL-07, UC-3, DSC-11) is out of scope for this slice: no drain
-// source exists yet. The platform drain resource, when it is designed, plugs in
-// here and returns `draining` with a deadline for the pools it selects.
+// The platform drain is out of scope for this slice: no drain source exists
+// yet. When it is designed, it plugs in here and returns `draining` with a
+// deadline for the pools it selects.
 //
 // desiredState returns the declaration's desired state: always `active`.
 func desiredState() string {
@@ -93,23 +94,69 @@ func desiredState() string {
 }
 
 // D-DEP-03 (SRD MDL-01, SVC-06), D-PRL-02 (SRD PRL-02, DSC-07): the
-// withdrawal-fence generation. The DGD's creation time keeps rising across a
-// delete and recreate of the same name, where metadata.generation restarts at
-// 1.
+// withdrawal-fence generation starts at the DGD's creation time, which keeps
+// rising across a delete and recreate of the same name, where
+// metadata.generation restarts at 1.
 //
 // Design note: the API server stores creationTimestamp with second resolution,
 // so the stamp is a multiple of 1000. A recreated DGD is created at least one
 // second after the original (the original waits for its pool's withdrawal
 // before it is deleted), so the stamp still rises.
 //
-// Generation returns the declaration generation of dgd, or false when dgd has
-// no creation time yet. dgd must not be nil.
-func Generation(dgd *v1beta1.DynamoGraphDeployment) (uint64, bool) {
+// CreationGeneration returns the first declaration generation of dgd, or
+// false when dgd has no creation time yet. dgd must not be nil.
+func CreationGeneration(dgd *v1beta1.DynamoGraphDeployment) (uint64, bool) {
 	millis := dgd.CreationTimestamp.UnixMilli()
 	if dgd.CreationTimestamp.IsZero() || millis <= 0 {
 		return 0, false
 	}
 	return uint64(millis), true
+}
+
+// D-DEP-03 (SRD MDL-01, SVC-06), D-PRL-02 (SRD PRL-02, DSC-07): a pool
+// declared again after the operator withdrew it in place (spec.l2 removed and
+// restored, the routing-key label removed and restored, a refusal cleared, L2
+// turned back on) rises to the current time, above Stargate's tombstone of
+// the withdrawn generation, so its replicas rejoin at once. The generation is
+// kept in status and never lowered; with status lost it falls back to the
+// creation time, and a pool withdrawn in the last hold then waits out the
+// tombstone.
+//
+// NextGeneration returns the generation of the declaration about to be
+// rendered for dgd. previous is status.l2 (nil when absent); declared is the
+// generation of the `pool.json` the declaration ConfigMap holds now, when
+// present (it settles a re-declaration whose status write is not visible
+// yet); now is the clock. It returns false when dgd has no creation time.
+// dgd must not be nil; nothing is mutated.
+func NextGeneration(dgd *v1beta1.DynamoGraphDeployment, previous *v1beta1.L2Status, declared *uint64, now time.Time) (uint64, bool) {
+	generation, ok := CreationGeneration(dgd)
+	if !ok {
+		return 0, false
+	}
+
+	// Never lower: the creation time, the recorded generation and the file's.
+	if previous != nil && previous.Generation > 0 {
+		generation = max(generation, uint64(previous.Generation))
+	}
+	if declared != nil {
+		generation = max(generation, *declared)
+	}
+
+	// A declaration after an in-place withdrawal, not yet rendered, rises to now.
+	if previous != nil && previous.WithdrawnSince != nil && declared == nil {
+		generation = max(generation+1, uint64(now.UnixMilli()))
+	}
+	return generation, true
+}
+
+// DeclaredGeneration returns the generation of a rendered `pool.json`, or
+// nil when file is not one the operator rendered with a generation.
+func DeclaredGeneration(file string) *uint64 {
+	var declaration PoolDeclaration
+	if err := json.Unmarshal([]byte(file), &declaration); err != nil || declaration.Generation == 0 {
+		return nil
+	}
+	return &declaration.Generation
 }
 
 // PoolID returns the pool ID Stargate derives from the frontend's identity:
@@ -126,15 +173,17 @@ func PoolID(dgd *v1beta1.DynamoGraphDeployment, platform *configv1alpha1.L2Confi
 // ResolveDeclaration resolves the declaration of dgd's spec.l2 without reading
 // the cluster: namespaceLabels are the labels of dgd's namespace (nil when it
 // has none), servedModels the graph's served model names in order (the default
-// models) and platform the operator's L2 settings. It reports why the pool is
-// refused instead of returning an error: every refusal is an L2Accepted
-// condition, not a reconcile failure. dgd, dgd.Spec.L2 and platform must not
-// be nil; nothing is mutated.
+// models), platform the operator's L2 settings and generation the
+// withdrawal-fence generation to stamp (NextGeneration; 0 when dgd has none).
+// It reports why the pool is refused instead of returning an error: every
+// refusal is an L2Accepted condition, not a reconcile failure. dgd,
+// dgd.Spec.L2 and platform must not be nil; nothing is mutated.
 func ResolveDeclaration(
 	dgd *v1beta1.DynamoGraphDeployment,
 	namespaceLabels map[string]string,
 	servedModels []string,
 	platform *configv1alpha1.L2Configuration,
+	generation uint64,
 ) Resolution {
 	spec := dgd.Spec.L2
 
@@ -180,8 +229,7 @@ func ResolveDeclaration(
 	}
 
 	// D-PRL-02 (SRD PRL-02): every declaration carries the withdrawal-fence generation.
-	generation, ok := Generation(dgd)
-	if !ok {
+	if generation == 0 {
 		return Resolution{Reason: v1beta1.DGDL2ReasonInvalid, Message: "the DynamoGraphDeployment has no creation time to stamp as the declaration generation"}
 	}
 

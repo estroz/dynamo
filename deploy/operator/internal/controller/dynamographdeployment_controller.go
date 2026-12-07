@@ -43,6 +43,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
+	"sigs.k8s.io/controller-runtime/pkg/source"
 	gaiev1 "sigs.k8s.io/gateway-api-inference-extension/api/v1"
 
 	configv1alpha1 "github.com/ai-dynamo/dynamo/deploy/operator/api/config/v1alpha1"
@@ -79,10 +80,10 @@ type DynamoGraphDeploymentReconciler struct {
 	Recorder              events.EventRecorder
 	DockerSecretRetriever DockerSecretRetriever
 	SSHKeyManager         *secret.SSHKeyManager
-	// L2Membership reads a frontend Pod's L2 membership for the L2 status
-	// conditions and the withdrawal wait (D-DEP-12, D-DEP-13). Production
-	// setup supplies l2.ScrapeFrontendMembership.
-	L2Membership l2.MembershipScraper
+	// L2Observer reads the frontends' L2 membership in the background for the
+	// L2 status conditions and the withdrawal wait (D-DEP-12, D-DEP-13). It must
+	// be set, and added to the manager, for graphs with spec.l2.
+	L2Observer *l2.Observer
 }
 
 // +kubebuilder:rbac:groups=nvidia.com,resources=dynamographdeployments,verbs=get;list;watch;create;update;patch;delete
@@ -134,13 +135,14 @@ func (r *DynamoGraphDeploymentReconciler) Reconcile(ctx context.Context, req ctr
 		// D-DEP-13 (SRD MDL-16, PRL-02): withdraw the L2 pool before the DGD may go.
 		if controllerutil.ContainsFinalizer(dynamoDeployment, l2.Finalizer) {
 			pool, poolErr := r.newL2Reconciler().Reconcile(ctx, dynamoDeployment)
-			if poolErr != nil {
-				return ctrl.Result{}, fmt.Errorf("withdraw the L2 pool: %w", poolErr)
-			}
-			if controllerutil.ContainsFinalizer(dynamoDeployment, l2.Finalizer) {
+			if poolErr != nil || controllerutil.ContainsFinalizer(dynamoDeployment, l2.Finalizer) {
 				programResult := newWorkloadProgramResult(dynamoDeployment)
 				programResult.applyL2Status(pool)
-				return programResult.Result, r.persistWorkloadProgramResult(ctx, dynamoDeployment, programResult)
+				statusErr := r.persistWorkloadProgramResult(ctx, dynamoDeployment, programResult)
+				if poolErr != nil {
+					return programResult.Result, fmt.Errorf("withdraw the L2 pool: %w", poolErr)
+				}
+				return programResult.Result, statusErr
 			}
 		}
 		_, err = commoncontroller.HandleFinalizer(ctx, dynamoDeployment, r.Client, r)
@@ -273,7 +275,7 @@ func (r *DynamoGraphDeploymentReconciler) persistWorkloadProgramResult(
 // newL2Reconciler builds the L2 pool reconciler shared by the workload
 // programs and the deletion path.
 func (r *DynamoGraphDeploymentReconciler) newL2Reconciler() *dgdL2Reconciler {
-	return newDGDL2Reconciler(r.Client, r.Recorder, r.Config, r.L2Membership)
+	return newDGDL2Reconciler(r.Client, r.Recorder, r.Config, r.L2Observer)
 }
 
 func (r *DynamoGraphDeploymentReconciler) FinalizeResource(ctx context.Context, dynamoDeployment *nvidiacomv1beta1.DynamoGraphDeployment) error {
@@ -375,6 +377,12 @@ func (r *DynamoGraphDeploymentReconciler) controllerBuilder(mgr ctrl.Manager) (*
 		Owns(&corev1.ConfigMap{}, builder.WithPredicates(l2PoolObjectPredicate())).
 		Owns(&corev1.ServiceAccount{}, builder.WithPredicates(l2PoolObjectPredicate())).
 		WithEventFilter(deploymentEventFilter(r.Config, r.RuntimeConfig))
+
+	// D-DEP-12 (SRD MDL-15): the L2 Observer wakes a graph when its frontends'
+	// membership changed.
+	if r.L2Observer != nil {
+		ctrlBuilder = ctrlBuilder.WatchesRawSource(source.Channel(r.L2Observer.Events(), &handler.EnqueueRequestForObject{}))
+	}
 
 	// D-DEP-08 (SRD MDL-12): where L2 is configured, a namespace's routing key
 	// declares or withdraws its pools.

@@ -103,9 +103,9 @@ func TestFrontendWiringApply(t *testing.T) {
 			ServiceAccountToken: &corev1.ServiceAccountTokenProjection{Audience: "stargate", ExpirationSeconds: new(int64(3600)), Path: "token"}}}}},
 	}, pod.Volumes)
 
-	t.Log("Disabled affinity keeps soft mode and sets no TTL")
+	t.Log("Disabled affinity keeps soft mode, sets no TTL and drops an owner TTL")
 	disabled := &FrontendWiring{DGDName: "llama"}
-	plain := &corev1.PodSpec{Containers: []corev1.Container{{Name: "main"}}}
+	plain := &corev1.PodSpec{Containers: []corev1.Container{{Name: "main", Env: []corev1.EnvVar{{Name: "DYN_ROUTER_SESSION_AFFINITY_TTL_SECS", Value: "60"}}}}}
 	require.NoError(t, disabled.Apply(component, plain, &plain.Containers[0]))
 	require.Contains(t, plain.Containers[0].Env, corev1.EnvVar{Name: "DYN_ROUTER_SESSION_AFFINITY_MODE", Value: "soft"})
 	for _, env := range plain.Containers[0].Env {
@@ -136,7 +136,7 @@ func TestFrontendWiringRefusesCollisions(t *testing.T) {
 	}
 }
 
-// D-DEP-10 (SRD MDL-12, DSC-02), D-SEC-02 (SRD SEC-L2-02): the platform
+// D-DEP-08 (SRD MDL-12), D-DSC-02 (SRD DSC-02), D-SEC-02 (SRD SEC-L2-02): the platform
 // ConfigMap carries exactly the configured settings, so an unset setting leaves
 // its variable unset in the frontend.
 func TestRenderPlatformConfigMap(t *testing.T) {
@@ -162,4 +162,22 @@ func TestRenderPlatformConfigMap(t *testing.T) {
 			require.Equal(t, test.want, configMap.Data)
 		})
 	}
+}
+
+// D-DEP-10 (SRD PSA-08): the pool identity carries the pull secrets of the
+// ServiceAccount the frontend would otherwise run as.
+func TestRenderServiceAccountPullSecrets(t *testing.T) {
+	dgd := poolGraph(nil)
+	pullSecrets := []corev1.LocalObjectReference{{Name: "registry"}}
+
+	t.Log("Render the pool ServiceAccount with and without pull secrets")
+	serviceAccount := RenderServiceAccount(dgd, pullSecrets)
+	require.Equal(t, "llama-l2", serviceAccount.Name)
+	require.Equal(t, pullSecrets, serviceAccount.ImagePullSecrets)
+	require.Equal(t, "dynamo-operator", serviceAccount.Labels["app.kubernetes.io/managed-by"])
+	require.Nil(t, RenderServiceAccount(dgd, nil).ImagePullSecrets)
+
+	t.Log("The input is not aliased")
+	serviceAccount.ImagePullSecrets[0].Name = "changed"
+	require.Equal(t, "registry", pullSecrets[0].Name)
 }

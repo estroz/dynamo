@@ -121,10 +121,10 @@ func (p *componentProgram) Reconcile(
 	// D-DEP-10 (SRD MDL-01, MDL-13): declare or withdraw the L2 pool before the
 	// frontend that proxies it is rendered; the finalizer it holds selects the wiring.
 	pool, err := p.l2.Reconcile(ctx, req.DGD)
+	programResult.applyL2Status(pool)
 	if err != nil {
 		return programResult, fmt.Errorf("failed to reconcile the L2 pool: %w", err)
 	}
-	programResult.applyL2Status(pool)
 	hasMultinode := req.DGD.HasAnyMultinodeComponent()
 	if hasMultinode && !p.lwsEnabled {
 		err := fmt.Errorf("no multinode orchestrator available")

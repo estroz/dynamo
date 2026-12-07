@@ -237,9 +237,12 @@ subjects:
 - kind: ServiceAccount
   name: '{{ include "dynamo-operator.fullname" . }}-controller-manager'
   namespace: '{{ .Release.Namespace }}'
+{{- $l2 := .Values.l2 | default dict }}
+{{- if or $l2.discoverySeed $l2.seed }}
 ---
 # Helm keeps Namespace read access separate because a namespace-restricted Role cannot grant it.
-# The DGD controller reads the l2.nvidia.com/routing-key label of an L2 pool's namespace.
+# The DGD controller reads the l2.nvidia.com/routing-key label of an L2 pool's namespace; the grant
+# exists only where L2 is configured (dynamo-operator.l2.discoverySeed or .seed).
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
@@ -277,6 +280,7 @@ subjects:
 - kind: ServiceAccount
   name: '{{ include "dynamo-operator.fullname" . }}-controller-manager'
   namespace: '{{ .Release.Namespace }}'
+{{- end }}
 ---
 # Helm keeps Queue access separate because a namespace-restricted Role cannot grant it.
 apiVersion: rbac.authorization.k8s.io/v1

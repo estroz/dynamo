@@ -4,12 +4,13 @@
 package l2
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
-	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -21,6 +22,7 @@ import (
 	"github.com/prometheus/common/model"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/utils/ptr"
 )
 
@@ -42,9 +44,9 @@ const (
 type ReplicaMembership struct {
 	// Pod is the frontend Pod's name.
 	Pod string
-	// Running is false when the replica exposes no L2 series: L2 is not
-	// started in it (starting up, or not wired).
-	Running bool
+	// Proxy is false when the replica exposes no L2 series: its pool proxy
+	// is not started (starting up, or an image without it).
+	Proxy bool
 	// Joining: `poolHello` sent, not answered yet.
 	Joining int64
 	// Member: Stargate accepted the announcement and routes to this replica.
@@ -57,22 +59,22 @@ type ReplicaMembership struct {
 	Listed *int64
 }
 
-// Known is the number of Stargate replicas the frontend replica tracks.
-func (m ReplicaMembership) Known() int64 {
+// Tracked is the number of Stargate replicas the frontend replica tracks.
+func (m ReplicaMembership) Tracked() int64 {
 	return m.Joining + m.Member + m.NotMember + m.Unresponsive
 }
 
 // covers reports whether the replica is a member of every Stargate replica it
-// knows of, and of at least as many as the replica list names.
+// tracks, and of at least as many as the replica list names.
 func (m ReplicaMembership) covers() bool {
-	if m.Member == 0 || m.Member < m.Known() {
+	if m.Member == 0 || m.Member < m.Tracked() {
 		return false
 	}
 	return m.Listed == nil || m.Member >= *m.Listed
 }
 
 // ParseMembership reads one replica's membership from a Prometheus text
-// exposition. A body without the L2 series yields Running false and no error.
+// exposition. A body without the L2 series yields Proxy false and no error.
 func ParseMembership(pod string, body io.Reader) (ReplicaMembership, error) {
 	parser := expfmt.NewTextParser(model.UTF8Validation)
 	families, err := parser.TextToMetricFamilies(body)
@@ -84,7 +86,7 @@ func ParseMembership(pod string, body io.Reader) (ReplicaMembership, error) {
 	if !found {
 		return membership, nil
 	}
-	membership.Running = true
+	membership.Proxy = true
 
 	// One gauge per member state; unknown states (a later frontend) are ignored.
 	for _, metric := range replicas.GetMetric() {
@@ -125,18 +127,34 @@ func gaugeValue(metric *dto.Metric) float64 {
 // the same controller option.
 type MembershipScraper func(ctx context.Context, pod *corev1.Pod) (ReplicaMembership, error)
 
-// scrapeTimeout bounds one Pod's metrics request.
-const scrapeTimeout = 3 * time.Second
+const (
+	// ScrapeTimeout bounds one Pod's metrics request.
+	ScrapeTimeout = 2 * time.Second
+	// MaxScrapeBytes caps a metrics body. A frontend's whole exposition is a
+	// few hundred KiB; a larger body is refused unparsed.
+	MaxScrapeBytes = 4 << 20
+)
 
-// scrapeClient is shared by all scrapes, so connections are pooled.
-var scrapeClient = &http.Client{Timeout: scrapeTimeout}
+// ErrScrapeTooLarge is the error of a metrics body over MaxScrapeBytes.
+var ErrScrapeTooLarge = errors.New("metrics body exceeds the scrape cap")
+
+// scrapeClient is shared by all scrapes, so connections are pooled. It
+// follows no redirect: the frontend image is the owner's, and a redirect
+// would send the operator's request anywhere in the cluster.
+var scrapeClient = &http.Client{
+	Timeout:       ScrapeTimeout,
+	CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+}
 
 // D-DEP-12 (SRD MDL-15, OBS-11): membership is read from the frontends' own
-// metrics over HTTP, the way the Pylon Operator scrapes Pylon.
+// metrics over HTTP, the way the Pylon Operator scrapes Pylon. The frontend
+// image is the owner's, so the read is bounded in time and size and follows
+// no redirect.
 //
 // ScrapeFrontendMembership GETs `/metrics` from the frontend's HTTP port (the
-// main container's `http` port, else 8000) at the Pod IP. pod must not be nil
-// and must have a Pod IP.
+// main container's `http` port, else 8000) at the Pod IP. A body over
+// MaxScrapeBytes, a redirect or any status other than 200 is a failed scrape.
+// pod must not be nil and must have a Pod IP.
 func ScrapeFrontendMembership(ctx context.Context, pod *corev1.Pod) (ReplicaMembership, error) {
 	port := int32(commonconsts.DynamoServicePort)
 	for _, container := range pod.Spec.Containers {
@@ -150,133 +168,201 @@ func ScrapeFrontendMembership(ctx context.Context, pod *corev1.Pod) (ReplicaMemb
 		}
 	}
 	endpoint := "http://" + net.JoinHostPort(pod.Status.PodIP, strconv.Itoa(int(port))) + "/metrics"
+	return scrapeEndpoint(ctx, scrapeClient, pod.Name, endpoint)
+}
 
-	// One bounded GET; the caller treats any failure as an unknown membership.
-	ctx, cancel := context.WithTimeout(ctx, scrapeTimeout)
+// scrapeEndpoint reads and parses one bounded metrics body from endpoint.
+func scrapeEndpoint(ctx context.Context, client *http.Client, pod, endpoint string) (ReplicaMembership, error) {
+	ctx, cancel := context.WithTimeout(ctx, ScrapeTimeout)
 	defer cancel()
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
-		return ReplicaMembership{}, fmt.Errorf("create metrics request for frontend Pod %s: %w", pod.Name, err)
+		return ReplicaMembership{}, fmt.Errorf("create metrics request for frontend Pod %s: %w", pod, err)
 	}
-	response, err := scrapeClient.Do(request)
+	response, err := client.Do(request)
 	if err != nil {
-		return ReplicaMembership{}, fmt.Errorf("read metrics of frontend Pod %s: %w", pod.Name, err)
+		return ReplicaMembership{}, fmt.Errorf("read metrics of frontend Pod %s: %w", pod, err)
 	}
 	defer func() { _ = response.Body.Close() }()
 	if response.StatusCode != http.StatusOK {
-		return ReplicaMembership{}, fmt.Errorf("metrics of frontend Pod %s: HTTP %d", pod.Name, response.StatusCode)
+		return ReplicaMembership{}, fmt.Errorf("metrics of frontend Pod %s: HTTP %d", pod, response.StatusCode)
 	}
-	return ParseMembership(pod.Name, response.Body)
+
+	// Read at most one byte past the cap, so an oversized body is refused unparsed.
+	body, err := io.ReadAll(io.LimitReader(response.Body, MaxScrapeBytes+1))
+	if err != nil {
+		return ReplicaMembership{}, fmt.Errorf("read metrics of frontend Pod %s: %w", pod, err)
+	}
+	if len(body) > MaxScrapeBytes {
+		return ReplicaMembership{}, fmt.Errorf("metrics of frontend Pod %s: %w (%d bytes)", pod, ErrScrapeTooLarge, MaxScrapeBytes)
+	}
+	return ParseMembership(pod, bytes.NewReader(body))
 }
 
-// Observation is the membership of a frontend's running replicas at one
-// reconcile.
-type Observation struct {
-	// Replicas are the replicas whose metrics were read, sorted by Pod name.
-	Replicas []ReplicaMembership
-	// Unreadable names the running replicas whose metrics could not be read.
-	Unreadable []string
+// PodReading is one owned frontend Pod in an observation pass.
+type PodReading struct {
+	// Pod is the Pod's name.
+	Pod string
+	// UID identifies the Pod across passes.
+	UID types.UID
+	// Running is true in phase Running with a Pod IP; only running Pods are scraped.
+	Running bool
+	// Scraped is true when the Pod's metrics were read in this pass.
+	Scraped bool
+	// Reused is true when this pass's scrape failed and Membership is the
+	// Pod's last good reading, at most the observer's reuse window old.
+	Reused bool
+	// Membership is what the Pod reported; zero when unknown.
+	Membership ReplicaMembership
 }
 
-// NewObservation sorts replicas and unreadable by Pod name; it takes ownership
-// of both slices.
-func NewObservation(replicas []ReplicaMembership, unreadable []string) Observation {
-	sort.Slice(replicas, func(i, j int) bool { return replicas[i].Pod < replicas[j].Pod })
-	sort.Strings(unreadable)
-	return Observation{Replicas: replicas, Unreadable: unreadable}
+// Known reports whether the Pod's membership is known, from this pass or a
+// recent one.
+func (p PodReading) Known() bool {
+	return p.Scraped || p.Reused
 }
 
-// AnyMember reports whether any read replica is a member of a Stargate replica.
-func (o Observation) AnyMember() bool {
-	for _, replica := range o.Replicas {
-		if replica.Member > 0 {
-			return true
+// Snapshot is the L2 membership of one DGD's owned frontend Pods at one pass.
+type Snapshot struct {
+	// At is when the pass started.
+	At time.Time
+	// Pods are the owned frontend Pods not in a terminal phase, sorted by name.
+	Pods []PodReading
+}
+
+// count returns the number of Pods matching match.
+func (s Snapshot) count(match func(PodReading) bool) int {
+	n := 0
+	for _, pod := range s.Pods {
+		if match(pod) {
+			n++
 		}
 	}
-	return false
+	return n
 }
 
-// D-DEP-13 (SRD MDL-16, PRL-02): a pool is withdrawn when no replica is a
-// member anywhere and every running replica was read.
+// unknown is the number of running Pods whose membership is unknown.
+func (s Snapshot) unknown() int {
+	return s.count(func(p PodReading) bool { return p.Running && !p.Known() })
+}
+
+// D-DEP-13 (SRD MDL-16, PRL-02), D-DEP-12 (SRD MDL-15): removal waits for
+// positive evidence: an earlier reading never proves a Pod left.
 //
-// Withdrawn reports whether the pool is known to have left L2: every running
-// replica's metrics were read and none is a member of any Stargate replica.
-// With no running replica the pool has nothing announcing it.
-func (o Observation) Withdrawn() bool {
-	return len(o.Unreadable) == 0 && !o.AnyMember()
+// Withdrawn reports whether the pool is known to have left L2 after since:
+// the pass started at least a second after since (metav1 times have second
+// resolution), and every running Pod was scraped in this pass and is a member
+// of no Stargate replica. With no running Pod nothing announces the pool.
+func (s Snapshot) Withdrawn(since time.Time) bool {
+	if s.At.Before(since.Add(time.Second)) {
+		return false
+	}
+	for _, pod := range s.Pods {
+		if pod.Running && (!pod.Scraped || pod.Membership.Member > 0) {
+			return false
+		}
+	}
+	return true
 }
 
 // D-DEP-12 (SRD MDL-15, MDL-02, OBS-11): L2Routable and L2Coverage from the
-// replicas' membership.
+// Pods' membership. A failed scrape is Unknown, never "not a member".
 //
 // Design note: the frontend's metrics count refusals (`not_member`) but carry
 // no reason; Stargate's refusal reason is only in the frontend's log (the
 // `NotMember { reason }` state), so the condition message points there.
 //
-// Conditions returns the L2Routable and L2Coverage conditions of o at
-// generation.
-func (o Observation) Conditions(generation int64) (routable, coverage metav1.Condition) {
-	routable = metav1.Condition{Type: v1beta1.DGDConditionL2Routable, Status: metav1.ConditionFalse, ObservedGeneration: generation}
-	coverage = metav1.Condition{Type: v1beta1.DGDConditionL2Coverage, Status: metav1.ConditionFalse, ObservedGeneration: generation}
-	unreadable := ""
-	if len(o.Unreadable) > 0 {
-		unreadable = fmt.Sprintf("; metrics unreadable from %s", strings.Join(o.Unreadable, ", "))
-	}
-
-	// Without any readable replica there is nothing to judge membership by.
-	running := 0
-	for _, replica := range o.Replicas {
-		if replica.Running {
-			running++
-		}
-	}
-	switch {
-	case len(o.Replicas) == 0 && len(o.Unreadable) == 0:
-		routable.Reason, routable.Message = v1beta1.DGDL2ReasonNoReplicas, "no running frontend replica"
-		coverage.Reason, coverage.Message = routable.Reason, routable.Message
+// Conditions returns the L2Routable and L2Coverage conditions of s at
+// generation, in this order of reasons: Member when any Pod is known to be a
+// member; NoReplicas when no Pod runs; MetricsUnavailable (Unknown) while a
+// running Pod's membership is unknown, since it may be the member;
+// ProxyNotRunning when no Pod exposes L2 series; NotMember otherwise.
+// Coverage is Unknown while routability is, False with NotRoutable while it
+// is False, and otherwise True when one known Pod is a member of every
+// Stargate replica it tracks.
+func (s Snapshot) Conditions(generation int64) (routable, coverage metav1.Condition) {
+	routable = s.routable(generation)
+	coverage = metav1.Condition{Type: v1beta1.DGDConditionL2Coverage, ObservedGeneration: generation}
+	switch routable.Status {
+	case metav1.ConditionUnknown:
+		coverage.Status, coverage.Reason = metav1.ConditionUnknown, v1beta1.DGDL2ReasonMetricsUnavailable
+		coverage.Message = "L2Routable is Unknown with reason " + routable.Reason
 		return routable, coverage
-	case running == 0:
-		routable.Reason = v1beta1.DGDL2ReasonMetricsUnavailable
-		routable.Message = "no running frontend replica exposes L2 metrics yet" + unreadable
-		coverage.Reason, coverage.Message = routable.Reason, routable.Message
+	case metav1.ConditionFalse:
+		coverage.Status, coverage.Reason = metav1.ConditionFalse, v1beta1.DGDL2ReasonNotRoutable
+		coverage.Message = "L2Routable is False with reason " + routable.Reason
 		return routable, coverage
 	}
 
-	// Routable: some replica is a member somewhere.
-	members, joining, refused, unresponsive := 0, int64(0), int64(0), int64(0)
-	for _, replica := range o.Replicas {
-		if replica.Member > 0 {
-			members++
-		}
-		joining += replica.Joining
-		refused += replica.NotMember
-		unresponsive += replica.Unresponsive
-	}
-	if members > 0 {
-		routable.Status, routable.Reason = metav1.ConditionTrue, v1beta1.DGDL2ReasonMember
-		routable.Message = fmt.Sprintf("%d of %d frontend replicas are members of at least one Stargate replica%s", members, running, unreadable)
-	} else {
-		routable.Reason = v1beta1.DGDL2ReasonNotMember
-		routable.Message = fmt.Sprintf(
-			"no frontend replica is a member of a Stargate replica (joining: %d, refused or ended: %d, unresponsive: %d); Stargate's refusal reason is in the frontend log%s",
-			joining, refused, unresponsive, unreadable)
-	}
-
-	// Coverage: some replica is a member of every Stargate replica it knows.
-	for _, replica := range o.Replicas {
-		if replica.covers() {
+	// Full coverage needs one known Pod that is a member everywhere it knows.
+	for _, pod := range s.Pods {
+		if pod.Known() && pod.Membership.covers() {
 			coverage.Status, coverage.Reason = metav1.ConditionTrue, v1beta1.DGDL2ReasonFullCoverage
-			coverage.Message = fmt.Sprintf("frontend replica %s is a member of all %d Stargate replicas", replica.Pod, replica.Member)
+			coverage.Message = fmt.Sprintf("frontend replica %s is a member of all %d Stargate replicas", pod.Pod, pod.Membership.Member)
 			return routable, coverage
 		}
 	}
+	if s.unknown() > 0 {
+		coverage.Status, coverage.Reason = metav1.ConditionUnknown, v1beta1.DGDL2ReasonMetricsUnavailable
+		coverage.Message = "no known frontend replica is a member of every Stargate replica; " + s.unknownMessage()
+		return routable, coverage
+	}
 	best := ReplicaMembership{}
-	for _, replica := range o.Replicas {
-		if replica.Member > best.Member {
-			best = replica
+	for _, pod := range s.Pods {
+		if pod.Membership.Member > best.Member {
+			best = pod.Membership
 		}
 	}
-	coverage.Reason = v1beta1.DGDL2ReasonPartialCoverage
-	coverage.Message = fmt.Sprintf("no frontend replica is a member of every Stargate replica; best: %d of %d", best.Member, max(best.Known(), ptr.Deref(best.Listed, 0)))
+	coverage.Status, coverage.Reason = metav1.ConditionFalse, v1beta1.DGDL2ReasonPartialCoverage
+	coverage.Message = fmt.Sprintf("no frontend replica is a member of every Stargate replica; best: %d of %d", best.Member, max(best.Tracked(), ptr.Deref(best.Listed, 0)))
 	return routable, coverage
+}
+
+// routable derives L2Routable.
+func (s Snapshot) routable(generation int64) metav1.Condition {
+	routable := metav1.Condition{Type: v1beta1.DGDConditionL2Routable, ObservedGeneration: generation}
+	members := s.count(func(p PodReading) bool { return p.Known() && p.Membership.Member > 0 })
+	running := s.count(func(p PodReading) bool { return p.Running })
+	switch {
+	case members > 0:
+		routable.Status, routable.Reason = metav1.ConditionTrue, v1beta1.DGDL2ReasonMember
+		routable.Message = fmt.Sprintf("%d of %d running frontend replicas are members of at least one Stargate replica", members, running)
+		if unknown := s.unknown(); unknown > 0 {
+			routable.Message += fmt.Sprintf("; the membership of %d is unknown", unknown)
+		}
+	case running == 0:
+		routable.Status, routable.Reason = metav1.ConditionFalse, v1beta1.DGDL2ReasonNoReplicas
+		routable.Message = "no running frontend replica"
+	case s.unknown() > 0:
+		routable.Status, routable.Reason = metav1.ConditionUnknown, v1beta1.DGDL2ReasonMetricsUnavailable
+		routable.Message = s.unknownMessage()
+	case s.count(func(p PodReading) bool { return p.Known() && p.Membership.Proxy }) == 0:
+		routable.Status, routable.Reason = metav1.ConditionFalse, v1beta1.DGDL2ReasonProxyNotRunning
+		routable.Message = "no running frontend replica exposes L2 metrics: the pool proxy is starting, or the frontend image lacks it"
+	default:
+		var joining, refused, unresponsive int64
+		for _, pod := range s.Pods {
+			joining += pod.Membership.Joining
+			refused += pod.Membership.NotMember
+			unresponsive += pod.Membership.Unresponsive
+		}
+		routable.Status, routable.Reason = metav1.ConditionFalse, v1beta1.DGDL2ReasonNotMember
+		routable.Message = fmt.Sprintf(
+			"no frontend replica is a member of a Stargate replica (joining: %d, refused or ended: %d, unresponsive: %d); Stargate's refusal reason is in the frontend log",
+			joining, refused, unresponsive)
+	}
+	return routable
+}
+
+// unknownMessage explains running Pods whose membership is unknown.
+func (s Snapshot) unknownMessage() string {
+	var names []string
+	for _, pod := range s.Pods {
+		if pod.Running && !pod.Known() {
+			names = append(names, pod.Pod)
+		}
+	}
+	return fmt.Sprintf("the metrics of %d of %d running frontend replicas (%s) could not be read for several intervals, so their L2 membership is unknown; "+
+		"check that the operator can reach the frontend's HTTP port (for example a NetworkPolicy)",
+		len(names), s.count(func(p PodReading) bool { return p.Running }), strings.Join(names, ", "))
 }

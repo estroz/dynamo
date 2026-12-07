@@ -189,7 +189,8 @@ func TestRenderedDeclarationsParseWithPoolLinkRules(t *testing.T) {
 				L2:         spec,
 			},
 		}
-		resolution := ResolveDeclaration(dgd, map[string]string{RoutingKeyLabel: "key"}, []string{"served"}, platform)
+		generation, _ := CreationGeneration(dgd)
+		resolution := ResolveDeclaration(dgd, map[string]string{RoutingKeyLabel: "key"}, []string{"served"}, platform, generation)
 		require.NotNil(t, resolution.Declaration, resolution.Message)
 		file, err := RenderDeclarationFile(resolution.Declaration)
 		require.NoError(t, err)

@@ -42,6 +42,12 @@ const (
 	// owner arguments with it on an L2 frontend.
 	ArgPrefix = "--l2-"
 
+	// SessionAffinityEnvPrefix and SessionAffinityArgPrefix name the router's
+	// session affinity settings, which the operator owns on an L2 frontend;
+	// admission refuses owner variables and flags with them.
+	SessionAffinityEnvPrefix = "DYN_ROUTER_SESSION_AFFINITY_"
+	SessionAffinityArgPrefix = "--router-session-affinity-"
+
 	// Session affinity settings of the frontend's router
 	// (components/src/dynamo/common/configuration/groups/router_args.py).
 	envSessionAffinityMode = "DYN_ROUTER_SESSION_AFFINITY_MODE"
@@ -182,10 +188,13 @@ func (w *FrontendWiring) Apply(component *v1beta1.DynamoComponentDeploymentShare
 
 	// D-DEP-10 (SRD MDL-13): operator-owned environment first; owner duplicates are dropped.
 	bindings := w.environment()
-	owned := make(map[string]bool, len(bindings))
+	owned := make(map[string]bool, len(bindings)+1)
 	for _, binding := range bindings {
 		owned[binding.Name] = true
 	}
+	// D-SG-32 (SRD PXY-14): the affinity TTL is owned even when affinity is off,
+	// so an owner TTL cannot turn it back on.
+	owned[envSessionAffinityTTL] = true
 	for _, binding := range main.Env {
 		if !owned[binding.Name] {
 			bindings = append(bindings, binding)

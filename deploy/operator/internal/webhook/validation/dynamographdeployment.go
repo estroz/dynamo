@@ -656,7 +656,7 @@ func (v *dynamoGraphDeploymentValidation) validateDynamoGraphDeploymentSpec(
 			allErrs = append(allErrs, field.Forbidden(l2Path, fmt.Sprintf("requires exactly one frontend component, found %d", frontendCount)))
 		}
 		for i := range spec.Env {
-			if strings.HasPrefix(spec.Env[i].Name, l2.EnvPrefix) {
+			if l2OwnedEnvName(spec.Env[i].Name) {
 				allErrs = append(allErrs, field.Forbidden(fldPath.Child("env").Index(i).Child("name"), l2OwnedEnvMessage))
 			}
 		}
@@ -680,12 +680,35 @@ func (v *dynamoGraphDeploymentValidation) validateDynamoGraphDeploymentSpec(
 	return allErrs
 }
 
-// l2OwnedEnvMessage explains the refusal of owner DYN_L2_* variables.
-const l2OwnedEnvMessage = "DYN_L2_* variables are set by the operator when spec.l2 is set"
+// l2OwnedEnvMessage and l2OwnedArgMessage explain the refusal of owner L2
+// and session affinity settings on an L2 frontend.
+const (
+	l2OwnedEnvMessage = "DYN_L2_* and DYN_ROUTER_SESSION_AFFINITY_* variables are set by the operator when spec.l2 is set"
+	l2OwnedArgMessage = "--l2-* and --router-session-affinity-* arguments are set by the operator when spec.l2 is set; tune affinity with spec.l2.sessionAffinity"
+)
+
+// D-DEP-10 (SRD MDL-13), D-SG-32 (SRD PXY-14): the operator owns the L2
+// settings and the soft session affinity of an L2 frontend; an owner flag
+// would win over its environment and could pin sessions hard.
+//
+// l2OwnedEnvName reports whether name is an operator-owned variable of an L2
+// frontend.
+func l2OwnedEnvName(name string) bool {
+	return strings.HasPrefix(name, l2.EnvPrefix) || strings.HasPrefix(name, l2.SessionAffinityEnvPrefix)
+}
+
+// l2OwnedArg reports whether a command-line token is an operator-owned flag
+// of an L2 frontend.
+func l2OwnedArg(token string) bool {
+	token = strings.Trim(token, `"'`)
+	return strings.HasPrefix(token, l2.ArgPrefix) || strings.HasPrefix(token, l2.SessionAffinityArgPrefix)
+}
 
 // l2OwnedFrontendTemplateErrors reports, for an L2 frontend's Pod template
-// spec at fldPath, the owner settings the operator owns: DYN_L2_* variables and
-// --l2-* arguments of the main container, and a service account. It is a
+// spec at fldPath, the owner settings the operator owns: DYN_L2_* and
+// DYN_ROUTER_SESSION_AFFINITY_* variables and --l2-* and
+// --router-session-affinity-* arguments of the main container, and a service
+// account. It is a
 // lookup helper of validateDynamoGraphDeploymentSpec. template and fldPath
 // must not be nil.
 func l2OwnedFrontendTemplateErrors(template *corev1.PodTemplateSpec, fldPath *field.Path) field.ErrorList {
@@ -700,7 +723,7 @@ func l2OwnedFrontendTemplateErrors(template *corev1.PodTemplateSpec, fldPath *fi
 		}
 		containerPath := fldPath.Child("containers").Index(containerIndex)
 		for envIndex := range container.Env {
-			if strings.HasPrefix(container.Env[envIndex].Name, l2.EnvPrefix) {
+			if l2OwnedEnvName(container.Env[envIndex].Name) {
 				allErrs = append(allErrs, field.Forbidden(containerPath.Child("env").Index(envIndex).Child("name"), l2OwnedEnvMessage))
 			}
 		}
@@ -710,8 +733,8 @@ func l2OwnedFrontendTemplateErrors(template *corev1.PodTemplateSpec, fldPath *fi
 		}{{"command", container.Command}, {"args", container.Args}} {
 			for valueIndex, value := range list.values {
 				for token := range strings.FieldsSeq(value) {
-					if strings.HasPrefix(strings.Trim(token, `"'`), l2.ArgPrefix) {
-						allErrs = append(allErrs, field.Forbidden(containerPath.Child(list.name).Index(valueIndex), "--l2-* arguments are set by the operator when spec.l2 is set"))
+					if l2OwnedArg(token) {
+						allErrs = append(allErrs, field.Forbidden(containerPath.Child(list.name).Index(valueIndex), l2OwnedArgMessage))
 						break
 					}
 				}

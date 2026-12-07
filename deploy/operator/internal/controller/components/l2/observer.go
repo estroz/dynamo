@@ -1,0 +1,439 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+package l2
+
+import (
+	"context"
+	"fmt"
+	"math/rand/v2"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/ai-dynamo/dynamo/deploy/operator/api/v1beta1"
+	podcontroller "github.com/ai-dynamo/dynamo/deploy/operator/internal/controller/pods"
+	grovev1alpha1 "github.com/ai-dynamo/grove/operator/api/core/v1alpha1"
+	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/event"
+	"sigs.k8s.io/controller-runtime/pkg/log"
+)
+
+// D-DEP-12 (SRD MDL-15, MDL-02, OBS-11): the frontends' membership is read
+// outside the DGD reconcile.
+//
+// Design note: the DGD controller has one worker and also runs rollouts,
+// scaling and readiness for every graph, so it never waits on a frontend's
+// network. The Observer is a manager runnable with its own goroutines: it
+// scrapes each tracked graph's owned frontend Pods every interval, in
+// parallel with bounded concurrency and a deadline per pass, keeps each Pod's
+// last good reading, and enqueues the graph through an event channel only
+// when what the conditions or the removal read from the pass changed. The
+// reconcile reads the latest Snapshot from memory. A graph whose metrics are
+// unreachable therefore costs only its own pass, never another graph's
+// reconcile.
+
+// Observer defaults.
+const (
+	// ReuseIntervals is how many intervals a Pod's last good reading stands
+	// in for failed scrapes before its membership is unknown.
+	ReuseIntervals = 3
+	// observerPodConcurrency bounds the concurrent scrapes of one pass.
+	observerPodConcurrency = 8
+	// observerPassConcurrency bounds the concurrent passes across graphs.
+	observerPassConcurrency = 4
+	// observerPassTimeout bounds one pass: listing and every scrape.
+	observerPassTimeout = 5 * time.Second
+	// observerJitter is the largest fraction of the interval added to or
+	// removed from each graph's next pass, so the passes spread out.
+	observerJitter = 0.1
+)
+
+// ObserverTarget names a graph whose frontend Pods are observed.
+type ObserverTarget struct {
+	// Graph is the DGD.
+	Graph types.NamespacedName
+	// UID is the DGD's UID; only Pods whose controller chain reaches it count.
+	UID types.UID
+	// Frontends are the DGD's frontend component names.
+	Frontends []string
+}
+
+// lastReading is a Pod's last good reading and when it was taken.
+type lastReading struct {
+	membership ReplicaMembership
+	at         time.Time
+}
+
+// observed is one tracked graph.
+type observed struct {
+	target   ObserverTarget
+	due      time.Time
+	inFlight bool
+	snapshot *Snapshot
+	digest   string
+	last     map[types.UID]lastReading
+}
+
+// Observer reads the L2 membership of tracked graphs' frontend Pods in the
+// background. Track, Untrack and Snapshot are safe for concurrent use.
+type Observer struct {
+	reader   client.Reader
+	scrape   MembershipScraper
+	interval time.Duration
+	maxReuse time.Duration
+	events   chan event.GenericEvent
+	wake     chan struct{}
+	// now is the clock of the reuse window; time.Now in production.
+	now func() time.Time
+
+	mu      sync.Mutex
+	targets map[types.NamespacedName]*observed
+}
+
+// NewObserver returns an Observer that reads Pods and their controllers
+// through reader (the manager cache with the Pod component index), scrapes
+// with scrape every interval, and reuses a reading for ReuseIntervals
+// intervals. interval must be positive.
+func NewObserver(reader client.Reader, scrape MembershipScraper, interval time.Duration) *Observer {
+	return &Observer{
+		reader:   reader,
+		scrape:   scrape,
+		interval: interval,
+		maxReuse: ReuseIntervals * interval,
+		events:   make(chan event.GenericEvent, 1024),
+		wake:     make(chan struct{}, 1),
+		now:      time.Now,
+		targets:  map[types.NamespacedName]*observed{},
+	}
+}
+
+// Events delivers a DGD stub whenever a graph's observation changed; the DGD
+// controller watches it as a channel source.
+func (o *Observer) Events() <-chan event.GenericEvent {
+	return o.events
+}
+
+// Track starts, or updates, the observation of target. A new target is
+// observed at once.
+func (o *Observer) Track(target ObserverTarget) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if current, found := o.targets[target.Graph]; found {
+		current.target = target
+		return
+	}
+	o.targets[target.Graph] = &observed{target: target, last: map[types.UID]lastReading{}}
+	select {
+	case o.wake <- struct{}{}:
+	default:
+	}
+}
+
+// Untrack ends the observation of graph and forgets its readings.
+func (o *Observer) Untrack(graph types.NamespacedName) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	delete(o.targets, graph)
+}
+
+// Snapshot returns the latest pass of graph, or false before its first pass.
+func (o *Observer) Snapshot(graph types.NamespacedName) (Snapshot, bool) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	current, found := o.targets[graph]
+	if !found || current.snapshot == nil {
+		return Snapshot{}, false
+	}
+	snapshot := *current.snapshot
+	snapshot.Pods = append([]PodReading(nil), current.snapshot.Pods...)
+	return snapshot, true
+}
+
+// NeedLeaderElection keeps the Observer with the leader, which runs the DGD
+// controller it feeds.
+func (o *Observer) NeedLeaderElection() bool {
+	return true
+}
+
+// Start runs passes until ctx ends: every due graph is observed in its own
+// goroutine, at most observerPassConcurrency at a time.
+func (o *Observer) Start(ctx context.Context) error {
+	slots := make(chan struct{}, observerPassConcurrency)
+	ticker := time.NewTicker(max(min(o.interval/2, time.Second), 10*time.Millisecond))
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-ticker.C:
+		case <-o.wake:
+		}
+		for _, graph := range o.claimDue() {
+			select {
+			case slots <- struct{}{}:
+			case <-ctx.Done():
+				return nil
+			}
+			go func(graph types.NamespacedName) {
+				defer func() { <-slots }()
+				o.Observe(ctx, graph)
+			}(graph)
+		}
+	}
+}
+
+// claimDue marks every due graph in flight and returns them.
+func (o *Observer) claimDue() []types.NamespacedName {
+	now := o.now()
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	var due []types.NamespacedName
+	for graph, current := range o.targets {
+		if !current.inFlight && !now.Before(current.due) {
+			current.inFlight = true
+			due = append(due, graph)
+		}
+	}
+	return due
+}
+
+// Observe runs one pass for graph: lists its owned frontend Pods, scrapes
+// every running Pod in parallel within observerPassTimeout, records the
+// Snapshot and enqueues the graph when the Snapshot changed. A failed
+// listing keeps the previous Snapshot.
+func (o *Observer) Observe(ctx context.Context, graph types.NamespacedName) {
+	o.mu.Lock()
+	current, found := o.targets[graph]
+	if !found {
+		o.mu.Unlock()
+		return
+	}
+	target := current.target
+	o.mu.Unlock()
+	start := o.now()
+	passCtx, cancel := context.WithTimeout(ctx, observerPassTimeout)
+	defer cancel()
+
+	// Only Pods of the graph's own frontend workload are read.
+	pods, err := OwnedFrontendPods(passCtx, o.reader, target)
+	if err != nil {
+		log.FromContext(ctx).Error(err, "listing L2 frontend Pods failed; keeping the last observation", "dgd", graph)
+		o.record(ctx, graph, nil, start)
+		return
+	}
+
+	// Scrape the running Pods in parallel; each scrape is bounded by its own timeout.
+	readings := make([]PodReading, len(pods))
+	slots := make(chan struct{}, observerPodConcurrency)
+	var wait sync.WaitGroup
+	for i := range pods {
+		pod := &pods[i]
+		readings[i] = PodReading{Pod: pod.Name, UID: pod.UID, Running: pod.Status.Phase == corev1.PodRunning && pod.Status.PodIP != ""}
+		if !readings[i].Running {
+			continue
+		}
+		wait.Add(1)
+		go func(i int, pod *corev1.Pod) {
+			defer wait.Done()
+			slots <- struct{}{}
+			defer func() { <-slots }()
+			membership, err := o.scrape(passCtx, pod)
+			if err != nil {
+				log.FromContext(ctx).V(1).Info("L2 frontend metrics unreadable; the last reading stands in for a while", "dgd", graph, "pod", pod.Name, "error", err.Error())
+				return
+			}
+			readings[i].Scraped, readings[i].Membership = true, membership
+		}(i, pod)
+	}
+	wait.Wait()
+	o.record(ctx, graph, readings, start)
+}
+
+// record stores a pass's readings (nil after a failed listing), fills in the
+// last good reading of a running Pod whose scrape failed when it is at most
+// the reuse window old, drops older and vanished readings, schedules the next
+// pass and enqueues the graph when the Snapshot changed.
+func (o *Observer) record(ctx context.Context, graph types.NamespacedName, readings []PodReading, start time.Time) {
+	now := o.now()
+	o.mu.Lock()
+	current, found := o.targets[graph]
+	if !found {
+		o.mu.Unlock()
+		return
+	}
+	current.inFlight = false
+	current.due = now.Add(time.Duration(float64(o.interval) * (1 + observerJitter*(2*rand.Float64()-1))))
+	if readings == nil {
+		o.mu.Unlock()
+		return
+	}
+
+	// Remember fresh readings and stand in for failed scrapes within the window.
+	seen := make(map[types.UID]bool, len(readings))
+	for i := range readings {
+		reading := &readings[i]
+		seen[reading.UID] = true
+		switch {
+		case reading.Scraped:
+			current.last[reading.UID] = lastReading{membership: reading.Membership, at: now}
+		case reading.Running:
+			if last, ok := current.last[reading.UID]; ok && now.Sub(last.at) <= o.maxReuse {
+				reading.Reused, reading.Membership = true, last.membership
+			}
+		}
+	}
+	for uid, last := range current.last {
+		if !seen[uid] || now.Sub(last.at) > o.maxReuse {
+			delete(current.last, uid)
+		}
+	}
+	sort.Slice(readings, func(i, j int) bool { return readings[i].Pod < readings[j].Pod })
+	current.snapshot = &Snapshot{At: start, Pods: readings}
+	digest := snapshotDigest(readings)
+	changed := digest != current.digest
+	current.digest = digest
+	o.mu.Unlock()
+
+	// Wake the graph's reconcile only for a change it can act on.
+	if !changed {
+		return
+	}
+	select {
+	case o.events <- event.GenericEvent{Object: &v1beta1.DynamoGraphDeployment{Name: graph.Name, Namespace: graph.Namespace}}:
+	case <-ctx.Done():
+	}
+}
+
+// D-DEP-12 (SRD MDL-15): only Pods of the operator's own frontend workload are
+// read: a Pod that merely carries the component labels can neither make a
+// pool look routable nor hold its removal.
+//
+// OwnedFrontendPods lists the frontend Pods of target that are not in a
+// terminal phase and whose controller chain leads to the DGD: a ReplicaSet
+// of a Deployment controlled by a DynamoComponentDeployment that the DGD
+// controls (the component and DisaggregatedSet providers), or a PodClique,
+// possibly in a PodCliqueScalingGroup, of a PodCliqueSet the DGD controls
+// (Grove). reader must be the manager cache with the Pod component index.
+//
+// Design note: the ReplicaSet step is matched by name (`<deployment>-<pod
+// template hash>`) instead of read, so the operator needs no ReplicaSet
+// cache; an owner reference can be forged either way by whoever can create
+// Pods in the namespace.
+func OwnedFrontendPods(ctx context.Context, reader client.Reader, target ObserverTarget) ([]corev1.Pod, error) {
+	var owned []corev1.Pod
+	for _, frontend := range target.Frontends {
+		pods, err := podcontroller.ListComponentPods(ctx, reader, target.Graph.Namespace, target.Graph.Name, frontend)
+		if err != nil {
+			return nil, err
+		}
+		for i := range pods {
+			pod := &pods[i]
+			if pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed {
+				continue
+			}
+			ok, err := ownedByGraph(ctx, reader, pod, target.UID)
+			if err != nil {
+				return nil, err
+			}
+			if ok {
+				owned = append(owned, *pod)
+			}
+		}
+	}
+	return owned, nil
+}
+
+// ownedByGraph reports whether pod's controller chain reaches the DGD with
+// UID graph. A missing link is false, not an error.
+func ownedByGraph(ctx context.Context, reader client.Reader, pod *corev1.Pod, graph types.UID) (bool, error) {
+	ref := metav1.GetControllerOf(pod)
+	if ref == nil {
+		return false, nil
+	}
+	namespace := pod.Namespace
+	switch ref.Kind {
+	case "ReplicaSet":
+		// A Deployment names its ReplicaSets `<deployment>-<pod template hash>`.
+		hash := pod.Labels[appsv1.DefaultDeploymentUniqueLabelKey]
+		if hash == "" || !strings.HasSuffix(ref.Name, "-"+hash) {
+			return false, nil
+		}
+		deployment := &appsv1.Deployment{}
+		if found, err := getLink(ctx, reader, namespace, strings.TrimSuffix(ref.Name, "-"+hash), "", deployment); !found || err != nil {
+			return false, err
+		}
+		dcdRef := metav1.GetControllerOf(deployment)
+		if dcdRef == nil || dcdRef.Kind != "DynamoComponentDeployment" {
+			return false, nil
+		}
+		dcd := &v1beta1.DynamoComponentDeployment{}
+		if found, err := getLink(ctx, reader, namespace, dcdRef.Name, dcdRef.UID, dcd); !found || err != nil {
+			return false, err
+		}
+		return controlledBy(dcd, graph), nil
+	case "PodClique":
+		clique := &grovev1alpha1.PodClique{}
+		if found, err := getLink(ctx, reader, namespace, ref.Name, ref.UID, clique); !found || err != nil {
+			return false, err
+		}
+		parent := metav1.GetControllerOf(clique)
+		if parent != nil && parent.Kind == "PodCliqueScalingGroup" {
+			group := &grovev1alpha1.PodCliqueScalingGroup{}
+			if found, err := getLink(ctx, reader, namespace, parent.Name, parent.UID, group); !found || err != nil {
+				return false, err
+			}
+			parent = metav1.GetControllerOf(group)
+		}
+		if parent == nil || parent.Kind != "PodCliqueSet" {
+			return false, nil
+		}
+		set := &grovev1alpha1.PodCliqueSet{}
+		if found, err := getLink(ctx, reader, namespace, parent.Name, parent.UID, set); !found || err != nil {
+			return false, err
+		}
+		return controlledBy(set, graph), nil
+	}
+	return false, nil
+}
+
+// getLink reads one link of a controller chain into object. It reports false
+// when the object is gone or, with a non-empty uid, is another incarnation.
+func getLink(ctx context.Context, reader client.Reader, namespace, name string, uid types.UID, object client.Object) (bool, error) {
+	if err := reader.Get(ctx, client.ObjectKey{Namespace: namespace, Name: name}, object); err != nil {
+		if apierrors.IsNotFound(err) {
+			return false, nil
+		}
+		return false, fmt.Errorf("read %T %s/%s of an L2 frontend Pod's controller chain: %w", object, namespace, name, err)
+	}
+	return uid == "" || object.GetUID() == uid, nil
+}
+
+// controlledBy reports whether object's controller has UID graph.
+func controlledBy(object metav1.Object, graph types.UID) bool {
+	ref := metav1.GetControllerOf(object)
+	return ref != nil && ref.UID == graph
+}
+
+// snapshotDigest is what a reconcile reads from a pass: per Pod, whether it
+// runs, how its membership is known, and the counts. Pass times are left out,
+// so an unchanged pass enqueues nothing.
+func snapshotDigest(readings []PodReading) string {
+	var digest strings.Builder
+	for _, reading := range readings {
+		membership := reading.Membership
+		listed := int64(-1)
+		if membership.Listed != nil {
+			listed = *membership.Listed
+		}
+		fmt.Fprintf(&digest, "%s/%s:%t,%t,%t,%t,%d,%d,%d,%d,%d;", reading.Pod, reading.UID, reading.Running, reading.Scraped, reading.Reused,
+			membership.Proxy, membership.Joining, membership.Member, membership.NotMember, membership.Unresponsive, listed)
+	}
+	return digest.String()
+}
