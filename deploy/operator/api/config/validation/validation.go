@@ -18,11 +18,15 @@
 package validation
 
 import (
+	"encoding/pem"
+	"math"
+	"net"
 	"net/url"
 	"slices"
 	"strings"
 
 	configv1alpha1 "github.com/ai-dynamo/dynamo/deploy/operator/api/config/v1alpha1"
+	"github.com/ai-dynamo/dynamo/deploy/operator/api/v1beta1"
 	kubevalidation "k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/apimachinery/pkg/util/validation/field"
 )
@@ -45,7 +49,92 @@ func ValidateOperatorConfiguration(config *configv1alpha1.OperatorConfiguration)
 		validateOrchestrators(&config.Orchestrators, field.NewPath("orchestrators")),
 		validateIngress(&config.Ingress, field.NewPath("ingress")),
 		validateServiceMesh(&config.ServiceMesh, field.NewPath("serviceMesh")),
+		validateL2(&config.L2, field.NewPath("l2")),
 	)
+}
+
+// l2FeatureNames are pool-link's optimization feature wire names
+// (`dynamo_pool_link::names::Feature`), the values an L2 allow-list may name.
+var l2FeatureNames = []string{
+	string(v1beta1.L2FeatureKVAwareSelection),
+	string(v1beta1.L2FeatureTokenInput),
+	string(v1beta1.L2FeatureMidStreamMigration),
+	string(v1beta1.L2FeatureStatefulResponses),
+	string(v1beta1.L2FeatureRenderedRequests),
+}
+
+// D-DEP-10 (SRD MDL-13, DSC-02), D-SEC-02 (SRD SEC-L2-02): the platform L2
+// settings must form a configuration the frontend accepts
+// (lib/frontend/llm/src/l2/config.rs): one seed kind, explicit trust, and a
+// server name only for a single-replica seed. l2 and fldPath must not be nil.
+func validateL2(l2 *configv1alpha1.L2Configuration, fldPath *field.Path) field.ErrorList {
+	allErrs := field.ErrorList{}
+
+	// The discovery seed is a URL; the single-replica seed is host:port.
+	if l2.DiscoverySeed != "" && l2.Seed != "" {
+		allErrs = append(allErrs, field.Forbidden(fldPath.Child("seed"), "discoverySeed and seed are mutually exclusive"))
+	}
+	if l2.DiscoverySeed != "" {
+		parsed, err := url.Parse(l2.DiscoverySeed)
+		if err != nil || (parsed.Scheme != "https" && parsed.Scheme != "http") || parsed.Host == "" {
+			allErrs = append(allErrs, field.Invalid(fldPath.Child("discoverySeed"), l2.DiscoverySeed, "must be an https:// (or, for development, http://) URL with a host"))
+		}
+	}
+	if l2.Seed != "" {
+		host, port, err := net.SplitHostPort(l2.Seed)
+		if err != nil || host == "" || port == "" {
+			allErrs = append(allErrs, field.Invalid(fldPath.Child("seed"), l2.Seed, "must be host:port"))
+		}
+	}
+
+	// Trust is explicit whenever L2 is available: a CA bundle or the development mode.
+	allErrs = append(allErrs, validateL2TLS(&l2.TLS, l2.Enabled(), l2.Seed != "", fldPath.Child("tls"))...)
+
+	// Capacity and the allow-list are checked by value.
+	if capacity := l2.DefaultInputTPSCapacity; capacity != nil && (math.IsNaN(*capacity) || math.IsInf(*capacity, 0) || *capacity <= 0) {
+		allErrs = append(allErrs, field.Invalid(fldPath.Child("defaultInputTPSCapacity"), *capacity, "must be a positive, finite number of input tokens per second"))
+	}
+	seen := make(map[string]bool, len(l2.AllowedFeatures))
+	for i, feature := range l2.AllowedFeatures {
+		featurePath := fldPath.Child("allowedFeatures").Index(i)
+		if !slices.Contains(l2FeatureNames, feature) {
+			allErrs = append(allErrs, field.NotSupported(featurePath, feature, l2FeatureNames))
+		}
+		if seen[feature] {
+			allErrs = append(allErrs, field.Duplicate(featurePath, feature))
+		}
+		seen[feature] = true
+	}
+	if l2.WithdrawalTimeout.Duration < 0 {
+		allErrs = append(allErrs, field.Invalid(fldPath.Child("withdrawalTimeout"), l2.WithdrawalTimeout.String(), "must not be negative"))
+	}
+	if l2.StatusInterval.Duration <= 0 {
+		allErrs = append(allErrs, field.Invalid(fldPath.Child("statusInterval"), l2.StatusInterval.String(), "must be positive"))
+	}
+
+	return allErrs
+}
+
+// D-SEC-02 (SRD SEC-L2-02): exactly one of a CA bundle and the insecure
+// development mode when L2 is enabled, and a server name only for a
+// single-replica seed. tls and fldPath must not be nil.
+func validateL2TLS(tls *configv1alpha1.L2TLSConfiguration, enabled, singleSeed bool, fldPath *field.Path) field.ErrorList {
+	allErrs := field.ErrorList{}
+	if tls.CABundle != "" && tls.Insecure {
+		allErrs = append(allErrs, field.Forbidden(fldPath.Child("insecure"), "caBundle and insecure are mutually exclusive"))
+	}
+	if enabled && tls.CABundle == "" && !tls.Insecure {
+		allErrs = append(allErrs, field.Required(fldPath.Child("caBundle"), "L2 needs a CA bundle, or insecure for local development"))
+	}
+	if tls.CABundle != "" {
+		if block, _ := pem.Decode([]byte(tls.CABundle)); block == nil || block.Type != "CERTIFICATE" {
+			allErrs = append(allErrs, field.Invalid(fldPath.Child("caBundle"), "<PEM>", "must be a PEM bundle starting with a CERTIFICATE block"))
+		}
+	}
+	if tls.ServerName != "" && !singleSeed {
+		allErrs = append(allErrs, field.Forbidden(fldPath.Child("serverName"), "applies to seed only: listed replicas are dialed with the server name the list names"))
+	}
+	return allErrs
 }
 
 func validateServer(server *configv1alpha1.ServerConfiguration, fldPath *field.Path) field.ErrorList {

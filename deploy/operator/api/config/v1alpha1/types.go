@@ -93,6 +93,12 @@ type OperatorConfiguration struct {
 	// LPX scheduler integration and model-registry configuration.
 	// +required
 	LPX LPXConfiguration `json:"lpx"`
+
+	// L2 holds the platform settings of L2 pools declared with a
+	// DynamoGraphDeployment's spec.l2: discovery seed, trust, cluster ID,
+	// default capacity and the feature allow-list.
+	// +optional
+	L2 L2Configuration `json:"l2,omitempty"`
 }
 
 // ServerConfiguration holds server bind addresses and ports.

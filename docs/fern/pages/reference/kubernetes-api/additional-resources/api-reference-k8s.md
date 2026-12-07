@@ -673,6 +673,7 @@ _Appears in:_
 | `restart` _[Restart](#restart)_ | Restart specifies the restart policy for the graph deployment. |  | Optional: \{\} <br /> |
 | `topologyConstraint` _[SpecTopologyConstraint](#spectopologyconstraint)_ | TopologyConstraint is the deployment-level topology constraint.<br />When set, topologyProfile is required and names the ClusterTopology CR to use.<br />packDomain is optional here — it can be omitted when only services carry constraints.<br />Services without their own topologyConstraint inherit from this value. |  | Optional: \{\} <br /> |
 | `experimental` _[DynamoGraphDeploymentExperimentalSpec](#dynamographdeploymentexperimentalspec)_ | Experimental groups graph-level preview features whose API shape and<br />behavior may change in breaking ways between releases. |  | Optional: \{\} <br /> |
+| `l2` _[L2Spec](#l2spec)_ | L2 opts this graph in to L2 as one pool whose proxy is the graph's<br />frontend. The graph must have exactly one frontend service, and that<br />frontend must not set `DYN_L2_*` environment variables, `--l2-*`<br />arguments or a service account: the operator owns them. Shared with<br />v1beta1 and converted natively. See the v1beta1 field for details. |  | Optional: \{\} <br /> |
 
 
 #### DynamoGraphDeploymentStatus
@@ -2366,6 +2367,7 @@ _Appears in:_
 | `restart` _[Restart](#restart)_ | restart specifies the restart policy for the graph deployment. |  | Optional: \{\} <br /> |
 | `topologyConstraint` _[SpecTopologyConstraint](#spectopologyconstraint)_ | topologyConstraint is the deployment-level topology constraint. When<br />set, `spec.topologyConstraint.clusterTopologyName` names the ClusterTopology<br />CR to use. `spec.topologyConstraint.packDomain` is optional at this<br />level and can be omitted when only components carry constraints.<br />Components without their own `topologyConstraint` inherit from this value. |  | Optional: \{\} <br /> |
 | `experimental` _[DynamoGraphDeploymentExperimentalSpec](#dynamographdeploymentexperimentalspec)_ | experimental groups graph-level preview features whose API shape and<br />behavior may change in breaking ways between v1beta1 releases. |  | Optional: \{\} <br /> |
+| `l2` _[L2Spec](#l2spec)_ | l2 opts this graph in to L2 as one pool whose proxy is the graph's<br />frontend. The graph must have exactly one frontend component, and that<br />frontend must not set `DYN_L2_*` environment variables, `--l2-*`<br />arguments or a service account: the operator owns them. The operator<br />reports L2Accepted, L2Routable and L2Coverage conditions. Removing the<br />field withdraws the pool from L2 before the frontend's L2 wiring is<br />removed. |  | Optional: \{\} <br /> |
 
 
 #### v1beta1 DynamoGraphDeploymentStatus
@@ -2674,6 +2676,70 @@ _Appears in:_
 | `domain` _[TopologyDomain](#topologydomain)_ | domain is the logical name for the topology level to enforce<br />(e.g. "zone", "rack"). The router uses this to match workers that<br />share the same value for the label identified by `labelKey`. |  | Pattern: `^[a-z0-9]([a-z0-9-]*[a-z0-9])?$` <br />Required: \{\} <br /> |
 | `enforcement` _[KvTransferEnforcement](#kvtransferenforcement)_ | enforcement controls how the selected prefill worker's topology is<br />applied to decode routing. "required" only allows decode workers in the<br />same topology domain as the selected prefill worker. "preferred" keeps<br />all decode workers eligible, but biases selection toward workers in the<br />same topology domain. Defaults to "required". | required | Enum: [required preferred] <br />Optional: \{\} <br /> |
 | `preferredWeight` _float_ | preferredWeight is required and used only when enforcement is<br />"preferred". Higher values create a stronger same-domain routing<br />preference, but do not guarantee same-domain selection. The value is not<br />a probability; worker selection still depends on load and other routing<br />inputs. A value of 0 disables the topology preference; 1 is the strongest<br />supported preference. |  | Maximum: 1 <br />Minimum: 0 <br />Optional: \{\} <br /> |
+
+
+#### L2Feature
+
+_Underlying type:_ _string_
+
+L2Feature names an L2 optimization feature a pool may declare. The names are
+pool-link's wire names (`dynamo_pool_link::names::Feature`).
+
+_Validation:_
+- Enum: [kv_aware_selection token_input mid_stream_migration stateful_responses rendered_requests]
+
+_Appears in:_
+- [L2Spec](#l2spec)
+
+| Field | Description |
+| --- | --- |
+| `kv_aware_selection` | L2FeatureKVAwareSelection is KV-aware pool selection from the conversation key.<br /> |
+| `token_input` | L2FeatureTokenInput lets the pool accept token IDs instead of text.<br /> |
+| `mid_stream_migration` | L2FeatureMidStreamMigration lets a broken stream continue on another pool.<br /> |
+| `stateful_responses` | L2FeatureStatefulResponses means the pool keeps Responses API state.<br /> |
+| `rendered_requests` | L2FeatureRenderedRequests means requests are rendered once upstream.<br /> |
+
+
+#### L2SessionAffinitySpec
+
+
+
+L2SessionAffinitySpec tunes replica cache affinity for L2 requests: the
+frontend sets the session key from L2 as `x-dynamo-session-id` and its router
+prefers the worker that served the session while it has headroom.
+
+
+
+_Appears in:_
+- [L2Spec](#l2spec)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `enabled` _boolean_ | enabled turns session affinity on or off for the frontend. Defaults to true. |  | Optional: \{\} <br /> |
+| `ttlSeconds` _integer_ | ttlSeconds is the idle time after which a session's worker binding<br />expires. Defaults to 900. |  | Maximum: 86400 <br />Minimum: 1 <br />Optional: \{\} <br /> |
+
+
+#### L2Spec
+
+
+
+L2Spec opts a DynamoGraphDeployment in to L2 as one pool: the operator
+compiles it into the graph's single frontend, which then joins L2 as the
+pool's proxy (SDD 5, D-DEP-10). Every field is optional; an empty object
+declares the pool with the graph's served model and no optional features.
+
+
+
+_Appears in:_
+- [DynamoGraphDeploymentSpec](#dynamographdeploymentspec)
+- [DynamoGraphDeploymentSpec](#v1beta1-dynamographdeploymentspec)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `models` _string array_ | models lists the model names the pool announces to L2. Omission announces<br />the graph's served model: the distinct `--served-model-name`,<br />`--model-name`, `--model` or `--model-path` values of its worker<br />components, else their `modelRef.name`. Changing this list reaches the<br />running frontends through the declaration file without a restart. |  | MaxItems: 64 <br />items:MaxLength: 256 <br />items:MinLength: 1 <br />Optional: \{\} <br /> |
+| `features` _[L2Feature](#l2feature) array_ | features lists the optimization features the owner turns on. The pool<br />declares only those that are also supported by the Dynamo frontend and<br />allowed by the platform; any other requested feature is dropped and named<br />in the L2Accepted condition. Changing this list does not restart the<br />frontends. |  | Enum: [kv_aware_selection token_input mid_stream_migration stateful_responses rendered_requests] <br />MaxItems: 16 <br />Optional: \{\} <br /> |
+| `weight` _integer_ | weight is the pool's ramp weight in percent, 0 to 100, used by L2 to<br />shift traffic gradually to a new pool. Omission lets L2 use 100. Changing<br />it does not restart the frontends. |  | Maximum: 100 <br />Minimum: 0 <br />Optional: \{\} <br /> |
+| `sessionAffinity` _[L2SessionAffinitySpec](#l2sessionaffinityspec)_ | sessionAffinity tunes how the frontend keeps a session on one worker.<br />L2 frontends always use Dynamo's soft session affinity, never hard<br />pinning, so load can still move a session. Omission enables it with a<br />900 second idle TTL. Changing it rolls the frontend Pods only. |  | Optional: \{\} <br /> |
 
 
 #### LPXConfig
@@ -4426,6 +4492,52 @@ _Appears in:_
 
 
 
+#### L2Configuration
+
+
+
+L2Configuration holds the platform settings the operator compiles into the
+frontend of every DynamoGraphDeployment that sets spec.l2. L2 is available
+to graphs only when DiscoverySeed or Seed is set; otherwise spec.l2 is
+reported as not accepted.
+
+
+
+_Appears in:_
+- [OperatorConfiguration](#operatorconfiguration)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `discoverySeed` _string_ | DiscoverySeed is the `https://host[:port]` URL of the L2 environment's<br />Stargate replica list. L2 frontends receive it as DYN_L2_DISCOVERY_SEED<br />and dial every listed Stargate replica. Mutually exclusive with Seed. |  | Optional: \{\} <br /> |
+| `seed` _string_ | Seed is the `host:port` of a single Stargate replica (or its regional<br />ingress), dialed without the replica list. L2 frontends receive it as<br />DYN_L2_SEED. For tests and single-replica environments such as a local<br />k3d harness. Mutually exclusive with DiscoverySeed. |  | Optional: \{\} <br /> |
+| `tls` _[L2TLSConfiguration](#l2tlsconfiguration)_ | TLS configures how L2 frontends verify Stargate's certificate. |  | Optional: \{\} <br /> |
+| `clusterID` _string_ | ClusterID names this cluster in the pool ID the operator reports in<br />status (`<clusterID>/<namespace>/<dgd>-l2`). Stargate takes the cluster<br />from the token issuer, so this value is informational and should equal<br />the cluster ID of this cluster's issuer registry entry. |  | Optional: \{\} <br /> |
+| `defaultInputTPSCapacity` _float_ | DefaultInputTPSCapacity is each L2 frontend replica's prefill capacity in<br />input tokens per second, published to L2 as the replica's maximum input<br />rate (DYN_L2_INPUT_TPS_CAPACITY). Unset, L2 weighs the pool by its<br />measured rate. Must be positive. |  | Optional: \{\} <br /> |
+| `allowedFeatures` _string array_ | AllowedFeatures lists the L2 optimization features the platform allows<br />pools on this cluster to declare, by pool-link wire name (for example<br />`kv_aware_selection`). A pool declares a feature only when it is<br />supported by the Dynamo frontend, listed here and requested in the<br />graph's spec.l2.features. Empty allows none. |  | Optional: \{\} <br /> |
+| `withdrawalTimeout` _[Duration](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.28/#duration-v1-meta)_ | WithdrawalTimeout bounds how long the operator waits, after removing a<br />pool's declaration, for every frontend replica to report that it left<br />L2 before it releases the `l2.nvidia.com/pool` finalizer anyway. | 2m | Optional: \{\} <br /> |
+| `statusInterval` _[Duration](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.28/#duration-v1-meta)_ | StatusInterval is how often the operator re-reads the frontends' L2<br />membership metrics while a graph has spec.l2 or is being withdrawn. | 15s | Optional: \{\} <br /> |
+
+
+#### L2TLSConfiguration
+
+
+
+L2TLSConfiguration configures how L2 frontends verify Stargate's
+certificate. Exactly one of CABundle and Insecure must be set when L2 is
+available.
+
+
+
+_Appears in:_
+- [L2Configuration](#l2configuration)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `caBundle` _string_ | CABundle is the PEM bundle of the L2 private CA that signs Stargate's<br />certificates. The operator copies it into each pool's platform ConfigMap<br />and points the frontend at it (DYN_L2_TLS_CA_PATH). |  | Optional: \{\} <br /> |
+| `serverName` _string_ | ServerName is the TLS server name of the Seed replica<br />(DYN_L2_TLS_SERVER_NAME). Valid only with Seed: listed replicas are<br />dialed with the server name the replica list names. |  | Optional: \{\} <br /> |
+| `insecure` _boolean_ | Insecure skips verification of Stargate's certificate<br />(DYN_L2_TLS_INSECURE). For local development only; the pool token is<br />then presented to an unverified peer. |  | Optional: \{\} <br /> |
+
+
 #### LPXConfiguration
 
 
@@ -4631,6 +4743,7 @@ OperatorConfiguration is the Schema for the operator configuration.
 | `logging` _[LoggingConfiguration](#loggingconfiguration)_ | Logging configuration |  | Required: \{\} <br /> |
 | `security` _[SecurityConfiguration](#securityconfiguration)_ | HTTP/2 and TLS settings |  | Required: \{\} <br /> |
 | `lpx` _[LPXConfiguration](#lpxconfiguration)_ | LPX scheduler integration and model-registry configuration. |  | Required: \{\} <br /> |
+| `l2` _[L2Configuration](#l2configuration)_ | L2 holds the platform settings of L2 pools declared with a<br />DynamoGraphDeployment's spec.l2: discovery seed, trust, cluster ID,<br />default capacity and the feature allow-list. |  | Optional: \{\} <br /> |
 
 
 #### OrchestratorConfiguration

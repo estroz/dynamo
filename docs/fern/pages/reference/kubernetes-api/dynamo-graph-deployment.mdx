@@ -268,6 +268,37 @@ Both fields retain their native hub/spoke conversion mapping. Converting between
   </Indent>
 </Indent>
 
+<ParamField path="l2" type="L2Spec">
+  Opts the graph in to L2 as one pool whose proxy is the graph's frontend. The operator compiles the field into the frontend for every workload provider: it creates the ServiceAccount `<dgd>-l2` (the pool identity) with a projected token for audience `stargate`, the ConfigMap `<dgd>-l2` whose only key `pool.json` is the pool declaration, and the ConfigMap `<dgd>-l2-platform` with the cluster's L2 settings, and it adds the `l2.nvidia.com/pool` finalizer. The routing key comes from the namespace label `l2.nvidia.com/routing-key`; without it the pool is not declared and `L2Accepted` is `False` with reason `NoRoutingKey`. L2 must be configured in the operator configuration (`l2.discoverySeed` or `l2.seed`).
+
+  Admission requires exactly one frontend component and refuses, on that frontend, `DYN_L2_*` environment variables (also in `spec.env`), `--l2-*` arguments, and `serviceAccountName`: the operator owns them. Changing `models`, `features` or `weight` rewrites `pool.json` only and restarts no Pod. Removing the field, or deleting the DGD, first removes `pool.json` so the frontends withdraw the pool, then releases the finalizer once no frontend reports Stargate membership or the operator's `l2.withdrawalTimeout` (default 2 minutes) expires.
+</ParamField>
+
+<Indent>
+  <ParamField path="models" type="[]string">
+    Model names the pool announces. Omit to announce the graph's served model: the distinct `--served-model-name`, `--model-name`, `--model` or `--model-path` values of its worker components, else their `modelRef.name`. At most 64 names.
+  </ParamField>
+  <ParamField path="features" type="[]L2Feature">
+    Optimization features to turn on. The pool declares a feature only if the Dynamo frontend supports it (today `kv_aware_selection` and `token_input`) and the operator's `l2.allowedFeatures` allows it; `L2Accepted` names every dropped feature.
+
+    <span className="enum-values"><span className="enum-label">Allowed values:</span> <Badge intent="note" minimal>kv_aware_selection</Badge> <Badge intent="note" minimal>token_input</Badge> <Badge intent="note" minimal>mid_stream_migration</Badge> <Badge intent="note" minimal>stateful_responses</Badge> <Badge intent="note" minimal>rendered_requests</Badge></span>
+  </ParamField>
+  <ParamField path="weight" type="integer">
+    Ramp weight in percent, `0` to `100`. Omit to let L2 use `100`.
+  </ParamField>
+  <ParamField path="sessionAffinity" type="L2SessionAffinitySpec">
+    Session affinity of the frontend's router. L2 frontends always run Dynamo session affinity in soft mode. Changing it rolls the frontend Pods only.
+  </ParamField>
+  <Indent>
+    <ParamField path="enabled" type="boolean" default="true">
+      Turns session affinity on or off.
+    </ParamField>
+    <ParamField path="ttlSeconds" type="integer" default="900">
+      Idle time after which a session's worker binding expires. Minimum `1`, maximum `86400`.
+    </ParamField>
+  </Indent>
+</Indent>
+
 ## Status
 
 The operator maintains observed state under `status`.
@@ -277,7 +308,7 @@ The operator maintains observed state under `status`.
 </ParamField>
 
 <ParamField path="status.conditions" type="[]metav1.Condition">
-  Latest observed conditions, merged by type. Includes `Available` and `DynamoComponentReady`.
+  Latest observed conditions, merged by type. Includes `Available` and `DynamoComponentReady`. A graph with `spec.l2`, or one withdrawing its pool, also reports `L2Accepted` (the declaration is valid and rendered), `L2Routable` (at least one frontend replica is a member of a Stargate replica) and `L2Coverage` (some frontend replica is a member of every Stargate replica it knows), read every `l2.statusInterval` (default 15 seconds) from the frontends' `dynamo_frontend_l2_stargate_replicas` metric.
 
   <a href="https://pkg.go.dev/k8s.io/apimachinery/pkg/apis/meta/v1#Condition" target="_blank">metav1.Condition</a>
 </ParamField>

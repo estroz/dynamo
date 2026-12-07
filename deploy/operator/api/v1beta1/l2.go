@@ -1,0 +1,138 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+package v1beta1
+
+// L2 pool declaration on a DynamoGraphDeployment (SDD 5, D-DEP-08, D-DEP-10,
+// D-DEP-12; SRD MDL-11, MDL-12, MDL-15). The owner writes only the tuning
+// below; the operator supplies identity, token, discovery seed, CA, routing
+// key, supported features, desired state, generation and component versions.
+//
+// Conversion: v1alpha1 embeds these types unchanged (as it does RetuneSpec),
+// so spec.l2 converts natively in both directions with no preservation payload.
+
+// D-DEP-08 (SRD MDL-11, MDL-12, UC-2, UC-4): the owner-tunable fields only:
+// models, features, weight and sessionAffinity. Nothing here names identity,
+// credentials, the routing key, discovery, TLS or versions.
+
+// L2Feature names an L2 optimization feature a pool may declare. The names are
+// pool-link's wire names (`dynamo_pool_link::names::Feature`).
+// +kubebuilder:validation:Enum=kv_aware_selection;token_input;mid_stream_migration;stateful_responses;rendered_requests
+type L2Feature string
+
+const (
+	// L2FeatureKVAwareSelection is KV-aware pool selection from the conversation key.
+	L2FeatureKVAwareSelection L2Feature = "kv_aware_selection"
+	// L2FeatureTokenInput lets the pool accept token IDs instead of text.
+	L2FeatureTokenInput L2Feature = "token_input"
+	// L2FeatureMidStreamMigration lets a broken stream continue on another pool.
+	L2FeatureMidStreamMigration L2Feature = "mid_stream_migration"
+	// L2FeatureStatefulResponses means the pool keeps Responses API state.
+	L2FeatureStatefulResponses L2Feature = "stateful_responses"
+	// L2FeatureRenderedRequests means requests are rendered once upstream.
+	L2FeatureRenderedRequests L2Feature = "rendered_requests"
+)
+
+// L2Spec opts a DynamoGraphDeployment in to L2 as one pool: the operator
+// compiles it into the graph's single frontend, which then joins L2 as the
+// pool's proxy (SDD 5, D-DEP-10). Every field is optional; an empty object
+// declares the pool with the graph's served model and no optional features.
+type L2Spec struct {
+	// models lists the model names the pool announces to L2. Omission announces
+	// the graph's served model: the distinct `--served-model-name`,
+	// `--model-name`, `--model` or `--model-path` values of its worker
+	// components, else their `modelRef.name`. Changing this list reaches the
+	// running frontends through the declaration file without a restart.
+	// +optional
+	// +listType=set
+	// +kubebuilder:validation:MaxItems=64
+	// +kubebuilder:validation:items:MinLength=1
+	// +kubebuilder:validation:items:MaxLength=256
+	Models []string `json:"models,omitempty"`
+
+	// features lists the optimization features the owner turns on. The pool
+	// declares only those that are also supported by the Dynamo frontend and
+	// allowed by the platform; any other requested feature is dropped and named
+	// in the L2Accepted condition. Changing this list does not restart the
+	// frontends.
+	// +optional
+	// +listType=set
+	// +kubebuilder:validation:MaxItems=16
+	Features []L2Feature `json:"features,omitempty"`
+
+	// weight is the pool's ramp weight in percent, 0 to 100, used by L2 to
+	// shift traffic gradually to a new pool. Omission lets L2 use 100. Changing
+	// it does not restart the frontends.
+	// +optional
+	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:Maximum=100
+	Weight *int32 `json:"weight,omitempty"`
+
+	// sessionAffinity tunes how the frontend keeps a session on one worker.
+	// L2 frontends always use Dynamo's soft session affinity, never hard
+	// pinning, so load can still move a session. Omission enables it with a
+	// 900 second idle TTL. Changing it rolls the frontend Pods only.
+	// +optional
+	SessionAffinity *L2SessionAffinitySpec `json:"sessionAffinity,omitempty"`
+}
+
+// L2SessionAffinitySpec tunes replica cache affinity for L2 requests: the
+// frontend sets the session key from L2 as `x-dynamo-session-id` and its router
+// prefers the worker that served the session while it has headroom.
+type L2SessionAffinitySpec struct {
+	// enabled turns session affinity on or off for the frontend. Defaults to true.
+	// +optional
+	Enabled *bool `json:"enabled,omitempty"`
+
+	// ttlSeconds is the idle time after which a session's worker binding
+	// expires. Defaults to 900.
+	// +optional
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=86400
+	TTLSeconds *int32 `json:"ttlSeconds,omitempty"`
+}
+
+// D-DEP-12 (SRD MDL-15, MDL-02, OBS-11): the three conditions on the owner's
+// resource and their reasons.
+
+// DGD status condition types reported for spec.l2. They are present only while
+// spec.l2 is set or the pool is being withdrawn.
+const (
+	// DGDConditionL2Accepted is True when spec.l2 is valid and its declaration
+	// is rendered for the frontend.
+	DGDConditionL2Accepted = "L2Accepted"
+	// DGDConditionL2Routable is True when at least one frontend replica is a
+	// member of at least one Stargate replica.
+	DGDConditionL2Routable = "L2Routable"
+	// DGDConditionL2Coverage is True when some frontend replica is a member of
+	// every Stargate replica it knows of.
+	DGDConditionL2Coverage = "L2Coverage"
+)
+
+// Reasons of the L2 status conditions.
+const (
+	// DGDL2ReasonAccepted: the declaration is valid and rendered.
+	DGDL2ReasonAccepted = "Accepted"
+	// DGDL2ReasonNotConfigured: the operator has no L2 discovery seed configured.
+	DGDL2ReasonNotConfigured = "NotConfigured"
+	// DGDL2ReasonNoRoutingKey: the namespace has no `l2.nvidia.com/routing-key` label.
+	DGDL2ReasonNoRoutingKey = "NoRoutingKey"
+	// DGDL2ReasonNoModels: spec.l2.models is empty and no served model is found.
+	DGDL2ReasonNoModels = "NoModels"
+	// DGDL2ReasonInvalid: the declaration breaks a rule (for example the frontend count).
+	DGDL2ReasonInvalid = "InvalidDeclaration"
+	// DGDL2ReasonWithdrawing: the declaration was removed; waiting for the frontends to withdraw.
+	DGDL2ReasonWithdrawing = "Withdrawing"
+	// DGDL2ReasonMember: at least one frontend replica is a member of a Stargate replica.
+	DGDL2ReasonMember = "Member"
+	// DGDL2ReasonNotMember: frontend replicas report no Stargate membership.
+	DGDL2ReasonNotMember = "NotMember"
+	// DGDL2ReasonNoReplicas: no running frontend replica could be observed.
+	DGDL2ReasonNoReplicas = "NoReplicas"
+	// DGDL2ReasonMetricsUnavailable: no running frontend replica exposed its L2 metrics.
+	DGDL2ReasonMetricsUnavailable = "MetricsUnavailable"
+	// DGDL2ReasonFullCoverage: one frontend replica is a member of every Stargate replica it knows.
+	DGDL2ReasonFullCoverage = "FullCoverage"
+	// DGDL2ReasonPartialCoverage: no frontend replica is a member of every Stargate replica.
+	DGDL2ReasonPartialCoverage = "PartialCoverage"
+)

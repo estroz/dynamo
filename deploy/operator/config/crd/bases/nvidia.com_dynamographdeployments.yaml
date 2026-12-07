@@ -300,6 +300,78 @@ spec:
                         - message: preferredWeight may only be set when enforcement is preferred
                           rule: '!has(self.preferredWeight) || (has(self.enforcement) && self.enforcement == ''preferred'')'
                   type: object
+                l2:
+                  description: |-
+                    L2 opts this graph in to L2 as one pool whose proxy is the graph's
+                    frontend. The graph must have exactly one frontend service, and that
+                    frontend must not set `DYN_L2_*` environment variables, `--l2-*`
+                    arguments or a service account: the operator owns them. Shared with
+                    v1beta1 and converted natively. See the v1beta1 field for details.
+                  properties:
+                    features:
+                      description: |-
+                        features lists the optimization features the owner turns on. The pool
+                        declares only those that are also supported by the Dynamo frontend and
+                        allowed by the platform; any other requested feature is dropped and named
+                        in the L2Accepted condition. Changing this list does not restart the
+                        frontends.
+                      items:
+                        description: |-
+                          L2Feature names an L2 optimization feature a pool may declare. The names are
+                          pool-link's wire names (`dynamo_pool_link::names::Feature`).
+                        enum:
+                          - kv_aware_selection
+                          - token_input
+                          - mid_stream_migration
+                          - stateful_responses
+                          - rendered_requests
+                        type: string
+                      maxItems: 16
+                      type: array
+                      x-kubernetes-list-type: set
+                    models:
+                      description: |-
+                        models lists the model names the pool announces to L2. Omission announces
+                        the graph's served model: the distinct `--served-model-name`,
+                        `--model-name`, `--model` or `--model-path` values of its worker
+                        components, else their `modelRef.name`. Changing this list reaches the
+                        running frontends through the declaration file without a restart.
+                      items:
+                        maxLength: 256
+                        minLength: 1
+                        type: string
+                      maxItems: 64
+                      type: array
+                      x-kubernetes-list-type: set
+                    sessionAffinity:
+                      description: |-
+                        sessionAffinity tunes how the frontend keeps a session on one worker.
+                        L2 frontends always use Dynamo's soft session affinity, never hard
+                        pinning, so load can still move a session. Omission enables it with a
+                        900 second idle TTL. Changing it rolls the frontend Pods only.
+                      properties:
+                        enabled:
+                          description: enabled turns session affinity on or off for the frontend. Defaults to true.
+                          type: boolean
+                        ttlSeconds:
+                          description: |-
+                            ttlSeconds is the idle time after which a session's worker binding
+                            expires. Defaults to 900.
+                          format: int32
+                          maximum: 86400
+                          minimum: 1
+                          type: integer
+                      type: object
+                    weight:
+                      description: |-
+                        weight is the pool's ramp weight in percent, 0 to 100, used by L2 to
+                        shift traffic gradually to a new pool. Omission lets L2 use 100. Changing
+                        it does not restart the frontends.
+                      format: int32
+                      maximum: 100
+                      minimum: 0
+                      type: integer
+                  type: object
                 labels:
                   additionalProperties:
                     type: string
@@ -39663,6 +39735,80 @@ spec:
                           rule: '!has(self.enforcement) || self.enforcement != ''preferred'' || has(self.preferredWeight)'
                         - message: preferredWeight may only be set when enforcement is preferred
                           rule: '!has(self.preferredWeight) || (has(self.enforcement) && self.enforcement == ''preferred'')'
+                  type: object
+                l2:
+                  description: |-
+                    l2 opts this graph in to L2 as one pool whose proxy is the graph's
+                    frontend. The graph must have exactly one frontend component, and that
+                    frontend must not set `DYN_L2_*` environment variables, `--l2-*`
+                    arguments or a service account: the operator owns them. The operator
+                    reports L2Accepted, L2Routable and L2Coverage conditions. Removing the
+                    field withdraws the pool from L2 before the frontend's L2 wiring is
+                    removed.
+                  properties:
+                    features:
+                      description: |-
+                        features lists the optimization features the owner turns on. The pool
+                        declares only those that are also supported by the Dynamo frontend and
+                        allowed by the platform; any other requested feature is dropped and named
+                        in the L2Accepted condition. Changing this list does not restart the
+                        frontends.
+                      items:
+                        description: |-
+                          L2Feature names an L2 optimization feature a pool may declare. The names are
+                          pool-link's wire names (`dynamo_pool_link::names::Feature`).
+                        enum:
+                          - kv_aware_selection
+                          - token_input
+                          - mid_stream_migration
+                          - stateful_responses
+                          - rendered_requests
+                        type: string
+                      maxItems: 16
+                      type: array
+                      x-kubernetes-list-type: set
+                    models:
+                      description: |-
+                        models lists the model names the pool announces to L2. Omission announces
+                        the graph's served model: the distinct `--served-model-name`,
+                        `--model-name`, `--model` or `--model-path` values of its worker
+                        components, else their `modelRef.name`. Changing this list reaches the
+                        running frontends through the declaration file without a restart.
+                      items:
+                        maxLength: 256
+                        minLength: 1
+                        type: string
+                      maxItems: 64
+                      type: array
+                      x-kubernetes-list-type: set
+                    sessionAffinity:
+                      description: |-
+                        sessionAffinity tunes how the frontend keeps a session on one worker.
+                        L2 frontends always use Dynamo's soft session affinity, never hard
+                        pinning, so load can still move a session. Omission enables it with a
+                        900 second idle TTL. Changing it rolls the frontend Pods only.
+                      properties:
+                        enabled:
+                          description: enabled turns session affinity on or off for the frontend. Defaults to true.
+                          type: boolean
+                        ttlSeconds:
+                          description: |-
+                            ttlSeconds is the idle time after which a session's worker binding
+                            expires. Defaults to 900.
+                          format: int32
+                          maximum: 86400
+                          minimum: 1
+                          type: integer
+                      type: object
+                    weight:
+                      description: |-
+                        weight is the pool's ramp weight in percent, 0 to 100, used by L2 to
+                        shift traffic gradually to a new pool. Omission lets L2 use 100. Changing
+                        it does not restart the frontends.
+                      format: int32
+                      maximum: 100
+                      minimum: 0
+                      type: integer
                   type: object
                 labels:
                   additionalProperties:

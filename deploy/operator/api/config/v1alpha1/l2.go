@@ -1,0 +1,100 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+package v1alpha1
+
+import metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
+// D-DEP-10 (SRD MDL-01, MDL-13, PSA-08), D-DEP-16 (SRD BKD-05, BKD-07): the
+// platform side of Dynamo L2 pools (SDD 5). Everything a DGD's spec.l2 must
+// not name (SRD MDL-12) and that is the same for every pool on this cluster:
+// the discovery seed, trust, cluster ID, default capacity and the feature
+// allow-list. One per L2 environment, never per pool (SRD DSC-02).
+
+// L2Configuration holds the platform settings the operator compiles into the
+// frontend of every DynamoGraphDeployment that sets spec.l2. L2 is available
+// to graphs only when DiscoverySeed or Seed is set; otherwise spec.l2 is
+// reported as not accepted.
+type L2Configuration struct {
+	// DiscoverySeed is the `https://host[:port]` URL of the L2 environment's
+	// Stargate replica list. L2 frontends receive it as DYN_L2_DISCOVERY_SEED
+	// and dial every listed Stargate replica. Mutually exclusive with Seed.
+	// +optional
+	DiscoverySeed string `json:"discoverySeed,omitempty"`
+
+	// Seed is the `host:port` of a single Stargate replica (or its regional
+	// ingress), dialed without the replica list. L2 frontends receive it as
+	// DYN_L2_SEED. For tests and single-replica environments such as a local
+	// k3d harness. Mutually exclusive with DiscoverySeed.
+	// +optional
+	Seed string `json:"seed,omitempty"`
+
+	// TLS configures how L2 frontends verify Stargate's certificate.
+	// +optional
+	TLS L2TLSConfiguration `json:"tls,omitempty"`
+
+	// ClusterID names this cluster in the pool ID the operator reports in
+	// status (`<clusterID>/<namespace>/<dgd>-l2`). Stargate takes the cluster
+	// from the token issuer, so this value is informational and should equal
+	// the cluster ID of this cluster's issuer registry entry.
+	// +optional
+	ClusterID string `json:"clusterID,omitempty"`
+
+	// DefaultInputTPSCapacity is each L2 frontend replica's prefill capacity in
+	// input tokens per second, published to L2 as the replica's maximum input
+	// rate (DYN_L2_INPUT_TPS_CAPACITY). Unset, L2 weighs the pool by its
+	// measured rate. Must be positive.
+	// +optional
+	DefaultInputTPSCapacity *float64 `json:"defaultInputTPSCapacity,omitempty"`
+
+	// AllowedFeatures lists the L2 optimization features the platform allows
+	// pools on this cluster to declare, by pool-link wire name (for example
+	// `kv_aware_selection`). A pool declares a feature only when it is
+	// supported by the Dynamo frontend, listed here and requested in the
+	// graph's spec.l2.features. Empty allows none.
+	// +optional
+	// +listType=set
+	AllowedFeatures []string `json:"allowedFeatures,omitempty"`
+
+	// WithdrawalTimeout bounds how long the operator waits, after removing a
+	// pool's declaration, for every frontend replica to report that it left
+	// L2 before it releases the `l2.nvidia.com/pool` finalizer anyway.
+	// +kubebuilder:default="2m"
+	// +optional
+	WithdrawalTimeout metav1.Duration `json:"withdrawalTimeout,omitempty"`
+
+	// StatusInterval is how often the operator re-reads the frontends' L2
+	// membership metrics while a graph has spec.l2 or is being withdrawn.
+	// +kubebuilder:default="15s"
+	// +optional
+	StatusInterval metav1.Duration `json:"statusInterval,omitempty"`
+}
+
+// L2TLSConfiguration configures how L2 frontends verify Stargate's
+// certificate. Exactly one of CABundle and Insecure must be set when L2 is
+// available.
+type L2TLSConfiguration struct {
+	// CABundle is the PEM bundle of the L2 private CA that signs Stargate's
+	// certificates. The operator copies it into each pool's platform ConfigMap
+	// and points the frontend at it (DYN_L2_TLS_CA_PATH).
+	// +optional
+	CABundle string `json:"caBundle,omitempty"`
+
+	// ServerName is the TLS server name of the Seed replica
+	// (DYN_L2_TLS_SERVER_NAME). Valid only with Seed: listed replicas are
+	// dialed with the server name the replica list names.
+	// +optional
+	ServerName string `json:"serverName,omitempty"`
+
+	// Insecure skips verification of Stargate's certificate
+	// (DYN_L2_TLS_INSECURE). For local development only; the pool token is
+	// then presented to an unverified peer.
+	// +optional
+	Insecure bool `json:"insecure,omitempty"`
+}
+
+// Enabled reports whether L2 is available to graphs: a discovery seed or a
+// single-replica seed is configured.
+func (c *L2Configuration) Enabled() bool {
+	return c.DiscoverySeed != "" || c.Seed != ""
+}
