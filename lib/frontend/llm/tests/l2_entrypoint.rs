@@ -247,7 +247,8 @@ async fn without_explicit_settings_the_environment_is_read() {
 }
 
 // D-PXY-13 (SRD PXY-12, PRC-03): an invalid L2 configuration fails startup before anything is
-// built or bound.
+// built or bound; an invalid declaration file is one (a missing one is not: the frontend then
+// starts withdrawn, see l2_tunnel).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial]
 async fn invalid_l2_configuration_fails_startup() {
@@ -255,7 +256,9 @@ async fn invalid_l2_configuration_fails_startup() {
     let files = l2_files(&stargate);
     let drt = runtime().await;
     let mut broken = settings(&stargate, &files);
-    broken.pool_config = Some(files.pool.with_file_name("missing.json"));
+    let invalid = files.pool.with_file_name("invalid.json");
+    std::fs::write(&invalid, "{").unwrap();
+    broken.pool_config = Some(invalid);
     let error = within(
         HttpFrontend::default()
             .l2_settings(broken)
@@ -264,7 +267,7 @@ async fn invalid_l2_configuration_fails_startup() {
     .await
     .unwrap_err()
     .to_string();
-    assert!(error.contains("missing.json"), "{error}");
+    assert!(error.contains("invalid.json"), "{error}");
     drt.shutdown();
 }
 

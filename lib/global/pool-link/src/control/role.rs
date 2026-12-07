@@ -9,7 +9,7 @@ use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
 use tokio::sync::watch;
@@ -18,6 +18,7 @@ use crate::auth::TokenProvider;
 use crate::client::{ConnectedStargates, ControlContext, ControlStreamHook};
 use crate::control::session::run_session;
 use crate::control::{PoolDeclaration, RelayError};
+use crate::names::BackendKind;
 use crate::state::PoolShare;
 
 // D-PRL-05 (SRD PRL-07, PRL-09): the proxy's own accounting is the load every kind reports.
@@ -142,7 +143,8 @@ pub enum RolePhase {
     /// that Stargate replica holds its tombstone): the role then withdraws at the tombstone's
     /// generation and sends `withdraw` at it on its other streams, so Stargate replicas without
     /// the tombstone (restarted or new ones) get it too. The embedder handles both alike: it
-    /// closes its tunnels.
+    /// closes its tunnels. A role built without a declaration
+    /// ([`RelayRole::builder_undeclared`]) also starts here, until its first declaration.
     Withdrawn {
         /// The reason sent in `withdraw`, or Stargate's refusal (`pool withdrawn at generation
         /// N`, or `pool withdrawn without a generation after this replica started`).
@@ -150,7 +152,9 @@ pub enum RolePhase {
         /// Generation of the withdrawn declaration (D-PRL-02): the one sent in `withdraw`, or
         /// the tombstone's from Stargate's refusal (the refused `poolHello`'s when the refusal
         /// names none). `None` when it had none: then a declaration with any generation rejoins,
-        /// and without one only a restart ends the withdrawal.
+        /// and without one only a restart ends the withdrawal. Also `None` for a role built
+        /// without a declaration ([`RelayRole::builder_undeclared`], reason [`NO_DECLARATION`]),
+        /// which any valid declaration ends.
         generation: Option<u64>,
     },
 }
@@ -183,6 +187,18 @@ pub enum MemberState {
     /// Stargate stopped answering control frames for longer than the liveness bound; the
     /// tunnel was drained and is redialed with backoff.
     Unresponsive,
+}
+
+impl MemberState {
+    // D-DEP-12 (SRD MDL-15, MDL-02, OBS-11): the refusal as a bounded code, for status labels.
+    /// For [`Self::NotMember`], its reason as one of [`crate::control::REFUSAL_CODES`]
+    /// ([`crate::control::refusal_code`]); `None` for every other state.
+    pub fn refusal_code(&self) -> Option<&'static str> {
+        match self {
+            Self::NotMember { reason } => Some(crate::control::refusal_code(reason)),
+            Self::Joining | Self::Member | Self::Unresponsive => None,
+        }
+    }
 }
 
 /// What one control stream has confirmed, for the lifecycle calls that wait on every stream.
@@ -278,6 +294,13 @@ pub(crate) struct Shared {
     /// lock: a withdrawn role that rejoins returns to [`RolePhase::ReplicaDraining`], not to
     /// serving, when this replica was draining.
     replica_draining: AtomicBool,
+    /// The role was built without a declaration ([`RelayRole::builder_undeclared`]) and none was
+    /// applied yet: any valid declaration ends that withdrawal. Written only under the `phase`
+    /// lock, so a reader holding a borrow of `phase` sees the value that goes with it.
+    undeclared: AtomicBool,
+    /// Why the role is withdrawn ([`WithdrawalCause`] as `u8`), meaningful only while the phase is
+    /// `Withdrawn`. Written only under the `phase` lock, with the phase it explains.
+    withdrawal_cause: AtomicU8,
     pub(crate) sessions: watch::Sender<BTreeMap<u64, SessionReport>>,
     /// Member state per Stargate ID, with the session that set it last.
     pub(crate) status: watch::Sender<BTreeMap<String, (u64, MemberState)>>,
@@ -311,6 +334,8 @@ impl Shared {
             if is_higher_generation(self.declaration.borrow().generation, generation) {
                 return false;
             }
+            self.withdrawal_cause
+                .store(WithdrawalCause::Refused as u8, Ordering::Relaxed);
             *phase = RolePhase::Withdrawn {
                 reason: reason.to_owned(),
                 generation,
@@ -421,6 +446,8 @@ impl fmt::Debug for RelayRole {
 /// Builds a [`RelayRole`].
 pub struct RelayRoleBuilder {
     declaration: PoolDeclaration,
+    /// Built by [`RelayRole::builder_undeclared`]: `declaration` is the empty placeholder.
+    undeclared: bool,
     load: Arc<dyn LoadSource>,
     connected: ConnectedStargates,
     token: Option<TokenProvider>,
@@ -459,10 +486,23 @@ impl RelayRoleBuilder {
         self
     }
 
-    /// The role, after checking the declaration ([`PoolDeclaration::validate`]) and the timing.
+    /// The role, after checking the declaration ([`PoolDeclaration::validate`]; not for
+    /// [`RelayRole::builder_undeclared`]) and the timing.
     pub fn build(self) -> Result<RelayRole, RelayError> {
-        self.declaration.validate()?;
+        if !self.undeclared {
+            self.declaration.validate()?;
+        }
         self.timing.validate()?;
+        // D-PRL-02 (SRD PRL-02, DSC-07), D-PRL-06 (SRD DSC-11): without a declaration there is
+        // nothing to announce: the role starts withdrawn.
+        let phase = if self.undeclared {
+            RolePhase::Withdrawn {
+                reason: NO_DECLARATION.to_owned(),
+                generation: None,
+            }
+        } else {
+            RolePhase::Serving
+        };
         Ok(RelayRole {
             shared: Arc::new(Shared {
                 timing: self.timing,
@@ -473,8 +513,10 @@ impl RelayRoleBuilder {
                 connected: self.connected,
                 clock: self.clock,
                 revision: AtomicU64::new(0),
-                phase: watch::Sender::new(RolePhase::Serving),
+                phase: watch::Sender::new(phase),
                 replica_draining: AtomicBool::new(false),
+                undeclared: AtomicBool::new(self.undeclared),
+                withdrawal_cause: AtomicU8::new(WithdrawalCause::Undeclared as u8),
                 sessions: watch::Sender::new(BTreeMap::new()),
                 status: watch::Sender::new(BTreeMap::new()),
                 next_session: AtomicU64::new(0),
@@ -495,11 +537,38 @@ impl RelayRole {
     ) -> RelayRoleBuilder {
         RelayRoleBuilder {
             declaration,
+            undeclared: false,
             load,
             connected,
             token: None,
             timing: RelayTiming::default(),
             clock: Arc::new(SystemClock),
+        }
+    }
+
+    // D-PRL-02 (SRD PRL-02, DSC-07), D-PRL-06 (SRD DSC-11): a proxy whose declaration file does
+    // not exist yet.
+    /// A builder for the role of a replica of a `backend_kind` pool whose declaration does not
+    /// exist yet (for example a declaration file not mounted yet). The role starts
+    /// [`RolePhase::Withdrawn`] with the reason [`NO_DECLARATION`] and no generation, and
+    /// announces nothing; [`Self::declaration`] is an empty placeholder (no model). The first
+    /// valid declaration passed to [`Self::set_declaration`] ends that withdrawal whatever its
+    /// generation, with or without one ([`Self::would_rejoin`] answers so): the replica never
+    /// announced, so no withdrawal of its own stands in the way (Stargate's fence still applies,
+    /// and a `pool withdrawn` refusal then withdraws the role as usual). The embedder handles
+    /// the start as after a withdrawal: no tunnels until the role leaves `Withdrawn`.
+    pub fn builder_undeclared(
+        backend_kind: BackendKind,
+        load: Arc<dyn LoadSource>,
+        connected: ConnectedStargates,
+    ) -> RelayRoleBuilder {
+        RelayRoleBuilder {
+            undeclared: true,
+            ..Self::builder(
+                PoolDeclaration::new(backend_kind, Vec::<String>::new()),
+                load,
+                connected,
+            )
         }
     }
 
@@ -529,7 +598,9 @@ impl RelayRole {
     /// reported draining before) and every open control stream announces the pool again with a
     /// full `poolHello` and full state. A declaration with an equal or lower generation, or
     /// without one, leaves the role withdrawn (Stargate would refuse such an announcement anyway:
-    /// it holds a tombstone for the withdrawn generation, or fences by incarnation).
+    /// it holds a tombstone for the withdrawn generation, or fences by incarnation). A role built
+    /// without a declaration ([`Self::builder_undeclared`]) is joined by its first valid
+    /// declaration, whatever its generation: it never announced, so it withdrew nothing.
     ///
     /// What the embedder does on a rejoin: if it closed its tunnels after the withdraw (as
     /// [`Self::withdraw`] advises), it dials them again (a new `TunnelSet::run` or replica
@@ -556,7 +627,10 @@ impl RelayRole {
             RolePhase::Withdrawn {
                 generation: withdrawn,
                 ..
-            } if is_higher_generation(generation, *withdrawn) => {
+            } if self.shared.undeclared.load(Ordering::Relaxed)
+                || is_higher_generation(generation, *withdrawn) =>
+            {
+                self.shared.undeclared.store(false, Ordering::Relaxed);
                 *phase = if self.shared.replica_draining.load(Ordering::Relaxed) {
                     RolePhase::ReplicaDraining
                 } else {
@@ -597,7 +671,8 @@ impl RelayRole {
     /// While the role is withdrawn, the generation of the withdrawn declaration: a declaration
     /// with a higher one rejoins ([`Self::set_declaration`]). `None` when the role is not
     /// withdrawn, or withdrew a declaration without a generation (then a declaration with any
-    /// generation rejoins; without one, only a restart ends the withdrawal).
+    /// generation rejoins; without one, only a restart ends the withdrawal), or has had no
+    /// declaration yet ([`Self::builder_undeclared`]: any declaration joins).
     pub fn withdrawn_generation(&self) -> Option<u64> {
         match &*self.shared.phase.borrow() {
             RolePhase::Withdrawn { generation, .. } => *generation,
@@ -605,11 +680,34 @@ impl RelayRole {
         }
     }
 
+    // D-PRL-02 (SRD PRL-02, DSC-07), D-DEP-12 (SRD MDL-15, OBS-11): the withdrawal, for status.
+    /// While the role is [`RolePhase::Withdrawn`]: why, and at which generation, read together.
+    /// `None` when the role is not withdrawn. For an embedder's status and metrics: an operator
+    /// tells from it when every replica has seen a deletion, and which replicas withdrew because
+    /// a Stargate replica refused them.
+    pub fn withdrawal(&self) -> Option<Withdrawal> {
+        let phase = self.shared.phase.borrow();
+        let RolePhase::Withdrawn { generation, .. } = &*phase else {
+            return None;
+        };
+        let cause = match self.shared.withdrawal_cause.load(Ordering::Relaxed) {
+            cause if cause == WithdrawalCause::Deleted as u8 => WithdrawalCause::Deleted,
+            cause if cause == WithdrawalCause::Refused as u8 => WithdrawalCause::Refused,
+            _ => WithdrawalCause::Undeclared,
+        };
+        Some(Withdrawal {
+            cause,
+            generation: *generation,
+        })
+    }
+
     // D-PRL-02 (SRD PRL-02, DSC-07): the rejoin rule, for embedders that decide before applying.
     /// Whether a declaration at `generation` would end the current withdrawal if passed to
     /// [`Self::set_declaration`] now: the role is [`RolePhase::Withdrawn`], and `generation` is
     /// higher than the withdrawn one, where any generation is higher than none (as Stargate's
-    /// fence orders them). `false` when the role is not withdrawn: there is nothing to rejoin.
+    /// fence orders them). For a role built without a declaration
+    /// ([`Self::builder_undeclared`]) and none applied yet, any generation, or none. `false` when
+    /// the role is not withdrawn: there is nothing to rejoin.
     ///
     /// The answer is about the phase at the time of the call. The role can withdraw on its own (a
     /// `pool withdrawn` refusal) or rejoin through another `set_declaration` call meanwhile, so
@@ -620,7 +718,10 @@ impl RelayRole {
             RolePhase::Withdrawn {
                 generation: withdrawn,
                 ..
-            } => is_higher_generation(generation, *withdrawn),
+            } => {
+                self.shared.undeclared.load(Ordering::Relaxed)
+                    || is_higher_generation(generation, *withdrawn)
+            }
             RolePhase::Serving | RolePhase::ReplicaDraining => false,
         }
     }
@@ -640,6 +741,11 @@ impl RelayRole {
     /// as a declaration with a higher generation ends the withdrawal ([`Self::set_declaration`]):
     /// the tunnels then serve the new declaration and must stay up. A stream opened while the
     /// role is withdrawn sends nothing and counts as answered.
+    ///
+    /// The result describes the role when it was computed. An embedder whose `set_declaration`
+    /// can run on another task (a separate declaration watcher) checks that [`Self::phase`] is
+    /// still [`RolePhase::Withdrawn`] right before it closes the tunnels, and keeps them
+    /// otherwise: a rejoin can land between this call's return and the close.
     pub async fn await_withdrawn(&self, timeout: Duration) -> WithdrawnWait {
         let mut phase = self.shared.phase.subscribe();
         let mut sessions = self.shared.sessions.subscribe();
@@ -653,6 +759,11 @@ impl RelayRole {
                     .values()
                     .all(|report| report.withdraw_reported)
                 {
+                    // A rejoin on another task between the two checks leaves the sessions'
+                    // reports set until each session resets them: the phase decides.
+                    if !matches!(*phase.borrow(), RolePhase::Withdrawn { .. }) {
+                        return WithdrawnWait::NotWithdrawn;
+                    }
                     return WithdrawnWait::Answered;
                 }
                 // The senders live in `self.shared`: neither channel closes while this waits.
@@ -749,6 +860,9 @@ impl RelayRole {
             if matches!(phase, RolePhase::Withdrawn { .. }) {
                 return false;
             }
+            self.shared
+                .withdrawal_cause
+                .store(WithdrawalCause::Deleted as u8, Ordering::Relaxed);
             *phase = RolePhase::Withdrawn { reason, generation };
             true
         });
@@ -777,6 +891,35 @@ fn status_view(status: &BTreeMap<String, (u64, MemberState)>) -> BTreeMap<String
         .map(|(stargate_id, (_, state))| (stargate_id.clone(), state.clone()))
         .collect()
 }
+
+/// Why a role is withdrawn ([`RelayRole::withdrawal`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WithdrawalCause {
+    /// The embedder read the declaration's deletion and called [`RelayRole::withdraw`]: every
+    /// stream sent `withdraw`.
+    Deleted = 1,
+    /// A Stargate replica refused an announcement with `pool withdrawn` (a sibling replica read
+    /// the deletion first): the role withdrew on its own and sent `withdraw` on its other
+    /// streams.
+    Refused = 2,
+    /// The role was built without a declaration ([`RelayRole::builder_undeclared`]) and has
+    /// had none yet.
+    Undeclared = 3,
+}
+
+/// A role's withdrawal ([`RelayRole::withdrawal`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Withdrawal {
+    /// Why the role is withdrawn.
+    pub cause: WithdrawalCause,
+    /// The withdrawn generation ([`RelayRole::withdrawn_generation`]); `None` when the withdrawn
+    /// declaration had none, or for [`WithdrawalCause::Undeclared`].
+    pub generation: Option<u64>,
+}
+
+/// The [`RolePhase::Withdrawn`] reason of a role built without a declaration
+/// ([`RelayRole::builder_undeclared`]) until its first declaration.
+pub const NO_DECLARATION: &str = "no pool declaration";
 
 /// How [`RelayRole::await_withdrawn`] ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -8,14 +8,40 @@
 //! Registered into the HTTP service's registry when the L2 tunnels start, so a frontend without
 //! L2 exposes none of them (D-PXY-13); the discovery series only with a discovery seed. Labels
 //! are bounded: `event` takes the eleven `RelayStats` fields, the `state` of
-//! `l2_stargate_replicas` the four `MemberState` kinds, the `state` of `l2_tunnels` the ten
-//! tunnel states, `status` the six `DiscoveryStatus` kinds; no series carries a Stargate ID, a
-//! region or a model.
+//! `l2_stargate_replicas` the four `MemberState` kinds and its `refusal` pool-link's seven
+//! refusal codes (with `state="not_member"` only; empty otherwise), the `state` of `l2_tunnels`
+//! the ten tunnel states, `status` the six `DiscoveryStatus` kinds; no series carries a Stargate
+//! ID, a region or a model.
+//!
+//! SDD 5, D-DEP-12 (SRD MDL-15, MDL-02, OBS-11): an operator reads `l2_stargate_replicas` into the
+//! status conditions of the pool's owner resource, and a refused announcement into its reason:
+//! the series are `{state="joining",refusal=""}`, `{state="member",refusal=""}`,
+//! `{state="unresponsive",refusal=""}` and `{state="not_member",refusal="<code>"}` for each code
+//! of pool-link's `control::REFUSAL_CODES` (`pool_withdrawn`, `not_authorized`,
+//! `routing_key_conflict`, `stale_incarnation`, `registration_conflict`, `invalid_announcement`,
+//! `other`): ten series, all present from the start at zero. An empty label is the same as no
+//! label to Prometheus, so a query by `state` alone is unchanged; `sum by (state)` counts every
+//! not-member replica whatever its refusal. Compatibility: before the `refusal` label each state
+//! had one series, so a consumer that reads a state's count from one sample must now sum the
+//! samples of that state (the Dynamo operator's `ParseMembership` keeps the last sample of a
+//! state, and needs that change).
+//!
+//! SDD 3.6, D-PRL-02 (SRD PRL-02, DSC-07), D-DEP-12 (SRD MDL-15, OBS-11): the withdrawal, so an
+//! operator sees when every replica has seen a deletion, and which replicas withdrew because a
+//! Stargate replica refused them: `l2_withdrawn{cause}` is 1 for the current cause, `deleted` (the
+//! replica read the declaration's deletion and sent `withdraw`), `refused` (a Stargate replica
+//! refused the announcement with `pool withdrawn`; the role withdrew on its own) or `undeclared`
+//! (no declaration file yet), and 0 for the others; all three are 0 while the pool is not
+//! withdrawn. `l2_withdrawn_generation` is the withdrawn generation (a creation time in Unix
+//! milliseconds, exact in a float64), 0 while not withdrawn; withdrawn without a generation is
+//! `l2_withdrawn{cause=...} == 1` with `l2_withdrawn_generation == 0`.
 //!
 //! | Metric | Type | Labels | Meaning |
 //! |---|---|---|---|
 //! | `dynamo_frontend_l2_relay_events_total` | counter | `event` | Relay-role events since start (`RelayRole::stats`) |
-//! | `dynamo_frontend_l2_stargate_replicas` | gauge | `state` | Stargate replicas by what they make of this replica (`RelayRole::status`) |
+//! | `dynamo_frontend_l2_stargate_replicas` | gauge | `state`, `refusal` | Stargate replicas by what they make of this replica (`RelayRole::status`), and why not a member (`MemberState::refusal_code`) |
+//! | `dynamo_frontend_l2_withdrawn` | gauge | `cause` | 1 for why the pool is withdrawn on this replica (`RelayRole::withdrawal`), 0 for the other causes; all 0 while not withdrawn |
+//! | `dynamo_frontend_l2_withdrawn_generation` | gauge | none | The generation the pool is withdrawn at; 0 while not withdrawn, or withdrawn without a generation |
 //! | `dynamo_frontend_l2_tunnels` | gauge | `state` | Tunnels by state (`TunnelSet::status`; with `--l2-seed`, the one tunnel's status) |
 //! | `dynamo_frontend_l2_discovery_status` | gauge | `status` | 1 for where the follower stands (`Discovery::status`), 0 for the rest |
 //! | `dynamo_frontend_l2_discovery_listed_replicas` | gauge | none | Replicas in the followed list (`Discovery::list`) |
@@ -24,7 +50,9 @@
 
 use dynamo_metrics::prometheus_names::{frontend_service, labels, name_prefix};
 use dynamo_pool_link::client::ReplicaStatus;
-use dynamo_pool_link::control::{MemberState, RelayRole, RelayStats};
+use dynamo_pool_link::control::{
+    MemberState, REFUSAL_CODES, RelayRole, RelayStats, Withdrawal, WithdrawalCause,
+};
 use dynamo_pool_link::discovery::{DiscoveryStatus, TunnelState};
 use prometheus::core::{Collector, Desc};
 use prometheus::proto::MetricFamily;
@@ -49,6 +77,45 @@ pub const RELAY_EVENTS: [&str; 11] = [
 
 /// The `state` label values, one per `MemberState` kind.
 pub const MEMBER_STATES: [&str; 4] = ["joining", "member", "not_member", "unresponsive"];
+
+/// The `cause` label values, one per `WithdrawalCause`.
+pub const WITHDRAWAL_CAUSES: [&str; 3] = ["deleted", "refused", "undeclared"];
+
+fn cause_label(cause: WithdrawalCause) -> &'static str {
+    match cause {
+        WithdrawalCause::Deleted => "deleted",
+        WithdrawalCause::Refused => "refused",
+        WithdrawalCause::Undeclared => "undeclared",
+    }
+}
+
+/// The `l2_withdrawn_generation` value: the withdrawn generation, 0 when there is none.
+fn withdrawn_generation(withdrawal: Option<&Withdrawal>) -> i64 {
+    withdrawal
+        .and_then(|withdrawal| withdrawal.generation)
+        .map_or(0, |generation| {
+            i64::try_from(generation).unwrap_or(i64::MAX)
+        })
+}
+
+/// The `state` value whose series carry a `refusal` code; every other state's is empty.
+const NOT_MEMBER: &str = "not_member";
+
+// D-DEP-12 (SRD MDL-15, MDL-02, OBS-11): the bounded (state, refusal) pairs, every one exported.
+/// Every `(state, refusal)` pair of `l2_stargate_replicas`: each state but `not_member` with an
+/// empty refusal, and `not_member` with each of pool-link's [`REFUSAL_CODES`].
+fn member_series() -> impl Iterator<Item = (&'static str, &'static str)> {
+    MEMBER_STATES
+        .into_iter()
+        .filter(|state| *state != NOT_MEMBER)
+        .map(|state| (state, ""))
+        .chain(REFUSAL_CODES.iter().map(|code| (NOT_MEMBER, *code)))
+}
+
+/// The `(state, refusal)` pair of one Stargate replica's view of this replica.
+fn member_labels(state: &MemberState) -> (&'static str, &'static str) {
+    (state_label(state), state.refusal_code().unwrap_or(""))
+}
 
 /// The `state` label values of the tunnels: the `ReplicaStatus` kinds of a running tunnel, then
 /// the other `TunnelState` kinds, then `other` for a state a later pool-link adds
@@ -145,6 +212,8 @@ struct DiscoveryMetrics {
 struct Families {
     events: IntCounterVec,
     replicas: IntGaugeVec,
+    withdrawn: IntGaugeVec,
+    withdrawn_generation: IntGauge,
     tunnels: IntGaugeVec,
     discovery: Option<DiscoveryMetrics>,
 }
@@ -162,9 +231,23 @@ impl Families {
         let replicas = IntGaugeVec::new(
             Opts::new(
                 metric_name(frontend_service::L2_STARGATE_REPLICAS),
-                "Stargate replicas by what they make of this L2 pool proxy replica",
+                "Stargate replicas by what they make of this L2 pool proxy replica, and why not a \
+                 member",
             ),
-            &[labels::L2_MEMBER_STATE],
+            &[labels::L2_MEMBER_STATE, labels::L2_REFUSAL],
+        )?;
+        let withdrawn = IntGaugeVec::new(
+            Opts::new(
+                metric_name(frontend_service::L2_WITHDRAWN),
+                "Why the L2 pool is withdrawn on this pool proxy replica: 1 for the current cause, \
+                 0 for the others; all 0 while it is not withdrawn",
+            ),
+            &[labels::L2_WITHDRAWAL_CAUSE],
+        )?;
+        let withdrawn_generation = IntGauge::new(
+            metric_name(frontend_service::L2_WITHDRAWN_GENERATION),
+            "The declaration generation the L2 pool is withdrawn at on this pool proxy replica; 0 \
+             while it is not withdrawn, or withdrawn without a generation",
         )?;
         let tunnels = IntGaugeVec::new(
             Opts::new(
@@ -176,11 +259,14 @@ impl Families {
         for event in RELAY_EVENTS {
             events.with_label_values(&[event]);
         }
-        for state in MEMBER_STATES {
-            replicas.with_label_values(&[state]);
+        for (state, refusal) in member_series() {
+            replicas.with_label_values(&[state, refusal]);
         }
         for state in TUNNEL_STATES {
             tunnels.with_label_values(&[state]);
+        }
+        for cause in WITHDRAWAL_CAUSES {
+            withdrawn.with_label_values(&[cause]);
         }
         let discovery = if with_discovery {
             let status = IntGaugeVec::new(
@@ -204,6 +290,8 @@ impl Families {
         Ok(Self {
             events,
             replicas,
+            withdrawn,
+            withdrawn_generation,
             tunnels,
             discovery,
         })
@@ -212,6 +300,8 @@ impl Families {
     fn desc(&self) -> Vec<&Desc> {
         let mut descs = self.events.desc();
         descs.extend(self.replicas.desc());
+        descs.extend(self.withdrawn.desc());
+        descs.extend(self.withdrawn_generation.desc());
         descs.extend(self.tunnels.desc());
         if let Some(discovery) = &self.discovery {
             descs.extend(discovery.status.desc());
@@ -223,6 +313,8 @@ impl Families {
     fn collect(&self) -> Vec<MetricFamily> {
         let mut families = self.events.collect();
         families.extend(self.replicas.collect());
+        families.extend(self.withdrawn.collect());
+        families.extend(self.withdrawn_generation.collect());
         families.extend(self.tunnels.collect());
         if let Some(discovery) = &self.discovery {
             families.extend(discovery.status.collect());
@@ -285,16 +377,28 @@ impl RelayMetrics {
         let families = Families::new(self.template.discovery.is_some())?;
         families.set_events(event_counts(&self.role.stats()));
         let status = self.role.status();
-        for state in MEMBER_STATES {
+        for (state, refusal) in member_series() {
             let count = status
                 .values()
-                .filter(|member| state_label(member) == state)
+                .filter(|member| member_labels(member) == (state, refusal))
                 .count();
             families
                 .replicas
-                .with_label_values(&[state])
+                .with_label_values(&[state, refusal])
                 .set(gauge_count(count));
         }
+        // D-PRL-02 (SRD PRL-02, DSC-07), D-DEP-12 (SRD MDL-15, OBS-11): the withdrawal.
+        let withdrawal = self.role.withdrawal();
+        let cause = withdrawal.map(|withdrawal| cause_label(withdrawal.cause));
+        for value in WITHDRAWAL_CAUSES {
+            families
+                .withdrawn
+                .with_label_values(&[value])
+                .set(i64::from(cause == Some(value)));
+        }
+        families
+            .withdrawn_generation
+            .set(withdrawn_generation(withdrawal.as_ref()));
         let tunnels = self.links.tunnels();
         for state in TUNNEL_STATES {
             let count = tunnels
@@ -341,6 +445,65 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+
+    // D-DEP-12 (SRD MDL-15, MDL-02, OBS-11): every member state maps into the ten exported
+    // (state, refusal) pairs; a refusal is only ever on `not_member`.
+    #[test]
+    fn member_states_map_into_the_bounded_series() {
+        let series: Vec<_> = member_series().collect();
+        assert_eq!(series.len(), 10);
+        for (state, labels) in [
+            (MemberState::Joining, ("joining", "")),
+            (MemberState::Member, ("member", "")),
+            (MemberState::Unresponsive, ("unresponsive", "")),
+            (
+                MemberState::NotMember {
+                    reason: "pool withdrawn at generation 7".to_owned(),
+                },
+                ("not_member", "pool_withdrawn"),
+            ),
+            (
+                MemberState::NotMember {
+                    reason: "identity lacks the publish right".to_owned(),
+                },
+                ("not_member", "not_authorized"),
+            ),
+            (
+                MemberState::NotMember {
+                    reason: "Stargate is going away".to_owned(),
+                },
+                ("not_member", "other"),
+            ),
+        ] {
+            assert_eq!(member_labels(&state), labels);
+            assert!(series.contains(&labels), "{labels:?}");
+        }
+    }
+
+    // D-PRL-02 (SRD PRL-02, DSC-07), D-DEP-12 (SRD MDL-15, OBS-11): every cause has its label;
+    // the generation is 0 without one, and saturates past `i64::MAX`.
+    #[test]
+    fn withdrawals_map_into_the_bounded_series() {
+        for (cause, label) in [
+            (WithdrawalCause::Deleted, "deleted"),
+            (WithdrawalCause::Refused, "refused"),
+            (WithdrawalCause::Undeclared, "undeclared"),
+        ] {
+            assert_eq!(cause_label(cause), label);
+            assert!(WITHDRAWAL_CAUSES.contains(&label));
+        }
+        let at = |generation| Withdrawal {
+            cause: WithdrawalCause::Deleted,
+            generation,
+        };
+        assert_eq!(withdrawn_generation(None), 0);
+        assert_eq!(withdrawn_generation(Some(&at(None))), 0);
+        assert_eq!(
+            withdrawn_generation(Some(&at(Some(1_796_083_200_000)))),
+            1_796_083_200_000
+        );
+        assert_eq!(withdrawn_generation(Some(&at(Some(u64::MAX)))), i64::MAX);
+    }
 
     // Every state the pool-link of this build names has its own label, within the bounded set.
     #[test]

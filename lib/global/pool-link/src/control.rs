@@ -57,6 +57,11 @@
 //!   [`RelayTiming::token_retry`] (5 s) until the presented token expires, unless Stargate
 //!   revoked the credential (it then ends the tunnel); one left unanswered ends the stream at
 //!   the liveness bound. The reason is logged, never the token.
+//! - SDD 5, D-DEP-12 (SRD MDL-15, MDL-02, OBS-11): Stargate's refusal reasons as a bounded code
+//!   ([`refusal_code`], [`MemberState::refusal_code`], [`REFUSAL_CODES`]), for the membership
+//!   metric label an operator reads into its status conditions; and the withdrawal's cause and
+//!   generation ([`RelayRole::withdrawal`]), so an operator sees when every replica has seen a
+//!   deletion and which withdrew on a refusal.
 //! - SDD 3.7, D-DSC-05 (SRD DSC-05, OBS-11): `connectedStargates` from the tunnel client's
 //!   [`crate::client::ConnectedStargates`]; a change is announced on every stream.
 //! - SDD 3.8, D-API-05 (SRD PRL-01, PRL-03, DSC-04, DSC-07, DSC-11, DSC-12): the frames, every
@@ -106,7 +111,9 @@
 //!   feature). Call [`RelayRole::load_changed`] when counters move.
 //! - A [`PoolDeclaration`] from the pool's declaration file ([`read_declaration`], the one
 //!   bounded reader and parser of the file format both proxies read), and
-//!   [`RelayRole::set_declaration`] when the file changes.
+//!   [`RelayRole::set_declaration`] when the file changes. When the file does not exist yet,
+//!   [`RelayRole::builder_undeclared`]: the role starts withdrawn ([`NO_DECLARATION`]) and the
+//!   first valid declaration joins; dial no tunnels until the role leaves `Withdrawn`.
 //! - The same `TokenProvider` the tunnel client uses, and the same `ConnectedStargates`.
 //! - Lifecycle calls: on SIGTERM, `report_replica_draining(timeout)` and then cancel the tunnel
 //!   client's shutdown token; when the declaration is deleted, `withdraw(reason, timeout)` and
@@ -120,7 +127,12 @@
 //!   [`RolePhase::Withdrawn`] as a deletion, except that the wait for Stargate's answers is
 //!   [`RelayRole::await_withdrawn`] (it sends nothing; `withdraw` would send a real pool-wide
 //!   `withdraw` if the role had rejoined meanwhile). On [`WithdrawnWait::NotWithdrawn`] keep the
-//!   tunnels; otherwise shut them down, and keep reading the declaration file.
+//!   tunnels; otherwise shut them down, and keep reading the declaration file. The result
+//!   describes the role when it was computed: an embedder whose `set_declaration` can run on
+//!   another task (a separate declaration watcher) checks that [`RelayRole::phase`] is still
+//!   [`RolePhase::Withdrawn`] right before it shuts the tunnels down, and keeps them otherwise.
+//! - For status (D-DEP-12): [`RelayRole::status`] with [`MemberState::refusal_code`] for the
+//!   membership metric, and [`RelayRole::withdrawal`] for the withdrawal's cause and generation.
 //!
 //! # Design notes
 //!
@@ -169,6 +181,7 @@
 //!   so the replica does not redial the departing Stargate replica at once.
 
 mod declaration;
+mod refusals;
 mod role;
 mod session;
 
@@ -180,9 +193,15 @@ pub use declaration::{
     MAX_DECLARATION_FILE_BYTES, ParsedDeclaration, PoolDeclaration, ReadDeclaration,
     read_declaration,
 };
+pub use refusals::{
+    REFUSAL_CODES, REFUSAL_INVALID_ANNOUNCEMENT, REFUSAL_NOT_AUTHORIZED, REFUSAL_OTHER,
+    REFUSAL_POOL_WITHDRAWN, REFUSAL_REGISTRATION_CONFLICT, REFUSAL_ROUTING_KEY_CONFLICT,
+    REFUSAL_STALE_INCARNATION, refusal_code,
+};
 pub use role::{
-    LoadSource, MemberState, RelayRole, RelayRoleBuilder, RelayStats, RelayStatusWatch,
-    RelayTiming, RolePhase, RolePhaseWatch, SystemClock, WallClock, WithdrawnWait,
+    LoadSource, MemberState, NO_DECLARATION, RelayRole, RelayRoleBuilder, RelayStats,
+    RelayStatusWatch, RelayTiming, RolePhase, RolePhaseWatch, SystemClock, WallClock, Withdrawal,
+    WithdrawalCause, WithdrawnWait,
 };
 pub use session::MAX_UNANSWERED_FRAMES;
 

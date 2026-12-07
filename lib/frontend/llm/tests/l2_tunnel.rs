@@ -30,7 +30,9 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use bytes::Bytes;
-use dynamo_llm::l2::{FrontendTunnelHandler, L2StartOptions, L2Tunnel, start_tunnel};
+use dynamo_llm::l2::{
+    FrontendTunnelHandler, L2Settings, L2StartOptions, L2Tunnel, start, start_tunnel,
+};
 use dynamo_pool_link::client::{ReplicaStatus, TunnelClient};
 use dynamo_pool_link::control::PoolDeclaration;
 use dynamo_pool_link::names::BackendKind;
@@ -42,9 +44,9 @@ use l2_frontend::{
     UNAVAILABLE_MODEL, frontend, get, within,
 };
 use l2_stargate::{
-    ControlPeer, TestStargate, assert_draining_refusal, assert_no_internal_headers, chat,
-    chat_body, read_head, read_response, send_request, stargate_headers, streamed_content,
-    tunnel_headers,
+    ControlPeer, REPLICA_ID, SERVER_NAME, TestStargate, assert_draining_refusal,
+    assert_no_internal_headers, chat, chat_body, read_head, read_response, send_request,
+    stargate_headers, streamed_content, tunnel_headers,
 };
 use serde_json::json;
 use tokio::sync::watch;
@@ -837,7 +839,7 @@ async fn join_member_then_ready() {
     // Metrics with bounded labels; the discovery series only with a discovery seed.
     let (_, metrics) = get(&frontend, "/metrics").await;
     assert!(
-        metrics.contains("dynamo_frontend_l2_stargate_replicas{state=\"member\"} 1"),
+        metrics.contains("dynamo_frontend_l2_stargate_replicas{refusal=\"\",state=\"member\"} 1"),
         "{metrics}"
     );
     assert!(
@@ -1117,7 +1119,7 @@ async fn a_stargate_outage_after_joining_keeps_the_frontend_ready() {
     assert!(tunnel.has_joined());
     let (_, metrics) = get(&frontend, "/metrics").await;
     assert!(
-        metrics.contains("dynamo_frontend_l2_stargate_replicas{state=\"member\"} 0"),
+        metrics.contains("dynamo_frontend_l2_stargate_replicas{refusal=\"\",state=\"member\"} 0"),
         "{metrics}"
     );
     tunnel.stop().await;
@@ -1392,6 +1394,27 @@ fn pool_json_of(generation: Option<u64>) -> String {
 /// A recreated declaration's generation: the owning resource's creation time in milliseconds.
 const GENERATION: u64 = 1_796_083_200_000;
 
+/// The frontend's withdrawal metrics: the `cause` that is 1 (none while not withdrawn), and the
+/// withdrawn generation.
+async fn withdrawal_metrics(frontend: &Frontend) -> (Option<String>, u64) {
+    let (_, metrics) = get(frontend, "/metrics").await;
+    let mut cause = None;
+    let mut generation = None;
+    for line in metrics.lines() {
+        if let Some(rest) = line.strip_prefix("dynamo_frontend_l2_withdrawn{cause=\"")
+            && let Some((label, value)) = rest.split_once("\"} ")
+            && value == "1"
+        {
+            assert!(cause.is_none(), "two causes: {metrics}");
+            cause = Some(label.to_owned());
+        }
+        if let Some(value) = line.strip_prefix("dynamo_frontend_l2_withdrawn_generation ") {
+            generation = Some(value.parse().unwrap());
+        }
+    }
+    (cause, generation.expect("the withdrawn generation series"))
+}
+
 /// A frontend whose tunnel joined with the declaration of `generation`, then withdrew it when
 /// the file was deleted; the tunnel is down.
 struct Withdrawn {
@@ -1462,6 +1485,11 @@ async fn withdrawn(generation: Option<u64>) -> Withdrawn {
 #[tokio::test]
 async fn a_higher_generation_rejoins_after_a_withdraw() {
     let env = withdrawn(Some(GENERATION)).await;
+    // D-DEP-12 (SRD MDL-15, OBS-11): this replica saw the deletion.
+    assert_eq!(
+        withdrawal_metrics(&env.frontend).await,
+        (Some("deleted".to_owned()), GENERATION)
+    );
 
     std::fs::write(&env.path, pool_json_of(Some(GENERATION + 1))).unwrap();
     let connection = env.stargate.accept().await;
@@ -1486,6 +1514,7 @@ async fn a_higher_generation_rejoins_after_a_withdraw() {
     );
     let response = chat(&connection, "req-rejoined", ECHO_MODEL, &[], false).await;
     assert_eq!(response.status, 200, "{}", response.text());
+    assert_eq!(withdrawal_metrics(&env.frontend).await, (None, 0));
     env.tunnel.stop().await;
 }
 
@@ -1680,6 +1709,11 @@ async fn a_pool_withdrawn_refusal_withdraws_until_a_higher_generation() {
 #[tokio::test]
 async fn a_generationless_withdrawal_waits_for_a_generation() {
     let env = withdrawn(None).await;
+    // D-DEP-12 (SRD MDL-15, OBS-11): withdrawn without a generation.
+    assert_eq!(
+        withdrawal_metrics(&env.frontend).await,
+        (Some("deleted".to_owned()), 0)
+    );
     std::fs::write(&env.path, pool_json_of(None)).unwrap();
     let dialed =
         tokio::time::timeout(Duration::from_millis(500), env.stargate.endpoint.accept()).await;
@@ -1700,4 +1734,97 @@ async fn a_generationless_withdrawal_waits_for_a_generation() {
     assert_eq!(control.hellos()[0].declaration_generation, Some(GENERATION));
     assert_eq!(get(&env.frontend, "/health").await.0, 200);
     env.tunnel.stop().await;
+}
+
+// D-PRL-02 (SRD PRL-02, DSC-07), D-PRL-06 (SRD DSC-11), D-PXY-05 (SRD PXY-08): a declaration file
+// that does not exist at start does not fail it: the frontend starts withdrawn, dials and announces
+// nothing, and is ready for direct clients, as after a withdraw. An invalid file then changes
+// nothing; the first valid one (here without a generation) is dialed, announced in full and
+// joins.
+#[tokio::test]
+async fn a_missing_declaration_starts_withdrawn_until_a_valid_file_appears() {
+    let frontend = frontend();
+    let stargate = TestStargate::start();
+    let shutdown = CancellationToken::new();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("pool.json");
+    let ca = dir.path().join("ca.pem");
+    std::fs::write(&ca, &stargate.cert_pem).unwrap();
+    let config = L2Settings {
+        seed: Some(stargate.addr().to_string()),
+        pool_config: Some(path.clone()),
+        replica_id: Some(REPLICA_ID.to_owned()),
+        tls_ca_path: Some(ca),
+        tls_server_name: Some(SERVER_NAME.to_owned()),
+        ..L2Settings::default()
+    }
+    .resolve(|_| None)
+    .unwrap()
+    .unwrap();
+    assert!(config.pool.is_none());
+    let tunnel = start(
+        &frontend.service,
+        config,
+        L2StartOptions {
+            declaration_poll: Duration::from_millis(50),
+            ..options(&shutdown)
+        },
+    )
+    .unwrap();
+
+    assert_eq!(
+        tunnel.role().phase(),
+        dynamo_pool_link::control::RolePhase::Withdrawn {
+            reason: dynamo_pool_link::control::NO_DECLARATION.to_owned(),
+            generation: None,
+        }
+    );
+    let (status, body) = get(&frontend, "/health").await;
+    assert_eq!(status, 200, "ready for direct clients: {body}");
+    assert_eq!(
+        withdrawal_metrics(&frontend).await,
+        (Some("undeclared".to_owned()), 0)
+    );
+    let dialed = tokio::time::timeout(Duration::from_millis(500), stargate.endpoint.accept()).await;
+    assert!(dialed.is_err(), "dialed without a declaration");
+
+    // An invalid file is logged; still nothing is dialed.
+    std::fs::write(&path, "{").unwrap();
+    let dialed = tokio::time::timeout(Duration::from_millis(300), stargate.endpoint.accept()).await;
+    assert!(dialed.is_err(), "dialed with an invalid declaration");
+    assert!(matches!(
+        tunnel.role().phase(),
+        dynamo_pool_link::control::RolePhase::Withdrawn { .. }
+    ));
+
+    // The first valid declaration joins, without a generation too.
+    std::fs::write(&path, pool_json()).unwrap();
+    let connection = stargate.accept().await;
+    let control = ControlPeer::accept(&connection).await;
+    wait_member(&tunnel).await;
+    let hello = control.hellos().remove(0);
+    assert_eq!(hello.declaration_generation, None);
+    let announced: Vec<&str> = hello
+        .models
+        .iter()
+        .map(|model| model.name.as_str())
+        .collect();
+    assert_eq!(announced, [ECHO_MODEL, DECLARED_MISSING_MODEL]);
+    control
+        .wait_for("the full state", |_| {
+            control
+                .updates()
+                .iter()
+                .any(|update| update.models.len() == 2)
+        })
+        .await;
+    assert_eq!(
+        tunnel.role().phase(),
+        dynamo_pool_link::control::RolePhase::Serving
+    );
+    let response = chat(&connection, "req-declared", ECHO_MODEL, &[], false).await;
+    assert_eq!(response.status, 200, "{}", response.text());
+    assert_eq!(get(&frontend, "/health").await.0, 200);
+    assert_eq!(withdrawal_metrics(&frontend).await, (None, 0));
+    tunnel.stop().await;
 }

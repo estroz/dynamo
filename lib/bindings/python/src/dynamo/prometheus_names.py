@@ -142,9 +142,17 @@ class frontend_service:
     # L2 pool proxy: relay-role control-stream events since start, by `event` (counter;
     # registered only when the frontend is configured as an L2 pool proxy)
     L2_RELAY_EVENTS_TOTAL = "l2_relay_events_total"
-    # L2 pool proxy: Stargate replicas by what they make of this replica, by `state` (gauge;
-    # registered only when the frontend is configured as an L2 pool proxy)
+    # L2 pool proxy: Stargate replicas by what they make of this replica, by `state` and
+    # `refusal` (gauge; registered only when the frontend is configured as an L2 pool proxy)
     L2_STARGATE_REPLICAS = "l2_stargate_replicas"
+    # L2 pool proxy: 1 for why the pool is withdrawn on this replica, by `cause`, 0 for the other
+    # causes; all 0 while it is not withdrawn (gauge; registered only when the frontend is
+    # configured as an L2 pool proxy)
+    L2_WITHDRAWN = "l2_withdrawn"
+    # L2 pool proxy: the declaration generation the pool is withdrawn at on this replica; 0 while
+    # it is not withdrawn, or withdrawn without a generation (gauge; registered only when the
+    # frontend is configured as an L2 pool proxy)
+    L2_WITHDRAWN_GENERATION = "l2_withdrawn_generation"
     # L2 pool proxy: tunnels to Stargate replicas by `state` (gauge; registered only when the
     # frontend is configured as an L2 pool proxy)
     L2_TUNNELS = "l2_tunnels"
@@ -416,6 +424,15 @@ class labels:
     # Label for what a Stargate replica makes of this L2 pool proxy replica: `joining`,
     # `member`, `not_member` or `unresponsive`.
     L2_MEMBER_STATE = "state"
+    # Label for why a Stargate replica does not count this L2 pool proxy replica a member, as a
+    # bounded code (pool-link's `control::REFUSAL_CODES`): `pool_withdrawn`, `not_authorized`,
+    # `routing_key_conflict`, `stale_incarnation`, `registration_conflict`,
+    # `invalid_announcement` or `other` with `state="not_member"`; empty with every other state.
+    L2_REFUSAL = "refusal"
+    # Label for why an L2 pool proxy replica's pool is withdrawn: `deleted` (the replica read
+    # the declaration's deletion), `refused` (a Stargate replica refused it as withdrawn) or
+    # `undeclared` (no declaration file yet).
+    L2_WITHDRAWAL_CAUSE = "cause"
     # Label for what an L2 pool proxy does about one Stargate replica's tunnel: `idle`,
     # `connecting`, `connected`, `retrying`, `stopped`, `stopping`, `gone_away`, `not_dialed`,
     # `restarting` or `other`.

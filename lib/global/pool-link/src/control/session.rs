@@ -64,7 +64,7 @@ const UNRESPONSIVE_HEARTBEATS: u32 = 3;
 /// over the registration stream` (a migration in progress); and `pool is a member under another
 /// routing key`, which ends when the replicas announcing the other key leave (a rollout that
 /// changes the key).
-const PERMANENT_HELLO_REFUSALS: [&str; 6] = [
+pub(crate) const PERMANENT_HELLO_REFUSALS: [&str; 6] = [
     "poolHello replica_id and incarnation must match the handshake",
     "identity lacks the publish right",
     "routing key is not the one declared for this pool",
@@ -82,7 +82,7 @@ fn is_permanent_refusal(reason: &str) -> bool {
 /// The status reason of a stream whose pool was withdrawn ([`MemberState::NotMember`]), and the
 /// prefix of Stargate's refusals of an announcement of a withdrawn pool (`pool withdrawn at
 /// generation N`, `pool withdrawn without a generation after this replica started`).
-const POOL_WITHDRAWN: &str = "pool withdrawn";
+pub(crate) const POOL_WITHDRAWN: &str = "pool withdrawn";
 
 // D-PRL-02 (SRD PRL-02, DSC-07): the tombstone's generation, as Stargate's refusal names it.
 /// The generation in a refusal `pool withdrawn at generation N` (nvcf `routing_state/pool_view.rs`

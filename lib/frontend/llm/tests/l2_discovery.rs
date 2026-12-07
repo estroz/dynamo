@@ -310,7 +310,7 @@ async fn every_listed_replica_gets_a_tunnel() {
     );
     assert_metric(
         &metrics,
-        "dynamo_frontend_l2_stargate_replicas{state=\"member\"} 2",
+        "dynamo_frontend_l2_stargate_replicas{refusal=\"\",state=\"member\"} 2",
     );
     assert_metric(
         &metrics,
@@ -357,7 +357,7 @@ async fn a_replica_removed_from_the_list_is_drained_and_forgotten() {
     );
     assert_metric(
         &metrics,
-        "dynamo_frontend_l2_stargate_replicas{state=\"member\"} 1",
+        "dynamo_frontend_l2_stargate_replicas{refusal=\"\",state=\"member\"} 1",
     );
     assert_metric(&metrics, "dynamo_frontend_l2_discovery_listed_replicas 1");
 
@@ -713,6 +713,78 @@ async fn a_rejoin_dials_the_fresh_replica_list() {
     tunnel.stop().await;
 }
 
+// D-PRL-02 (SRD PRL-02, DSC-07), D-PRL-06 (SRD DSC-11), D-PXY-05 (SRD PXY-08), D-DEP-12 (SRD
+// MDL-15, OBS-11): with a discovery seed, a frontend whose declaration file does not exist at
+// start reads no seed and dials no listed replica, is ready for direct clients, and reports itself
+// withdrawn as `undeclared`; the first valid declaration dials every listed replica, which
+// announce it, and the frontend is no longer withdrawn.
+#[tokio::test]
+async fn a_missing_declaration_dials_no_listed_replica_until_one_appears() {
+    const GENERATION: u64 = 1_796_083_200_000;
+    let frontend = frontend();
+    let ca = TestCa::new();
+    let a = ListedStargate::start(&ca, SG_A);
+    let b = ListedStargate::start(&ca, SG_B);
+    let seed = TestSeed::start().await;
+    seed.publish(environment(vec![
+        a.info(REPLICA_READY),
+        b.info(REPLICA_READY),
+    ]));
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("pool.json");
+    let shutdown = CancellationToken::new();
+    let tunnel = start_discovery(
+        &frontend.service,
+        discovery_config(&seed),
+        ca.client_config(),
+        None,
+        Some(path.clone()),
+        L2StartOptions {
+            declaration_poll: Duration::from_millis(50),
+            ..options(&shutdown)
+        },
+    )
+    .unwrap();
+
+    let (status, body) = get(&frontend, "/health").await;
+    assert_eq!(status, 200, "ready for direct clients: {body}");
+    let metrics = get(&frontend, "/metrics").await.1;
+    assert_metric(
+        &metrics,
+        "dynamo_frontend_l2_withdrawn{cause=\"undeclared\"} 1",
+    );
+    assert_metric(&metrics, "dynamo_frontend_l2_withdrawn_generation 0");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        (a.accepted(), b.accepted()),
+        (0, 0),
+        "dialed without a declaration"
+    );
+    assert_eq!(discovery_status(&tunnel), DiscoveryStatus::Idle);
+
+    std::fs::write(&path, fenced_json(GENERATION, 100)).unwrap();
+    let (_, control_a) = a.tunnel(1).await;
+    let (_, control_b) = b.tunnel(1).await;
+    wait_until("both members", || {
+        member(&tunnel, SG_A) && member(&tunnel, SG_B)
+    })
+    .await;
+    for control in [&control_a, &control_b] {
+        assert_eq!(control.hellos()[0].declaration_generation, Some(GENERATION));
+    }
+    let metrics = get(&frontend, "/metrics").await.1;
+    assert_metric(
+        &metrics,
+        "dynamo_frontend_l2_withdrawn{cause=\"undeclared\"} 0",
+    );
+    assert_metric(
+        &metrics,
+        "dynamo_frontend_l2_stargate_replicas{refusal=\"\",state=\"member\"} 2",
+    );
+    assert_eq!(get(&frontend, "/health").await.0, 200);
+    tunnel.stop().await;
+}
+
 // ---------------------------------------------------------------------------------------------
 // The withdrawal fence across two Stargate replicas
 
@@ -826,23 +898,72 @@ fn reported_draining(control: &ControlPeer) -> bool {
     })
 }
 
-// D-PRL-02 (SRD PRL-02, DSC-07), D-PXY-05 (SRD PXY-08): one listed Stargate replica holds the
-// pool's tombstone and refuses the announcement with `pool withdrawn` at N; the role withdraws at
+// D-PRL-02 (SRD PRL-02, DSC-07), D-PXY-05 (SRD PXY-08), D-DEP-12 (SRD MDL-15, OBS-11): one listed
+// Stargate replica holds the pool's tombstone and refuses the announcement with `pool withdrawn`
+// at N, which the membership metric shows as the refusal `pool_withdrawn`; the role withdraws at
 // N and sends `withdraw` at N to the other replica (which, restarted or new, has no tombstone);
-// the frontend waits for that answer, closes both tunnels and dials neither again; the frontend
-// stays ready. The declaration recreated at N+1 dials both again.
+// the frontend waits for that answer before it closes the tunnels (B answers 1.5 s late, longer
+// than the client's close linger: closing without the wait would cut B off before its answer),
+// and dials neither again; the frontend stays ready. The declaration recreated at N+1 dials both
+// again.
 #[tokio::test]
 async fn a_pool_withdrawn_refusal_withdraws_from_every_listed_replica() {
     let env = Fenced::start(Duration::from_secs(5)).await;
     let (connection_a, control_a) = env.a.tunnel(1).await;
     let (connection_b, control_b) = env.b.tunnel(1).await;
 
+    // B answers every frame 1.5 s late: far longer than the client's close linger (50 ms here),
+    // and shorter than the wait's bound (5 s), so a frontend that closed the tunnels without
+    // waiting for B's answer would cut B off before it.
+    control_b.delay_acks(Duration::from_millis(1_500));
     env.refuse_on_a().await;
+    // B reads the `withdraw` once it answered the announcement before it; its answer is due
+    // 1.5 s later, and the frontend keeps B's tunnel open until then.
     control_b
         .wait_for("withdraw at N", |_| {
             withdraws_at(&control_b, FENCED_GENERATION)
         })
         .await;
+    assert!(
+        connection_b.close_reason().is_none(),
+        "B's tunnel closed before B answered the withdraw"
+    );
+    // D-DEP-12 (SRD MDL-15, OBS-11): what an operator reads while the frontend waits: A refused
+    // the pool as withdrawn, B still counts it a member, and the role is withdrawn by a refusal
+    // at the tombstone's generation.
+    let metrics = get(&env.frontend, "/metrics").await.1;
+    assert_metric(
+        &metrics,
+        "dynamo_frontend_l2_stargate_replicas{refusal=\"pool_withdrawn\",state=\"not_member\"} 1",
+    );
+    assert_metric(
+        &metrics,
+        "dynamo_frontend_l2_stargate_replicas{refusal=\"\",state=\"member\"} 1",
+    );
+    assert_metric(
+        &metrics,
+        "dynamo_frontend_l2_withdrawn{cause=\"refused\"} 1",
+    );
+    assert_metric(
+        &metrics,
+        "dynamo_frontend_l2_withdrawn{cause=\"deleted\"} 0",
+    );
+    assert_metric(
+        &metrics,
+        &format!("dynamo_frontend_l2_withdrawn_generation {FENCED_GENERATION}"),
+    );
+    // B's stream ended only after B answered the `withdraw`: the frontend waited for it.
+    let answered_when_ended = control_b.wait_ended().await;
+    let withdraw = control_b
+        .frames()
+        .iter()
+        .position(|frame| matches!(frame, ControlFrame::Withdraw(_)))
+        .unwrap();
+    assert!(
+        answered_when_ended > withdraw,
+        "B's stream ended with {answered_when_ended} frames answered, before the withdraw \
+         (frame {withdraw}) was"
+    );
     within(connection_a.closed()).await;
     within(connection_b.closed()).await;
     wait_until("the tunnel set down", || {
