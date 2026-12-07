@@ -51,7 +51,10 @@ type PoolDeclaration struct {
 	DesiredState string `json:"desired_state"`
 	// Weight is the ramp weight in percent, 0 to 100; absent lets Stargate use 100.
 	Weight *int32 `json:"weight,omitempty"`
-	// Generation is the owning DGD's creation time in Unix milliseconds, at least 1.
+	// Generation is the withdrawal-fence generation in Unix milliseconds: the
+	// current time at the first declaration (never below the DGD's creation
+	// time), raised on a re-declaration after an in-place withdrawal, at most
+	// MaxInt64 (NextGeneration).
 	Generation uint64 `json:"generation"`
 }
 

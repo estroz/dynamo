@@ -2761,7 +2761,8 @@ _Appears in:_
 | Field | Description | Default | Validation |
 | --- | --- | --- | --- |
 | `generation` _integer_ | generation is the withdrawal-fence generation of the pool's current or<br />last declaration, in Unix milliseconds. The first declaration takes the<br />current time (never below the DGD's creation time); a declaration after<br />the operator withdrew the pool while the DGD stayed rises to the current<br />time, at least one above the last. It is never lowered: its floor is the<br />higher of this field and the generation in the declaration ConfigMap's<br />pool.json, where a value more than an hour ahead of the clock or above<br />the int64 range is ignored. When both are lost, the next declaration is<br />a first declaration again. |  | Optional: \{\} <br /> |
-| `withdrawnSince` _[Time](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.28/#time-v1-meta)_ | withdrawnSince is when the operator removed the pool's declaration while<br />the DGD stayed (spec.l2 removed, or the declaration refused). It also<br />starts the withdrawal bound. Absent while the pool is declared. |  | Optional: \{\} <br /> |
+| `withdrawnSince` _[Time](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.28/#time-v1-meta)_ | withdrawnSince is when the operator started removing the pool's<br />declaration while the DGD stayed (spec.l2 removed, or the declaration<br />refused). It starts the withdrawal bound, and stands while the removal<br />keeps failing; a value from before declaredAt belongs to an earlier<br />withdrawal and is restarted. Absent while the pool is declared. |  | Optional: \{\} <br /> |
+| `declaredAt` _[Time](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.28/#time-v1-meta)_ | declaredAt is when the operator last wrote a declaring pool.json: the<br />pool's first declaration, or its re-declaration after a withdrawal. |  | Optional: \{\} <br /> |
 
 
 #### LPXConfig

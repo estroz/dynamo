@@ -22,9 +22,11 @@ func TestL2NativeConversion(t *testing.T) {
 		status *v1beta1.L2Status
 	}{
 		{name: "absent"},
-		{name: "empty declares the served model", spec: &v1beta1.L2Spec{}, status: &v1beta1.L2Status{Generation: 1796119200000}},
-		{name: "withdrawn in place keeps its generation", status: &v1beta1.L2Status{Generation: 1796119200000,
-			WithdrawnSince: new(metav1.NewTime(time.Date(2026, 12, 6, 10, 0, 0, 0, time.UTC)))}},
+		{name: "empty declares the served model", spec: &v1beta1.L2Spec{}, status: &v1beta1.L2Status{Generation: 1796119200000,
+			DeclaredAt: new(metav1.NewTime(time.Date(2026, 12, 6, 9, 0, 0, 0, time.UTC)))}},
+		{name: "withdrawn in place keeps its generation and declaration time", status: &v1beta1.L2Status{Generation: 1796119200000,
+			WithdrawnSince: new(metav1.NewTime(time.Date(2026, 12, 6, 10, 0, 0, 0, time.UTC))),
+			DeclaredAt:     new(metav1.NewTime(time.Date(2026, 12, 6, 9, 0, 0, 0, time.UTC)))}},
 		{name: "every owner field including explicit zero weight", spec: &v1beta1.L2Spec{
 			Models:          []string{"b", "a"},
 			Features:        []v1beta1.L2Feature{v1beta1.L2FeatureTokenInput, v1beta1.L2FeatureKVAwareSelection},

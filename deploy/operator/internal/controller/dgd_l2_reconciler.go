@@ -54,11 +54,16 @@ const (
 	// eventReasonPoolDeclarationNotRemoved: pool.json could not be removed
 	// until the bound.
 	eventReasonPoolDeclarationNotRemoved = "PoolDeclarationNotRemoved"
-	// eventReasonGenerationIgnored: the declaration ConfigMap held a
+	// eventReasonImplausibleGeneration: the declaration ConfigMap held a
 	// generation the operator never writes (a tenant write), which was not
-	// taken as the floor.
-	eventReasonGenerationIgnored = "L2GenerationIgnored"
+	// taken as the floor and was replaced.
+	eventReasonImplausibleGeneration = "ImplausibleGeneration"
 )
+
+// maxRetentionRequeue caps the backoff of a retained, empty declaration
+// ConfigMap: a wired Pod's replacement also reconciles the DGD, so the
+// requeue is only a fallback.
+const maxRetentionRequeue = 5 * time.Minute
 
 // dgdL2Result is the L2 outcome a program publishes: the three conditions
 // (nil removes a condition), status.l2 (nil leaves it unchanged) and when to
@@ -128,18 +133,14 @@ func (r *dgdL2Reconciler) Reconcile(ctx context.Context, dgd *nvidiacomv1beta1.D
 		resolved := l2.ResolveDeclaration(dgd, namespaceLabels, servedModelNames(dgd), platform, generation)
 		resolution = &resolved
 
-		// D-DEP-03 (SRD MDL-01): a tenant-written generation is never adopted. The
-		// declaration about to be written replaces it, so this is reported once.
-		if ignored && resolved.Declaration != nil && r.recorder != nil {
-			r.recorder.Eventf(dgd, nil, corev1.EventTypeWarning, eventReasonGenerationIgnored, "Declare",
-				"Ignored generation %d in ConfigMap %q: more than %s ahead of the clock or above %d, so not written by the operator; declaring generation %d",
-				*current.Generation, l2.DeclarationConfigMapName(dgd.Name), l2.MaxGenerationLead, int64(math.MaxInt64), generation)
+		// An accepted declaration is rendered and wires the frontend.
+		if resolved.Declaration != nil {
+			var implausible *uint64
+			if ignored {
+				implausible = current.Generation
+			}
+			return r.reconcileDeclared(ctx, dgd, resolution, implausible)
 		}
-	}
-
-	// An accepted declaration is rendered and wires the frontend.
-	if resolution != nil && resolution.Declaration != nil {
-		return r.reconcileDeclared(ctx, dgd, resolution)
 	}
 
 	// D-DEP-13 (SRD MDL-16, PRL-02): a wired frontend withdraws before it is unwired.
@@ -164,7 +165,7 @@ func (r *dgdL2Reconciler) Reconcile(ctx context.Context, dgd *nvidiacomv1beta1.D
 	}
 	result := dgdL2Result{}
 	if pending {
-		result.RequeueAfter = platform.StatusInterval.Duration
+		result.RequeueAfter = retentionRequeue(dgd.Status.L2, platform.StatusInterval.Duration, time.Now())
 	}
 	if resolution != nil {
 		accepted := l2AcceptedCondition(dgd.Generation, metav1.ConditionFalse, resolution.Reason, resolution.Message)
@@ -178,8 +179,10 @@ func (r *dgdL2Reconciler) Reconcile(ctx context.Context, dgd *nvidiacomv1beta1.D
 //
 // retireDeclaration deletes dgd's declaration ConfigMap once no owned
 // frontend Pod still runs as the pool identity (a wired Pod of the old
-// template), and reports pending while one does. A ConfigMap that still holds
-// `pool.json` is emptied first. dgd must not be nil.
+// template), and reports pending while one does. While one does, a
+// ConfigMap that still holds `pool.json` is emptied; a failure to empty it
+// (an immutable ConfigMap, say) is logged and does not keep the ConfigMap
+// once the last wired Pod is gone. dgd must not be nil.
 func (r *dgdL2Reconciler) retireDeclaration(ctx context.Context, dgd *nvidiacomv1beta1.DynamoGraphDeployment) (pending bool, err error) {
 	configMap := &corev1.ConfigMap{}
 	key := types.NamespacedName{Namespace: dgd.Namespace, Name: l2.DeclarationConfigMapName(dgd.Name)}
@@ -192,21 +195,41 @@ func (r *dgdL2Reconciler) retireDeclaration(ctx context.Context, dgd *nvidiacomv
 	if !metav1.IsControlledBy(configMap, dgd) {
 		return false, nil
 	}
-	if _, declared := configMap.Data[l2.DeclarationFileKey]; declared {
-		return true, r.removeDeclaration(ctx, dgd, false)
-	}
 
-	// Keep it while any wired Pod of the old template remains.
+	// Without a wired Pod of the old template nothing mounts it.
 	pods, err := l2.OwnedFrontendPods(ctx, r, observerTarget(dgd))
 	if err != nil {
 		return false, err
 	}
+	wired := false
 	for i := range pods {
-		if pods[i].Spec.ServiceAccountName == l2.ServiceAccountName(dgd.Name) {
-			return true, nil
+		wired = wired || pods[i].Spec.ServiceAccountName == l2.ServiceAccountName(dgd.Name)
+	}
+	if !wired {
+		return false, r.deleteIfControlledBy(ctx, dgd, key, &corev1.ConfigMap{}, "ConfigMap")
+	}
+
+	// A wired Pod still mounts it: keep it, without the key.
+	if _, declared := configMap.Data[l2.DeclarationFileKey]; declared {
+		if err := r.removeDeclaration(ctx, dgd, false); err != nil {
+			log.FromContext(ctx).Error(err, "removing pool.json from the retained L2 declaration ConfigMap failed; it is deleted once no wired frontend Pod mounts it", "dgd", dgd.Name)
 		}
 	}
-	return false, r.deleteIfControlledBy(ctx, dgd, key, &corev1.ConfigMap{}, "ConfigMap")
+	return true, nil
+}
+
+// D-DEP-13 (SRD MDL-16): the retained declaration waits on a rollout, so its
+// requeue backs off with the time since the withdrawal started.
+//
+// retentionRequeue returns when to look again at a retained declaration
+// ConfigMap: the time since status.withdrawnSince, at least interval and at
+// most maxRetentionRequeue; interval without a recorded withdrawal (status nil
+// or withdrawnSince unset).
+func retentionRequeue(status *nvidiacomv1beta1.L2Status, interval time.Duration, now time.Time) time.Duration {
+	if status == nil || status.WithdrawnSince == nil {
+		return interval
+	}
+	return min(max(interval, now.Sub(status.WithdrawnSince.Time)), maxRetentionRequeue)
 }
 
 // currentDeclaration reads what dgd's declaration ConfigMap holds now, for
@@ -238,14 +261,17 @@ func (r *dgdL2Reconciler) currentDeclaration(ctx context.Context, dgd *nvidiacom
 // frontend, so a wired frontend always finds its files.
 //
 // reconcileDeclared writes the pool's objects for an accepted resolution,
-// holds the finalizer, records the generation in status.l2 and reports the
-// conditions from the Observer's latest pass. An object of the pool that dgd
-// does not control is reported as L2Accepted False with reason
-// ObjectConflict, not as an error, so the rest of the graph still
-// reconciles. dgd and resolution.Declaration must not be nil.
-func (r *dgdL2Reconciler) reconcileDeclared(ctx context.Context, dgd *nvidiacomv1beta1.DynamoGraphDeployment, resolution *l2.Resolution) (dgdL2Result, error) {
+// holds the finalizer, records the generation and the declaration time in
+// status.l2 and reports the conditions from the Observer's latest pass. An
+// object of the pool that dgd does not control is reported as L2Accepted
+// False with reason ObjectConflict, not as an error, so the rest of the graph
+// still reconciles. implausible is the tenant-written generation in the
+// declaration ConfigMap that NextGeneration ignored, nil when there is none.
+// dgd and resolution.Declaration must not be nil.
+func (r *dgdL2Reconciler) reconcileDeclared(ctx context.Context, dgd *nvidiacomv1beta1.DynamoGraphDeployment, resolution *l2.Resolution, implausible *uint64) (dgdL2Result, error) {
 	declaration := resolution.Declaration
-	err := r.writeDeclared(ctx, dgd, declaration)
+	now := time.Now()
+	written, err := r.writeDeclared(ctx, dgd, declaration)
 	if conflict, ok := errors.AsType[*commoncontroller.OwnershipConflictError](err); ok {
 		accepted := l2AcceptedCondition(dgd.Generation, metav1.ConditionFalse, nvidiacomv1beta1.DGDL2ReasonObjectConflict, conflict.Error())
 		return dgdL2Result{Accepted: &accepted, RequeueAfter: r.config.L2.StatusInterval.Duration}, nil
@@ -254,9 +280,28 @@ func (r *dgdL2Reconciler) reconcileDeclared(ctx context.Context, dgd *nvidiacomv
 		return dgdL2Result{KeepConditions: true}, err
 	}
 
+	// D-DEP-03 (SRD MDL-01): a tenant-written generation is never adopted. It is
+	// reported when the declaration replaces it, so once per tenant write.
+	if implausible != nil && written && r.recorder != nil {
+		r.recorder.Eventf(dgd, nil, corev1.EventTypeWarning, eventReasonImplausibleGeneration, "Declare",
+			"Ignored generation %d in ConfigMap %q: more than %s ahead of the clock or above %d, so not written by the operator; declared generation %d",
+			*implausible, l2.DeclarationConfigMapName(dgd.Name), l2.MaxGenerationLead, int64(math.MaxInt64), declaration.Generation)
+	}
+
 	// D-DEP-03 (SRD MDL-01), D-PRL-02 (SRD PRL-02): the stamped generation is
 	// kept and never lowered; NextGeneration never exceeds MaxInt64.
 	status := &nvidiacomv1beta1.L2Status{Generation: int64(min(declaration.Generation, uint64(math.MaxInt64)))}
+
+	// D-DEP-13 (SRD MDL-16): declaredAt moves with a written declaration, and with
+	// a re-declaration whose earlier status write was lost, so a withdrawnSince
+	// from before it is known as stale.
+	previous := dgd.Status.L2
+	switch {
+	case written, previous == nil, previous.DeclaredAt == nil, previous.WithdrawnSince != nil:
+		status.DeclaredAt = &metav1.Time{Time: now}
+	default:
+		status.DeclaredAt = previous.DeclaredAt.DeepCopy()
+	}
 
 	// D-DEP-12 (SRD MDL-15, OBS-11): membership from the Observer, never read here.
 	r.observer.Track(observerTarget(dgd))
@@ -266,50 +311,52 @@ func (r *dgdL2Reconciler) reconcileDeclared(ctx context.Context, dgd *nvidiacomv
 }
 
 // writeDeclared writes the pool identity, its discovery grant, the platform
-// settings and the declaration, then holds the finalizer. dgd and declaration
+// settings and the declaration, then holds the finalizer. written reports
+// that the declaration ConfigMap was created or changed. dgd and declaration
 // must not be nil.
-func (r *dgdL2Reconciler) writeDeclared(ctx context.Context, dgd *nvidiacomv1beta1.DynamoGraphDeployment, declaration *l2.PoolDeclaration) error {
+func (r *dgdL2Reconciler) writeDeclared(ctx context.Context, dgd *nvidiacomv1beta1.DynamoGraphDeployment, declaration *l2.PoolDeclaration) (written bool, err error) {
 	// The pool identity keeps the pull secrets the frontend would otherwise have used.
 	pullSecrets, err := r.frontendPullSecrets(ctx, dgd)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if _, _, err := commoncontroller.SyncResource(ctx, r, dgd, func(context.Context) (*corev1.ServiceAccount, bool, error) {
 		return l2.RenderServiceAccount(dgd, pullSecrets), false, nil
 	}); err != nil {
-		return fmt.Errorf("sync the L2 pool ServiceAccount: %w", err)
+		return false, fmt.Errorf("sync the L2 pool ServiceAccount: %w", err)
 	}
 	if commoncontroller.IsK8sDiscoveryEnabled(r.config.Discovery.Backend, dgd.Annotations) {
 		if _, _, err := commoncontroller.SyncResource(ctx, r, dgd, func(context.Context) (*rbacv1.RoleBinding, bool, error) {
 			return l2.RenderDiscoveryRoleBinding(dgd), false, nil
 		}); err != nil {
-			return fmt.Errorf("sync the L2 pool discovery RoleBinding: %w", err)
+			return false, fmt.Errorf("sync the L2 pool discovery RoleBinding: %w", err)
 		}
 	} else if err := r.deleteIfControlledBy(ctx, dgd, types.NamespacedName{Namespace: dgd.Namespace, Name: l2.DiscoveryRoleBindingName(dgd.Name)}, &rbacv1.RoleBinding{}, "RoleBinding"); err != nil {
-		return err
+		return false, err
 	}
 
 	// Platform settings, then the declaration file itself.
-	if err := r.syncConfigMap(ctx, dgd, l2.RenderPlatformConfigMap(dgd, &r.config.L2)); err != nil {
-		return err
+	if _, err := r.syncConfigMap(ctx, dgd, l2.RenderPlatformConfigMap(dgd, &r.config.L2)); err != nil {
+		return false, err
 	}
 	file, err := l2.RenderDeclarationFile(declaration)
 	if err != nil {
-		return err
+		return false, err
 	}
-	if err := r.syncConfigMap(ctx, dgd, l2.RenderDeclarationConfigMap(dgd, file)); err != nil {
-		return err
+	written, err = r.syncConfigMap(ctx, dgd, l2.RenderDeclarationConfigMap(dgd, file))
+	if err != nil {
+		return false, err
 	}
 
 	// The finalizer is the durable marker that the frontend is wired.
 	if controllerutil.ContainsFinalizer(dgd, l2.Finalizer) {
-		return nil
+		return written, nil
 	}
 	controllerutil.AddFinalizer(dgd, l2.Finalizer)
 	if err := r.Update(ctx, dgd); err != nil {
-		return fmt.Errorf("add the %s finalizer: %w", l2.Finalizer, err)
+		return written, fmt.Errorf("add the %s finalizer: %w", l2.Finalizer, err)
 	}
-	return nil
+	return written, nil
 }
 
 // D-DEP-10 (SRD PSA-08): the frontend runs as the pool identity, so the pull
@@ -381,13 +428,14 @@ func (r *dgdL2Reconciler) reconcileWithdrawal(ctx context.Context, dgd *nvidiaco
 		status.Generation = int64(*declared)
 	}
 
-	// A withdrawal that finds pool.json still declared starts now, whatever a
-	// stale withdrawnSince from a failed status write says.
+	// A withdrawnSince from before the last declaration belongs to an earlier
+	// withdrawal (its status write was lost) and restarts now; a current one
+	// stands, also while pool.json cannot be removed.
 	start := now
 	switch {
 	case deleting:
 		start = dgd.DeletionTimestamp.Time
-	case status.WithdrawnSince != nil && !current.Declared:
+	case status.WithdrawnSince != nil && (status.DeclaredAt == nil || !status.WithdrawnSince.Before(status.DeclaredAt)):
 		start = status.WithdrawnSince.Time
 	default:
 		status.WithdrawnSince = &metav1.Time{Time: now}
@@ -446,7 +494,7 @@ func (r *dgdL2Reconciler) reconcileWithdrawal(ctx context.Context, dgd *nvidiaco
 			pending = true
 		}
 		if pending {
-			result.RequeueAfter = platform.StatusInterval.Duration
+			result.RequeueAfter = retentionRequeue(status, platform.StatusInterval.Duration, now)
 		}
 	}
 	if resolution != nil {
@@ -471,7 +519,7 @@ func (r *dgdL2Reconciler) removeDeclaration(ctx context.Context, dgd *nvidiacomv
 			return fmt.Errorf("read the L2 declaration ConfigMap: %w", err)
 		}
 	}
-	err := r.syncConfigMap(ctx, dgd, l2.RenderWithdrawnDeclarationConfigMap(dgd))
+	_, err := r.syncConfigMap(ctx, dgd, l2.RenderWithdrawnDeclarationConfigMap(dgd))
 	if apierrors.HasStatusCause(err, corev1.NamespaceTerminatingCause) {
 		return nil
 	}
@@ -528,30 +576,30 @@ func (r *dgdL2Reconciler) deleteLeftovers(ctx context.Context, dgd *nvidiacomv1b
 // cannot remove a ConfigMap key.
 //
 // syncConfigMap creates desired, controlled by dgd, or updates an existing
-// ConfigMap that dgd controls to desired's data and labels. It refuses a
-// ConfigMap dgd does not control (D-DEP-14) with an OwnershipConflictError.
-// dgd and desired must not be nil; desired is mutated only when it is
-// created.
-func (r *dgdL2Reconciler) syncConfigMap(ctx context.Context, dgd *nvidiacomv1beta1.DynamoGraphDeployment, desired *corev1.ConfigMap) error {
+// ConfigMap that dgd controls to desired's data and labels; written reports a
+// create or an update. It refuses a ConfigMap dgd does not control (D-DEP-14)
+// with an OwnershipConflictError. dgd and desired must not be nil; desired is
+// mutated only when it is created.
+func (r *dgdL2Reconciler) syncConfigMap(ctx context.Context, dgd *nvidiacomv1beta1.DynamoGraphDeployment, desired *corev1.ConfigMap) (written bool, err error) {
 	existing := &corev1.ConfigMap{}
-	err := r.Get(ctx, client.ObjectKeyFromObject(desired), existing)
+	err = r.Get(ctx, client.ObjectKeyFromObject(desired), existing)
 
 	// Create it controlled by the DGD.
 	if apierrors.IsNotFound(err) {
 		if err := ctrl.SetControllerReference(dgd, desired, r.Scheme()); err != nil {
-			return fmt.Errorf("own ConfigMap %s: %w", desired.Name, err)
+			return false, fmt.Errorf("own ConfigMap %s: %w", desired.Name, err)
 		}
 		if err := r.Create(ctx, desired); err != nil {
-			return fmt.Errorf("create ConfigMap %s: %w", desired.Name, err)
+			return false, fmt.Errorf("create ConfigMap %s: %w", desired.Name, err)
 		}
 		r.recordEvent(dgd, "CreateConfigMap", "Created ConfigMap %s", desired.Name)
-		return nil
+		return true, nil
 	}
 	if err != nil {
-		return fmt.Errorf("read ConfigMap %s: %w", desired.Name, err)
+		return false, fmt.Errorf("read ConfigMap %s: %w", desired.Name, err)
 	}
 	if err := commoncontroller.CheckControllerOwnership(existing, dgd, r.Scheme()); err != nil {
-		return err
+		return false, err
 	}
 
 	// Update only on a difference, so an unchanged declaration never rewrites the file.
@@ -563,13 +611,13 @@ func (r *dgdL2Reconciler) syncConfigMap(ctx context.Context, dgd *nvidiacomv1bet
 	}
 	maps.Copy(updated.Labels, desired.Labels)
 	if maps.Equal(existing.Data, updated.Data) && len(existing.BinaryData) == 0 && maps.Equal(existing.Labels, updated.Labels) {
-		return nil
+		return false, nil
 	}
 	if err := r.Update(ctx, updated); err != nil {
-		return fmt.Errorf("update ConfigMap %s: %w", desired.Name, err)
+		return false, fmt.Errorf("update ConfigMap %s: %w", desired.Name, err)
 	}
 	r.recordEvent(dgd, "UpdateConfigMap", "Updated ConfigMap %s", desired.Name)
-	return nil
+	return true, nil
 }
 
 // recordEvent emits a Normal event on dgd after a successful write.

@@ -401,7 +401,11 @@ func TestL2PoolWithdrawalAndRedeclarationThroughDGDController(t *testing.T) {
 			return
 		}
 		assert.Greater(c, file.Generation, firstGeneration)
-		assert.Equal(c, &v1beta1.L2Status{Generation: int64(file.Generation)}, source.Status.L2)
+		if assert.NotNil(c, source.Status.L2) {
+			assert.Equal(c, int64(file.Generation), source.Status.L2.Generation)
+			assert.Nil(c, source.Status.L2.WithdrawnSince)
+			assert.NotNil(c, source.Status.L2.DeclaredAt)
+		}
 		secondGeneration = file.Generation
 	}, 20*time.Second, 50*time.Millisecond)
 
@@ -620,6 +624,74 @@ func TestL2WithdrawalBoundReleasesWhenTheDeclarationCannotBeRemoved(t *testing.T
 	}, 20*time.Second, 50*time.Millisecond)
 }
 
+// D-DEP-13 (SRD MDL-16, PRL-02): a declaration ConfigMap a tenant marked
+// immutable cannot lose pool.json, and the in-place withdrawal still ends at
+// its bound: withdrawnSince stands while the removal keeps failing. Without a
+// wired Pod, the ConfigMap is then deleted.
+func TestL2InPlaceBoundReleasesWithAnImmutableDeclaration(t *testing.T) {
+	t.Log("Declare a pool with a one-second bound")
+	membership := newFakeL2Membership()
+	env := l2StartController(t, configv1alpha1.L2Configuration{
+		Seed: "stargate.l2.svc:4433", TLS: configv1alpha1.L2TLSConfiguration{Insecure: true},
+		WithdrawalTimeout: metav1.Duration{Duration: time.Second}, StatusInterval: metav1.Duration{Duration: 100 * time.Millisecond},
+	}, membership)
+	kube := env.Client()
+	l2SetRoutingKey(t, kube, env.Namespace(), "function-17")
+	source := l2PoolDGD("frozen", env.Namespace(), &v1beta1.L2Spec{})
+	require.NoError(t, kube.Create(t.Context(), source))
+	key := client.ObjectKeyFromObject(source)
+	declarationKey := client.ObjectKey{Namespace: env.Namespace(), Name: "frozen-l2"}
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		_, declared, err := l2DeclaredFile(t.Context(), kube, key)
+		assert.NoError(c, err)
+		assert.True(c, declared)
+		if assert.NoError(c, kube.Get(t.Context(), key, source)) && assert.NotNil(c, source.Status.L2) {
+			assert.True(c, controllerutil.ContainsFinalizer(source, l2.Finalizer))
+			assert.NotNil(c, source.Status.L2.DeclaredAt)
+		}
+	}, 20*time.Second, 50*time.Millisecond)
+
+	t.Log("The tenant marks the declaration ConfigMap immutable, then the owner removes spec.l2")
+	configMap := &corev1.ConfigMap{}
+	require.NoError(t, retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		if err := kube.Get(t.Context(), declarationKey, configMap); err != nil {
+			return err
+		}
+		configMap.Immutable = new(true)
+		return kube.Update(t.Context(), configMap)
+	}))
+	l2SetSpec(t, kube, key, nil)
+
+	t.Log("The finalizer is released at the bound, the wiring goes and a Warning reports the declaration that could not be removed")
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		if !assert.NoError(c, kube.Get(t.Context(), key, source)) {
+			return
+		}
+		assert.False(c, controllerutil.ContainsFinalizer(source, l2.Finalizer))
+		if assert.NotNil(c, source.Status.L2) {
+			assert.NotNil(c, source.Status.L2.WithdrawnSince)
+		}
+		child, err := l2FrontendDCD(t.Context(), kube, source)
+		if assert.NoError(c, err) {
+			assert.Empty(c, child.Spec.PodTemplate.Spec.ServiceAccountName)
+			assert.Nil(c, findEnv(dynamo.GetMainContainerFromPodSpec(&child.Spec.PodTemplate.Spec).Env, "DYN_L2_POOL_CONFIG"))
+		}
+		recorded := &eventsv1.EventList{}
+		if assert.NoError(c, kube.List(t.Context(), recorded, client.InNamespace(env.Namespace()))) {
+			reasons := []string{}
+			for _, item := range recorded.Items {
+				reasons = append(reasons, item.Reason)
+			}
+			assert.Contains(c, reasons, "PoolDeclarationNotRemoved")
+		}
+	}, 20*time.Second, 50*time.Millisecond)
+
+	t.Log("No wired Pod mounts the immutable declaration, so it is deleted")
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		assert.True(c, apierrors.IsNotFound(kube.Get(t.Context(), declarationKey, &corev1.ConfigMap{})))
+	}, 20*time.Second, 50*time.Millisecond)
+}
+
 // D-DEP-03 (SRD MDL-01), D-PRL-02 (SRD PRL-02, DSC-07): a generation a tenant
 // writes into the declaration ConfigMap (2^63, 2^64-1) is never adopted: the
 // operator restores its own, reports the write, keeps status.l2 positive,
@@ -673,9 +745,9 @@ func TestL2TenantGenerationIsNeverAdopted(t *testing.T) {
 				// the first write's note stands for both.
 				found := false
 				for _, item := range recorded.Items {
-					found = found || (item.Reason == "L2GenerationIgnored" && strings.Contains(item.Note, "9223372036854775808"))
+					found = found || (item.Reason == "ImplausibleGeneration" && strings.Contains(item.Note, "9223372036854775808"))
 				}
-				assert.True(c, found, "an L2GenerationIgnored event reports the tenant write")
+				assert.True(c, found, "an ImplausibleGeneration event reports the tenant write")
 			}
 		}, 20*time.Second, 50*time.Millisecond)
 	}

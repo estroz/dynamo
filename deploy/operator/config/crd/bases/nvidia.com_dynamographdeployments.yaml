@@ -21283,6 +21283,12 @@ spec:
                     L2 records the L2 pool's declaration generation and in-place withdrawal.
                     Shared with v1beta1 and converted natively.
                   properties:
+                    declaredAt:
+                      description: |-
+                        declaredAt is when the operator last wrote a declaring pool.json: the
+                        pool's first declaration, or its re-declaration after a withdrawal.
+                      format: date-time
+                      type: string
                     generation:
                       description: |-
                         generation is the withdrawal-fence generation of the pool's current or
@@ -21298,9 +21304,11 @@ spec:
                       type: integer
                     withdrawnSince:
                       description: |-
-                        withdrawnSince is when the operator removed the pool's declaration while
-                        the DGD stayed (spec.l2 removed, or the declaration refused). It also
-                        starts the withdrawal bound. Absent while the pool is declared.
+                        withdrawnSince is when the operator started removing the pool's
+                        declaration while the DGD stayed (spec.l2 removed, or the declaration
+                        refused). It starts the withdrawal bound, and stands while the removal
+                        keeps failing; a value from before declaredAt belongs to an earlier
+                        withdrawal and is restarted. Absent while the pool is declared.
                       format: date-time
                       type: string
                   type: object
@@ -40172,6 +40180,12 @@ spec:
                     l2 records the L2 pool's declaration generation and in-place withdrawal.
                     Present once the graph has declared an L2 pool.
                   properties:
+                    declaredAt:
+                      description: |-
+                        declaredAt is when the operator last wrote a declaring pool.json: the
+                        pool's first declaration, or its re-declaration after a withdrawal.
+                      format: date-time
+                      type: string
                     generation:
                       description: |-
                         generation is the withdrawal-fence generation of the pool's current or
@@ -40187,9 +40201,11 @@ spec:
                       type: integer
                     withdrawnSince:
                       description: |-
-                        withdrawnSince is when the operator removed the pool's declaration while
-                        the DGD stayed (spec.l2 removed, or the declaration refused). It also
-                        starts the withdrawal bound. Absent while the pool is declared.
+                        withdrawnSince is when the operator started removing the pool's
+                        declaration while the DGD stayed (spec.l2 removed, or the declaration
+                        refused). It starts the withdrawal bound, and stands while the removal
+                        keeps failing; a value from before declaredAt belongs to an earlier
+                        withdrawal and is restarted. Absent while the pool is declared.
                       format: date-time
                       type: string
                   type: object

@@ -119,6 +119,66 @@ func TestL2FrontendRenderingAcrossProviders(t *testing.T) {
 	}
 }
 
+// D-DEP-10 (SRD MDL-13), D-SG-32 (SRD PXY-14): in ordered-env mode (origin
+// 1.8.0) graph env is a layer of its own that the frontend's env does not
+// replace, so admission keeps the affinity mode and TTL out of it when
+// spec.l2 is set. With the graph env admission accepts, the frontend's
+// affinity is the operator's alone: soft, with spec.l2's TTL, or no TTL when
+// affinity is disabled. The owner's table size reaches it, and workers keep
+// the mode and TTL of their own Pod template.
+func TestL2AffinityInOrderedEnvMode(t *testing.T) {
+	for _, test := range []struct {
+		name    string
+		enabled bool
+		wantTTL *corev1.EnvVar
+	}{
+		{name: "affinity enabled: the operator's TTL", enabled: true, wantTTL: &corev1.EnvVar{Name: "DYN_ROUTER_SESSION_AFFINITY_TTL_SECS", Value: "900"}},
+		{name: "affinity disabled: no TTL reaches the frontend"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Log("A declared pool in ordered-env mode, with the graph env admission accepts and a worker that sets its own affinity")
+			dgd := l2RenderGraph(func(dgd *v1beta1.DynamoGraphDeployment) {
+				dgd.Finalizers = []string{l2.Finalizer}
+				dgd.Annotations = map[string]string{consts.KubeAnnotationDynamoOperatorOriginVersion: "1.8.0"}
+				dgd.Spec.Env = append(dgd.Spec.Env, corev1.EnvVar{Name: "DYN_ROUTER_SESSION_AFFINITY_MAX_ENTRIES", Value: "100000"})
+				dgd.Spec.L2.SessionAffinity = &v1beta1.L2SessionAffinitySpec{Enabled: new(test.enabled)}
+				dgd.Spec.Components[1].PodTemplate.Spec.Containers[0].Env = []corev1.EnvVar{
+					{Name: "DYN_ROUTER_SESSION_AFFINITY_MODE", Value: "hard"}, {Name: "DYN_ROUTER_SESSION_AFFINITY_TTL_SECS", Value: "60"}}
+			})
+			config := &configv1alpha1.OperatorConfiguration{}
+
+			t.Log("Both providers render the frontend's affinity as the operator's, with the owner's table size")
+			for _, pod := range l2RenderedFrontends(t, dgd, config) {
+				main := GetMainContainerFromPodSpec(pod)
+				require.NotNil(t, main)
+				require.Equal(t, &corev1.EnvVar{Name: "DYN_ROUTER_SESSION_AFFINITY_MODE", Value: "soft"}, findEnvVar(main.Env, "DYN_ROUTER_SESSION_AFFINITY_MODE"))
+				require.Equal(t, test.wantTTL, findEnvVar(main.Env, "DYN_ROUTER_SESSION_AFFINITY_TTL_SECS"))
+				require.Equal(t, "100000", findEnvVar(main.Env, "DYN_ROUTER_SESSION_AFFINITY_MAX_ENTRIES").Value)
+				require.Equal(t, "1", findEnvVar(main.Env, "GENERAL").Value)
+			}
+
+			t.Log("Both providers render the worker with its own mode and TTL")
+			children, err := GenerateDynamoComponentsDeployments(dgd, nil, nil, RollingUpdateContext{})
+			require.NoError(t, err)
+			worker := children["decode"]
+			worker.OwnerReferences = []metav1.OwnerReference{{APIVersion: "nvidia.com/v1beta1", Kind: "DynamoGraphDeployment", Name: dgd.Name, Controller: new(true)}}
+			workerPod, err := renderStoredEnvironment(worker, config, RoleMain)
+			require.NoError(t, err)
+			pcs, err := GenerateGrovePodCliqueSet(t.Context(), dgd, nil, config, &controller_common.RuntimeConfig{}, nil, nil, nil, nil, false, nil)
+			require.NoError(t, err)
+			clique := cliqueByName(pcs, "decode")
+			require.NotNil(t, clique)
+			for _, pod := range []*corev1.PodSpec{workerPod, &clique.Spec.PodSpec} {
+				main := GetMainContainerFromPodSpec(pod)
+				require.NotNil(t, main)
+				require.Equal(t, "hard", findEnvVar(main.Env, "DYN_ROUTER_SESSION_AFFINITY_MODE").Value)
+				require.Equal(t, "60", findEnvVar(main.Env, "DYN_ROUTER_SESSION_AFFINITY_TTL_SECS").Value)
+				require.Nil(t, findEnvVar(main.Env, "DYN_L2_POOL_CONFIG"))
+			}
+		})
+	}
+}
+
 // D-DEP-11 (SRD MDL-14, BKD-07): the declaration and the platform settings
 // are outside the Pod template. Changing models, features or weight (the
 // declaration's content), or the operator's L2 platform settings, renders the

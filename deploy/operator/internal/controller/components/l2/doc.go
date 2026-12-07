@@ -39,10 +39,10 @@
 //     held until every running frontend Pod was read in one pass and has
 //     left (a member of none, and neither joining nor unresponsive), or until
 //     the bound, measured from the DGD's deletion or status.l2.withdrawnSince
-//     (restarted when pool.json is still declared), never from a write. After
-//     an in-place release the empty declaration ConfigMap stays until no Pod
-//     runs as the pool identity, since a deleted ConfigMap leaves the mounted
-//     file in place.
+//     (restarted only when it predates status.l2.declaredAt), never from a
+//     write. After an in-place release the empty declaration ConfigMap stays
+//     until no Pod runs as the pool identity, since a deleted ConfigMap leaves
+//     the mounted file in place.
 //   - D-DEP-16 (SRD BKD-05, BKD-07, UC-7): declared features are the
 //     intersection of what the Dynamo frontend supports, what the platform
 //     allows and what the owner requested.

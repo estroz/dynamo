@@ -648,7 +648,9 @@ func (v *dynamoGraphDeploymentValidation) validateDynamoGraphDeploymentSpec(
 	// D-DEP-08 (SRD MDL-11, MDL-12), D-DEP-10 (SRD MDL-13, PSA-08): one DGD is
 	// one pool behind one frontend, and the operator owns that frontend's L2
 	// settings, flags and identity. The rules relate spec.l2 to sibling
-	// components and graph env, so they live with the spec.
+	// components and graph env, so they live with the spec. Graph env reaches
+	// the frontend too, in ordered-env mode as a layer the frontend's own env
+	// cannot shadow, so it may not carry what the operator owns there.
 	if spec.L2 != nil {
 		l2Path := fldPath.Child("l2")
 		allErrs = append(allErrs, v.validateL2Spec(spec.L2, l2Path)...)
@@ -656,7 +658,7 @@ func (v *dynamoGraphDeploymentValidation) validateDynamoGraphDeploymentSpec(
 			allErrs = append(allErrs, field.Forbidden(l2Path, fmt.Sprintf("requires exactly one frontend component, found %d", frontendCount)))
 		}
 		for i := range spec.Env {
-			if strings.HasPrefix(spec.Env[i].Name, l2.EnvPrefix) {
+			if l2OwnedFrontendEnvName(spec.Env[i].Name) {
 				allErrs = append(allErrs, field.Forbidden(fldPath.Child("env").Index(i).Child("name"), l2OwnedGraphEnvMessage))
 			}
 		}
@@ -683,7 +685,7 @@ func (v *dynamoGraphDeploymentValidation) validateDynamoGraphDeploymentSpec(
 // l2OwnedEnvMessage and l2OwnedArgMessage explain the refusal of owner L2
 // and session affinity settings on an L2 frontend.
 const (
-	l2OwnedGraphEnvMessage = "DYN_L2_* variables are set by the operator when spec.l2 is set"
+	l2OwnedGraphEnvMessage = "DYN_L2_* variables, DYN_ROUTER_SESSION_AFFINITY_MODE and DYN_ROUTER_SESSION_AFFINITY_TTL_SECS in spec.env reach the L2 frontend, where the operator sets them when spec.l2 is set; set affinity for a worker in its podTemplate env"
 	l2OwnedEnvMessage      = "DYN_L2_* variables, DYN_ROUTER_SESSION_AFFINITY_MODE and DYN_ROUTER_SESSION_AFFINITY_TTL_SECS are set by the operator on an L2 frontend"
 	l2OwnedArgMessage      = "--l2-* arguments, --router-session-affinity-mode and --router-session-affinity-ttl-secs are set by the operator when spec.l2 is set; tune affinity with spec.l2.sessionAffinity"
 )
@@ -694,7 +696,7 @@ const (
 // affinity table size stays the owner's.
 //
 // l2OwnedFrontendEnvName reports whether name is an operator-owned variable
-// of an L2 frontend's main container.
+// of an L2 frontend, set in its main container or in graph env.
 func l2OwnedFrontendEnvName(name string) bool {
 	return strings.HasPrefix(name, l2.EnvPrefix) || name == l2.EnvSessionAffinityMode || name == l2.EnvSessionAffinityTTL
 }

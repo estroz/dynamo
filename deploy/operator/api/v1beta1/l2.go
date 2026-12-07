@@ -115,11 +115,18 @@ type L2Status struct {
 	// +optional
 	Generation int64 `json:"generation,omitempty"`
 
-	// withdrawnSince is when the operator removed the pool's declaration while
-	// the DGD stayed (spec.l2 removed, or the declaration refused). It also
-	// starts the withdrawal bound. Absent while the pool is declared.
+	// withdrawnSince is when the operator started removing the pool's
+	// declaration while the DGD stayed (spec.l2 removed, or the declaration
+	// refused). It starts the withdrawal bound, and stands while the removal
+	// keeps failing; a value from before declaredAt belongs to an earlier
+	// withdrawal and is restarted. Absent while the pool is declared.
 	// +optional
 	WithdrawnSince *metav1.Time `json:"withdrawnSince,omitempty"`
+
+	// declaredAt is when the operator last wrote a declaring pool.json: the
+	// pool's first declaration, or its re-declaration after a withdrawal.
+	// +optional
+	DeclaredAt *metav1.Time `json:"declaredAt,omitempty"`
 }
 
 // D-DEP-12 (SRD MDL-15, MDL-02, OBS-11): the three conditions on the owner's
