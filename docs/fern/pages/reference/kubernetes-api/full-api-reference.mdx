@@ -10,11 +10,11 @@ subtitle: Full Kubernetes CRD + operator-config API reference, generated from th
 > [!WARNING]
 > **Auto-generated from source.** This page is regenerated from the Dynamo operator CRDs by `docs/fern/scripts/gen_kubernetes_api.py` and covers **every** type across all three API packages: the deprecated `nvidia.com/v1alpha1` surface, the supported `nvidia.com/v1beta1` surface, and the operator's own `operator.config.dynamo.nvidia.com/v1alpha1` configuration. The trimmed [DGD](dynamo-graph-deployment.mdx), [DGDR](dynamo-graph-deployment-request.mdx), and [DCD](dynamo-component-deployment.mdx) references cover only user-facing `v1beta1` fields. To edit the surface, change the Go types under `deploy/operator/api/` and let CI regenerate this page.
 
-Dynamo publishes 4 Kubernetes API packages with 232 typed CRD and config sections.
+Dynamo publishes 4 Kubernetes API packages with 233 typed CRD and config sections.
 
 <CardGroup cols={3}>
 <Card title="nvidia.com/v1alpha1" href="#nvidia-com-v1alpha1">74 types</Card>
-<Card title="nvidia.com/v1beta1" href="#nvidia-com-v1beta1">83 types</Card>
+<Card title="nvidia.com/v1beta1" href="#nvidia-com-v1beta1">84 types</Card>
 <Card title="nvidia.com/v1beta2" href="#nvidia-com-v1beta2">42 types</Card>
 <Card title="operator.config.dynamo.nvidia.com/v1alpha1" href="#operator-config-dynamo-nvidia-com-v1alpha1">33 types</Card>
 </CardGroup>
@@ -1288,6 +1288,12 @@ See [RollingUpdateStatus](#rollingupdatestatus).
 <ParamField path="placement" type="PlacementStatus">
 Placement groups DGD-level scheduler placement signals (score, reporting state, and any future placement fields).
 See [PlacementStatus](#placementstatus).
+**Validation:** Optional: \&#123;\&#125;
+</ParamField>
+
+<ParamField path="l2" type="L2Status">
+L2 records the L2 pool's declaration generation and in-place withdrawal. Shared with v1beta1 and converted natively.
+See [L2Status](#l2status).
 **Validation:** Optional: \&#123;\&#125;
 </ParamField>
 </Accordion>
@@ -3825,6 +3831,12 @@ placement groups DGD-level scheduler placement signals (score, reporting state, 
 See [PlacementStatus](#v1beta1-placementstatus).
 **Validation:** Optional: \&#123;\&#125;
 </ParamField>
+
+<ParamField path="l2" type="L2Status">
+l2 records the L2 pool's declaration generation and in-place withdrawal. Present once the graph has declared an L2 pool.
+See [L2Status](#l2status).
+**Validation:** Optional: \&#123;\&#125;
+</ParamField>
 </Accordion>
 
 <Accordion id="v1beta1-eppconfig" title="EPPConfig">
@@ -4230,6 +4242,27 @@ weight is the pool's ramp weight in percent, 0 to 100, used by L2 to shift traff
 <ParamField path="sessionAffinity" type="L2SessionAffinitySpec">
 sessionAffinity tunes how the frontend keeps a session on one worker. L2 frontends always use Dynamo's soft session affinity, never hard pinning, so load can still move a session. Omission enables it with a 900 second idle TTL. Changing it rolls the frontend Pods only.
 See [L2SessionAffinitySpec](#l2sessionaffinityspec).
+**Validation:** Optional: \&#123;\&#125;
+</ParamField>
+</Accordion>
+
+<Accordion id="l2status" title="L2Status">
+L2Status records an L2 pool's declaration generation and in-place
+withdrawal. It stays after spec.l2 is removed, so a later re-declaration
+still rises above the last generation.
+
+
+**Kind:** `type`
+**Appears in:** [DynamoGraphDeploymentStatus](#dynamographdeploymentstatus), [DynamoGraphDeploymentStatus](#v1beta1-dynamographdeploymentstatus)
+
+<ParamField path="generation" type="integer">
+generation is the withdrawal-fence generation of the pool's current or last declaration, in Unix milliseconds. It starts at the DGD's creation time and rises to the current time whenever the pool is declared again after the operator withdrew it while the DGD stayed. It is never lowered.
+**Validation:** Optional: \&#123;\&#125;
+</ParamField>
+
+<ParamField path="withdrawnSince" type="Time">
+withdrawnSince is when the operator removed the pool's declaration while the DGD stayed (spec.l2 removed, or the declaration refused). It also starts the withdrawal bound. Absent while the pool is declared.
+See [Time](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.28/#time-v1-meta).
 **Validation:** Optional: \&#123;\&#125;
 </ParamField>
 </Accordion>

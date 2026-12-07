@@ -21278,6 +21278,27 @@ spec:
                       - type
                     type: object
                   type: array
+                l2:
+                  description: |-
+                    L2 records the L2 pool's declaration generation and in-place withdrawal.
+                    Shared with v1beta1 and converted natively.
+                  properties:
+                    generation:
+                      description: |-
+                        generation is the withdrawal-fence generation of the pool's current or
+                        last declaration, in Unix milliseconds. It starts at the DGD's creation
+                        time and rises to the current time whenever the pool is declared again
+                        after the operator withdrew it while the DGD stayed. It is never lowered.
+                      format: int64
+                      type: integer
+                    withdrawnSince:
+                      description: |-
+                        withdrawnSince is when the operator removed the pool's declaration while
+                        the DGD stayed (spec.l2 removed, or the declaration refused). It also
+                        starts the withdrawal bound. Absent while the pool is declared.
+                      format: date-time
+                      type: string
+                  type: object
                 observedGeneration:
                   description: ObservedGeneration is the most recent generation observed by the controller.
                   format: int64
@@ -40141,6 +40162,27 @@ spec:
                   x-kubernetes-list-map-keys:
                     - type
                   x-kubernetes-list-type: map
+                l2:
+                  description: |-
+                    l2 records the L2 pool's declaration generation and in-place withdrawal.
+                    Present once the graph has declared an L2 pool.
+                  properties:
+                    generation:
+                      description: |-
+                        generation is the withdrawal-fence generation of the pool's current or
+                        last declaration, in Unix milliseconds. It starts at the DGD's creation
+                        time and rises to the current time whenever the pool is declared again
+                        after the operator withdrew it while the DGD stayed. It is never lowered.
+                      format: int64
+                      type: integer
+                    withdrawnSince:
+                      description: |-
+                        withdrawnSince is when the operator removed the pool's declaration while
+                        the DGD stayed (spec.l2 removed, or the declaration refused). It also
+                        starts the withdrawal bound. Absent while the pool is declared.
+                      format: date-time
+                      type: string
+                  type: object
                 observedGeneration:
                   description: observedGeneration is the most recent generation observed by the controller.
                   format: int64

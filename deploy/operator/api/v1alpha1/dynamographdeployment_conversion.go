@@ -697,6 +697,8 @@ func ConvertFromDynamoGraphDeploymentStatus(src *DynamoGraphDeploymentStatus, ds
 		dst.RollingUpdate = &v1beta1.RollingUpdateStatus{}
 		ConvertFromRollingUpdateStatus(src.RollingUpdate, dst.RollingUpdate)
 	}
+	// D-PRL-02 (SRD PRL-02): both versions share the L2 status type, so it maps natively.
+	dst.L2 = src.L2
 }
 
 // ConvertToDynamoGraphDeploymentStatus converts the DGD status from v1beta1 to
@@ -744,6 +746,8 @@ func ConvertToDynamoGraphDeploymentStatus(src *v1beta1.DynamoGraphDeploymentStat
 		dst.RollingUpdate = &RollingUpdateStatus{}
 		ConvertToRollingUpdateStatus(src.RollingUpdate, dst.RollingUpdate)
 	}
+	// D-PRL-02 (SRD PRL-02): both versions share the L2 status type, so it maps natively.
+	dst.L2 = src.L2
 }
 
 // ConvertFromRestartStatus converts restart status from v1alpha1 to v1beta1.

@@ -158,6 +158,11 @@ type DynamoGraphDeploymentStatus struct {
 	// state, and any future placement fields).
 	// +optional
 	Placement *PlacementStatus `json:"placement,omitempty"`
+
+	// l2 records the L2 pool's declaration generation and in-place withdrawal.
+	// Present once the graph has declared an L2 pool.
+	// +optional
+	L2 *L2Status `json:"l2,omitempty"`
 }
 
 // DGD Ready condition reasons used to classify Grove-backed not-ready

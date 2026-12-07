@@ -63,7 +63,7 @@ var l2FeatureNames = []string{
 	string(v1beta1.L2FeatureRenderedRequests),
 }
 
-// D-DEP-10 (SRD MDL-13, DSC-02), D-SEC-02 (SRD SEC-L2-02): the platform L2
+// D-DEP-10 (SRD MDL-13), D-DSC-02 (SRD DSC-02), D-SEC-02 (SRD SEC-L2-02): the platform L2
 // settings must form a configuration the frontend accepts
 // (lib/frontend/llm/src/l2/config.rs): one seed kind, explicit trust, and a
 // server name only for a single-replica seed. l2 and fldPath must not be nil.

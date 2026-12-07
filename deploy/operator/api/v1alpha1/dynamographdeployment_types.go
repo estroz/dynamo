@@ -226,6 +226,10 @@ type DynamoGraphDeploymentStatus struct {
 	// state, and any future placement fields).
 	// +optional
 	Placement *PlacementStatus `json:"placement,omitempty"`
+	// L2 records the L2 pool's declaration generation and in-place withdrawal.
+	// Shared with v1beta1 and converted natively.
+	// +optional
+	L2 *v1beta1.L2Status `json:"l2,omitempty"`
 }
 
 // ServiceCheckpointStatus contains checkpoint information for a single service.

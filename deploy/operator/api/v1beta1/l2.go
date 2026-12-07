@@ -3,6 +3,8 @@
 
 package v1beta1
 
+import metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
 // L2 pool declaration on a DynamoGraphDeployment (SDD 5, D-DEP-08, D-DEP-10,
 // D-DEP-12; SRD MDL-11, MDL-12, MDL-15). The owner writes only the tuning
 // below; the operator supplies identity, token, discovery seed, CA, routing
@@ -92,6 +94,29 @@ type L2SessionAffinitySpec struct {
 	TTLSeconds *int32 `json:"ttlSeconds,omitempty"`
 }
 
+// D-DEP-03 (SRD MDL-01, SVC-06), D-PRL-02 (SRD PRL-02, DSC-07): the operator
+// keeps the pool's declaration generation in the owner's status and never
+// lowers it, so a pool declared again after an in-place withdrawal rises above
+// Stargate's tombstone of the withdrawn generation.
+
+// L2Status records an L2 pool's declaration generation and in-place
+// withdrawal. It stays after spec.l2 is removed, so a later re-declaration
+// still rises above the last generation.
+type L2Status struct {
+	// generation is the withdrawal-fence generation of the pool's current or
+	// last declaration, in Unix milliseconds. It starts at the DGD's creation
+	// time and rises to the current time whenever the pool is declared again
+	// after the operator withdrew it while the DGD stayed. It is never lowered.
+	// +optional
+	Generation int64 `json:"generation,omitempty"`
+
+	// withdrawnSince is when the operator removed the pool's declaration while
+	// the DGD stayed (spec.l2 removed, or the declaration refused). It also
+	// starts the withdrawal bound. Absent while the pool is declared.
+	// +optional
+	WithdrawnSince *metav1.Time `json:"withdrawnSince,omitempty"`
+}
+
 // D-DEP-12 (SRD MDL-15, MDL-02, OBS-11): the three conditions on the owner's
 // resource and their reasons.
 
@@ -123,13 +148,20 @@ const (
 	DGDL2ReasonInvalid = "InvalidDeclaration"
 	// DGDL2ReasonWithdrawing: the declaration was removed; waiting for the frontends to withdraw.
 	DGDL2ReasonWithdrawing = "Withdrawing"
+	// DGDL2ReasonObjectConflict: an object the pool needs exists and is not controlled by this DGD.
+	DGDL2ReasonObjectConflict = "ObjectConflict"
+	// DGDL2ReasonProxyNotRunning: running frontend replicas expose no L2 metrics (starting, or an image without the L2 pool proxy).
+	DGDL2ReasonProxyNotRunning = "ProxyNotRunning"
+	// DGDL2ReasonNotRoutable: L2Coverage cannot hold while L2Routable is False.
+	DGDL2ReasonNotRoutable = "NotRoutable"
 	// DGDL2ReasonMember: at least one frontend replica is a member of a Stargate replica.
 	DGDL2ReasonMember = "Member"
 	// DGDL2ReasonNotMember: frontend replicas report no Stargate membership.
 	DGDL2ReasonNotMember = "NotMember"
 	// DGDL2ReasonNoReplicas: no running frontend replica could be observed.
 	DGDL2ReasonNoReplicas = "NoReplicas"
-	// DGDL2ReasonMetricsUnavailable: no running frontend replica exposed its L2 metrics.
+	// DGDL2ReasonMetricsUnavailable: a running frontend replica's metrics could not be read for
+	// several intervals, so the condition is Unknown.
 	DGDL2ReasonMetricsUnavailable = "MetricsUnavailable"
 	// DGDL2ReasonFullCoverage: one frontend replica is a member of every Stargate replica it knows.
 	DGDL2ReasonFullCoverage = "FullCoverage"

@@ -697,6 +697,7 @@ _Appears in:_
 | `checkpoints` _object (keys:string, values:[ServiceCheckpointStatus](#servicecheckpointstatus))_ | Checkpoints contains per-service checkpoint status information.<br />The map key is the service name from spec.services. |  | Optional: \{\} <br /> |
 | `rollingUpdate` _[RollingUpdateStatus](#rollingupdatestatus)_ | RollingUpdate tracks the progress of operator manged rolling updates.<br />Currently only supported for singl-node, non-Grove deployments (DCD/Deployment). |  | Optional: \{\} <br /> |
 | `placement` _[PlacementStatus](#placementstatus)_ | Placement groups DGD-level scheduler placement signals (score, reporting<br />state, and any future placement fields). |  | Optional: \{\} <br /> |
+| `l2` _[L2Status](#l2status)_ | L2 records the L2 pool's declaration generation and in-place withdrawal.<br />Shared with v1beta1 and converted natively. |  | Optional: \{\} <br /> |
 
 
 #### DynamoModel
@@ -2392,6 +2393,7 @@ _Appears in:_
 | `checkpoints` _object (keys:string, values:[ComponentCheckpointStatus](#componentcheckpointstatus))_ | checkpoints contains per-component checkpoint status, keyed by component name. |  | Optional: \{\} <br /> |
 | `rollingUpdate` _[RollingUpdateStatus](#rollingupdatestatus)_ | rollingUpdate tracks the progress of operator-managed rolling updates.<br />Currently only supported for single-node, non-Grove deployments (DCD/Deployment). |  | Optional: \{\} <br /> |
 | `placement` _[PlacementStatus](#placementstatus)_ | placement groups DGD-level scheduler placement signals (score, reporting<br />state, and any future placement fields). |  | Optional: \{\} <br /> |
+| `l2` _[L2Status](#l2status)_ | l2 records the L2 pool's declaration generation and in-place withdrawal.<br />Present once the graph has declared an L2 pool. |  | Optional: \{\} <br /> |
 
 
 #### EPPConfig
@@ -2740,6 +2742,26 @@ _Appears in:_
 | `features` _[L2Feature](#l2feature) array_ | features lists the optimization features the owner turns on. The pool<br />declares only those that are also supported by the Dynamo frontend and<br />allowed by the platform; any other requested feature is dropped and named<br />in the L2Accepted condition. Changing this list does not restart the<br />frontends. |  | Enum: [kv_aware_selection token_input mid_stream_migration stateful_responses rendered_requests] <br />MaxItems: 16 <br />Optional: \{\} <br /> |
 | `weight` _integer_ | weight is the pool's ramp weight in percent, 0 to 100, used by L2 to<br />shift traffic gradually to a new pool. Omission lets L2 use 100. Changing<br />it does not restart the frontends. |  | Maximum: 100 <br />Minimum: 0 <br />Optional: \{\} <br /> |
 | `sessionAffinity` _[L2SessionAffinitySpec](#l2sessionaffinityspec)_ | sessionAffinity tunes how the frontend keeps a session on one worker.<br />L2 frontends always use Dynamo's soft session affinity, never hard<br />pinning, so load can still move a session. Omission enables it with a<br />900 second idle TTL. Changing it rolls the frontend Pods only. |  | Optional: \{\} <br /> |
+
+
+#### L2Status
+
+
+
+L2Status records an L2 pool's declaration generation and in-place
+withdrawal. It stays after spec.l2 is removed, so a later re-declaration
+still rises above the last generation.
+
+
+
+_Appears in:_
+- [DynamoGraphDeploymentStatus](#dynamographdeploymentstatus)
+- [DynamoGraphDeploymentStatus](#v1beta1-dynamographdeploymentstatus)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `generation` _integer_ | generation is the withdrawal-fence generation of the pool's current or<br />last declaration, in Unix milliseconds. It starts at the DGD's creation<br />time and rises to the current time whenever the pool is declared again<br />after the operator withdrew it while the DGD stayed. It is never lowered. |  | Optional: \{\} <br /> |
+| `withdrawnSince` _[Time](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.28/#time-v1-meta)_ | withdrawnSince is when the operator removed the pool's declaration while<br />the DGD stayed (spec.l2 removed, or the declaration refused). It also<br />starts the withdrawal bound. Absent while the pool is declared. |  | Optional: \{\} <br /> |
 
 
 #### LPXConfig
