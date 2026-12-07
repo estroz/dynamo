@@ -92,6 +92,9 @@ func projectSpec(in corev1.PodSpec) corev1.PodSpec {
 		InitContainers: projectInitContainers(in.InitContainers),
 		// Topology label discovery inspects DownwardAPI label field paths.
 		Volumes: projectTopologyVolumes(in.Volumes),
+		// D-DEP-13 (SRD MDL-16): the L2 reconciler keeps a withdrawn declaration
+		// while a frontend Pod still runs as the pool identity.
+		ServiceAccountName: in.ServiceAccountName,
 	}
 }
 

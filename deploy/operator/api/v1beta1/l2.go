@@ -104,12 +104,14 @@ type L2SessionAffinitySpec struct {
 // still rises above the last generation.
 type L2Status struct {
 	// generation is the withdrawal-fence generation of the pool's current or
-	// last declaration, in Unix milliseconds. It starts at the DGD's creation
-	// time and rises to the current time, at least one above the last,
-	// whenever the pool is declared again after the operator withdrew it while
-	// the DGD stayed. It is never lowered: its floor is the higher of this
-	// field and the generation in the declaration ConfigMap's pool.json, and
-	// only when both are lost does it fall back to the creation time.
+	// last declaration, in Unix milliseconds. The first declaration takes the
+	// current time (never below the DGD's creation time); a declaration after
+	// the operator withdrew the pool while the DGD stayed rises to the current
+	// time, at least one above the last. It is never lowered: its floor is the
+	// higher of this field and the generation in the declaration ConfigMap's
+	// pool.json, where a value more than an hour ahead of the clock or above
+	// the int64 range is ignored. When both are lost, the next declaration is
+	// a first declaration again.
 	// +optional
 	Generation int64 `json:"generation,omitempty"`
 

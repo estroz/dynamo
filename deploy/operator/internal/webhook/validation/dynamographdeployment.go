@@ -656,8 +656,8 @@ func (v *dynamoGraphDeploymentValidation) validateDynamoGraphDeploymentSpec(
 			allErrs = append(allErrs, field.Forbidden(l2Path, fmt.Sprintf("requires exactly one frontend component, found %d", frontendCount)))
 		}
 		for i := range spec.Env {
-			if l2OwnedEnvName(spec.Env[i].Name) {
-				allErrs = append(allErrs, field.Forbidden(fldPath.Child("env").Index(i).Child("name"), l2OwnedEnvMessage))
+			if strings.HasPrefix(spec.Env[i].Name, l2.EnvPrefix) {
+				allErrs = append(allErrs, field.Forbidden(fldPath.Child("env").Index(i).Child("name"), l2OwnedGraphEnvMessage))
 			}
 		}
 		for i := range spec.Components {
@@ -683,31 +683,33 @@ func (v *dynamoGraphDeploymentValidation) validateDynamoGraphDeploymentSpec(
 // l2OwnedEnvMessage and l2OwnedArgMessage explain the refusal of owner L2
 // and session affinity settings on an L2 frontend.
 const (
-	l2OwnedEnvMessage = "DYN_L2_* and DYN_ROUTER_SESSION_AFFINITY_* variables are set by the operator when spec.l2 is set"
-	l2OwnedArgMessage = "--l2-* and --router-session-affinity-* arguments are set by the operator when spec.l2 is set; tune affinity with spec.l2.sessionAffinity"
+	l2OwnedGraphEnvMessage = "DYN_L2_* variables are set by the operator when spec.l2 is set"
+	l2OwnedEnvMessage      = "DYN_L2_* variables, DYN_ROUTER_SESSION_AFFINITY_MODE and DYN_ROUTER_SESSION_AFFINITY_TTL_SECS are set by the operator on an L2 frontend"
+	l2OwnedArgMessage      = "--l2-* arguments, --router-session-affinity-mode and --router-session-affinity-ttl-secs are set by the operator when spec.l2 is set; tune affinity with spec.l2.sessionAffinity"
 )
 
 // D-DEP-10 (SRD MDL-13), D-SG-32 (SRD PXY-14): the operator owns the L2
-// settings and the soft session affinity of an L2 frontend; an owner flag
-// would win over its environment and could pin sessions hard.
+// settings and the soft session affinity (mode and TTL) of an L2 frontend; an
+// owner flag would win over its environment and could pin sessions hard. The
+// affinity table size stays the owner's.
 //
-// l2OwnedEnvName reports whether name is an operator-owned variable of an L2
-// frontend.
-func l2OwnedEnvName(name string) bool {
-	return strings.HasPrefix(name, l2.EnvPrefix) || strings.HasPrefix(name, l2.SessionAffinityEnvPrefix)
+// l2OwnedFrontendEnvName reports whether name is an operator-owned variable
+// of an L2 frontend's main container.
+func l2OwnedFrontendEnvName(name string) bool {
+	return strings.HasPrefix(name, l2.EnvPrefix) || name == l2.EnvSessionAffinityMode || name == l2.EnvSessionAffinityTTL
 }
 
 // l2OwnedArg reports whether a command-line token is an operator-owned flag
-// of an L2 frontend.
+// of an L2 frontend, alone or in the `--flag=value` form.
 func l2OwnedArg(token string) bool {
-	token = strings.Trim(token, `"'`)
-	return strings.HasPrefix(token, l2.ArgPrefix) || strings.HasPrefix(token, l2.SessionAffinityArgPrefix)
+	flag, _, _ := strings.Cut(strings.Trim(token, `"'`), "=")
+	return strings.HasPrefix(flag, l2.ArgPrefix) || flag == l2.FlagSessionAffinityMode || flag == l2.FlagSessionAffinityTTL
 }
 
 // l2OwnedFrontendTemplateErrors reports, for an L2 frontend's Pod template
-// spec at fldPath, the owner settings the operator owns: DYN_L2_* and
-// DYN_ROUTER_SESSION_AFFINITY_* variables and --l2-* and
-// --router-session-affinity-* arguments of the main container, and a service
+// spec at fldPath, the owner settings the operator owns: DYN_L2_* variables,
+// the session affinity mode and TTL variables, --l2-* arguments and the
+// session affinity mode and TTL flags of the main container, and a service
 // account. It is a
 // lookup helper of validateDynamoGraphDeploymentSpec. template and fldPath
 // must not be nil.
@@ -723,7 +725,7 @@ func l2OwnedFrontendTemplateErrors(template *corev1.PodTemplateSpec, fldPath *fi
 		}
 		containerPath := fldPath.Child("containers").Index(containerIndex)
 		for envIndex := range container.Env {
-			if l2OwnedEnvName(container.Env[envIndex].Name) {
+			if l2OwnedFrontendEnvName(container.Env[envIndex].Name) {
 				allErrs = append(allErrs, field.Forbidden(containerPath.Child("env").Index(envIndex).Child("name"), l2OwnedEnvMessage))
 			}
 		}

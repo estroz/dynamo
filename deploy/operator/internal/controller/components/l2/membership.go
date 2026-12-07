@@ -251,14 +251,28 @@ func (s Snapshot) unknown() int {
 //
 // Withdrawn reports whether the pool is known to have left L2 after since:
 // the pass started at least a second after since (metav1 times have second
-// resolution), and every running Pod was scraped in this pass and is a member
-// of no Stargate replica. With no running Pod nothing announces the pool.
+// resolution), and every running Pod was scraped in this pass and has left:
+// it runs no pool proxy, or it is a member of no Stargate replica and none
+// counts it joining or unresponsive. A joining replica may still be accepted,
+// and an unresponsive one may rejoin when Stargate answers again, so neither
+// is evidence of a withdrawal. With no running Pod nothing announces the pool.
+//
+// Design note: "a member of none" stands in for the frontend's withdrawn
+// generation (D-DEP-12), which the operator will read once the frontend
+// exports it.
 func (s Snapshot) Withdrawn(since time.Time) bool {
 	if s.At.Before(since.Add(time.Second)) {
 		return false
 	}
 	for _, pod := range s.Pods {
-		if pod.Running && (!pod.Scraped || pod.Membership.Member > 0) {
+		if !pod.Running {
+			continue
+		}
+		if !pod.Scraped {
+			return false
+		}
+		membership := pod.Membership
+		if membership.Proxy && (membership.Member > 0 || membership.Joining > 0 || membership.Unresponsive > 0) {
 			return false
 		}
 	}

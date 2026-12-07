@@ -39,9 +39,10 @@ func TestProjectConsumerContract(t *testing.T) {
 		DeletionTimestamp: &now,
 		ManagedFields:     []metav1.ManagedFieldsEntry{{Manager: "large-manager"}},
 		Spec: corev1.PodSpec{
-			NodeName:        "node-a",
-			SchedulerName:   "lpx-scheduler",
-			SchedulingGates: []corev1.PodSchedulingGate{{Name: "grove.io/podgang-pending-creation"}, {Name: "lpx.nvidia.com/fabric-pod-pending"}},
+			NodeName:           "node-a",
+			ServiceAccountName: "graph-l2",
+			SchedulerName:      "lpx-scheduler",
+			SchedulingGates:    []corev1.PodSchedulingGate{{Name: "grove.io/podgang-pending-creation"}, {Name: "lpx.nvidia.com/fabric-pod-pending"}},
 			ResourceClaims: []corev1.PodResourceClaim{{
 				Name:              "lpu-partition",
 				ResourceClaimName: new("lpu-partition-0"),
@@ -168,7 +169,8 @@ func TestProjectConsumerContract(t *testing.T) {
 		assert.Equal(t, corev1.Container{Name: "main", Command: []string{"python"}, Args: []string{"-m", "dynamo"},
 			Ports: []corev1.ContainerPort{{Name: "http", ContainerPort: 8000}}}, got.Spec.Containers[0])
 	})
-	t.Run("L2 membership retains the Pod IP and named container ports", func(t *testing.T) {
+	t.Run("L2 membership retains the Pod IP, named container ports and the service account", func(t *testing.T) {
+		assert.Equal(t, "graph-l2", got.Spec.ServiceAccountName)
 		assert.Equal(t, "10.0.0.1", got.Status.PodIP)
 		assert.Equal(t, []corev1.ContainerPort{{Name: "http", ContainerPort: 8000}}, got.Spec.Containers[0].Ports)
 	})

@@ -30,8 +30,9 @@ func l2DGDForAdmission(change func(*v1beta1.DynamoGraphDeployment)) *v1beta1.Dyn
 // settings, flags or identity on the frontend, in both source APIs.
 func l2DGDAdmissionCases(t *testing.T) []dgdAdmissionTestCase {
 	t.Helper()
-	const ownedEnv = "DYN_L2_* and DYN_ROUTER_SESSION_AFFINITY_* variables are set by the operator when spec.l2 is set"
-	const ownedArgs = "--l2-* and --router-session-affinity-* arguments are set by the operator when spec.l2 is set; tune affinity with spec.l2.sessionAffinity"
+	const ownedGraphEnv = "DYN_L2_* variables are set by the operator when spec.l2 is set"
+	const ownedEnv = "DYN_L2_* variables, DYN_ROUTER_SESSION_AFFINITY_MODE and DYN_ROUTER_SESSION_AFFINITY_TTL_SECS are set by the operator on an L2 frontend"
+	const ownedArgs = "--l2-* arguments, --router-session-affinity-mode and --router-session-affinity-ttl-secs are set by the operator when spec.l2 is set; tune affinity with spec.l2.sessionAffinity"
 	frontendSpec := field.NewPath("spec", "components").Index(0).Child("podTemplate", "spec")
 	mainContainer := frontendSpec.Child("containers").Index(0)
 	var tests []dgdAdmissionTestCase
@@ -79,7 +80,7 @@ func l2DGDAdmissionCases(t *testing.T) []dgdAdmissionTestCase {
 			}), wantWebhookErrs: []string{field.Forbidden(mainContainer.Child("env").Index(1).Child("name"), ownedEnv).Error()}},
 			{name: "owner DYN_L2 env for every component", deployment: l2DGDForAdmission(func(dgd *v1beta1.DynamoGraphDeployment) {
 				dgd.Spec.Env = []corev1.EnvVar{{Name: "DYN_L2_POOL_CONFIG", Value: "/pool.json"}}
-			}), wantWebhookErrs: []string{field.Forbidden(field.NewPath("spec", "env").Index(0).Child("name"), ownedEnv).Error()}},
+			}), wantWebhookErrs: []string{field.Forbidden(field.NewPath("spec", "env").Index(0).Child("name"), ownedGraphEnv).Error()}},
 			{name: "owner --l2 argument and command", deployment: l2DGDForAdmission(func(dgd *v1beta1.DynamoGraphDeployment) {
 				main := &dgd.Spec.Components[0].PodTemplate.Spec.Containers[0]
 				main.Command = []string{"/bin/sh", "-c", "python3 -m dynamo.frontend --l2-tls-insecure"}
@@ -88,17 +89,23 @@ func l2DGDAdmissionCases(t *testing.T) []dgdAdmissionTestCase {
 				field.Forbidden(mainContainer.Child("command").Index(2), ownedArgs).Error(),
 				field.Forbidden(mainContainer.Child("args").Index(2), ownedArgs).Error(),
 			}},
-			{name: "owner session affinity flags and variables", deployment: l2DGDForAdmission(func(dgd *v1beta1.DynamoGraphDeployment) {
+			{name: "owner session affinity mode and TTL flags and variables", deployment: l2DGDForAdmission(func(dgd *v1beta1.DynamoGraphDeployment) {
 				main := &dgd.Spec.Components[0].PodTemplate.Spec.Containers[0]
 				main.Args = []string{"--router-session-affinity-mode", "hard", "--router-session-affinity-ttl-secs=60"}
-				main.Env = []corev1.EnvVar{{Name: "DYN_ROUTER_SESSION_AFFINITY_MODE", Value: "hard"}}
-				dgd.Spec.Env = []corev1.EnvVar{{Name: "DYN_ROUTER_SESSION_AFFINITY_TTL_SECS", Value: "60"}}
+				main.Env = []corev1.EnvVar{{Name: "DYN_ROUTER_SESSION_AFFINITY_MODE", Value: "hard"}, {Name: "DYN_ROUTER_SESSION_AFFINITY_TTL_SECS", Value: "60"}}
 			}), wantWebhookErrs: []string{
-				field.Forbidden(field.NewPath("spec", "env").Index(0).Child("name"), ownedEnv).Error(),
 				field.Forbidden(mainContainer.Child("env").Index(0).Child("name"), ownedEnv).Error(),
+				field.Forbidden(mainContainer.Child("env").Index(1).Child("name"), ownedEnv).Error(),
 				field.Forbidden(mainContainer.Child("args").Index(0), ownedArgs).Error(),
 				field.Forbidden(mainContainer.Child("args").Index(2), ownedArgs).Error(),
 			}},
+			{name: "the affinity table size stays the owner's, and graph env reaches workers", deployment: l2DGDForAdmission(func(dgd *v1beta1.DynamoGraphDeployment) {
+				main := &dgd.Spec.Components[0].PodTemplate.Spec.Containers[0]
+				main.Args = []string{"--router-session-affinity-max-entries", "100000"}
+				main.Env = []corev1.EnvVar{{Name: "DYN_ROUTER_SESSION_AFFINITY_MAX_ENTRIES", Value: "100000"}}
+				dgd.Spec.Env = []corev1.EnvVar{{Name: "DYN_ROUTER_SESSION_AFFINITY_TTL_SECS", Value: "60"}, {Name: "DYN_ROUTER_SESSION_AFFINITY_MAX_ENTRIES", Value: "100000"}}
+				dgd.Spec.Components[1].PodTemplate.Spec.Containers[0].Env = []corev1.EnvVar{{Name: "DYN_ROUTER_SESSION_AFFINITY_MODE", Value: "hard"}}
+			})},
 			{name: "owner identity and env aggregate", deployment: l2DGDForAdmission(func(dgd *v1beta1.DynamoGraphDeployment) {
 				dgd.Spec.Components[0].PodTemplate.Spec.ServiceAccountName = "mine"
 				dgd.Spec.Components[0].PodTemplate.Spec.Containers[0].Env = []corev1.EnvVar{{Name: "DYN_L2_TOKEN_FILE", Value: "/t"}}

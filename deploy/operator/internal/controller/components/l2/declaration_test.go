@@ -4,6 +4,7 @@
 package l2
 
 import (
+	"math"
 	"testing"
 	"time"
 
@@ -158,30 +159,36 @@ func TestGenerationRisesAcrossRecreation(t *testing.T) {
 	require.EqualValues(t, 1000, second-first)
 }
 
-// D-DEP-03 (SRD MDL-01, SVC-06), D-PRL-02 (SRD PRL-02, DSC-07): the
-// generation's floor is the higher of status.l2.generation and the declared
-// pool.json's, the creation time only when both are lost, and a declaration
-// after an in-place withdrawal rises to max(floor+1, now ms).
+// D-DEP-03 (SRD MDL-01, SVC-06), D-PRL-02 (SRD PRL-02, DSC-07): a first
+// declaration takes now (never below the creation time); a declaration after
+// an in-place withdrawal rises to max(floor+1, now); otherwise the floor, the
+// higher of status.l2.generation and the declared pool.json's, is kept. A
+// tenant-written ConfigMap generation is ignored and the arithmetic
+// saturates at MaxInt64.
 func TestNextGeneration(t *testing.T) {
 	dgd := poolGraph(nil)
 	created, _ := CreationGeneration(dgd)
 	now := dgd.CreationTimestamp.Add(time.Hour)
 	nowMillis := uint64(now.UnixMilli())
 	withdrawn := new(metav1.NewTime(dgd.CreationTimestamp.Add(30 * time.Minute)))
+	const twoTo63 = uint64(1) << 63
 	for _, test := range []struct {
-		name     string
-		previous *v1beta1.L2Status
-		current  CurrentDeclaration
-		want     uint64
+		name        string
+		previous    *v1beta1.L2Status
+		current     CurrentDeclaration
+		now         time.Time
+		want        uint64
+		wantIgnored bool
 	}{
-		// First declarations and declared pools: the floor, never lowered.
-		{name: "first declaration stamps the creation time", want: created},
+		// First declarations: now, never below the creation time.
+		{name: "a first declaration takes now", want: nowMillis},
+		{name: "both lost: a first declaration again, now", current: CurrentDeclaration{}, want: nowMillis},
+		{name: "an operator clock behind the creation time still never goes below it", now: dgd.CreationTimestamp.Add(-time.Minute), want: created},
+
+		// Declared pools: the floor, never lowered.
 		{name: "a declared pool keeps its generation", previous: &v1beta1.L2Status{Generation: int64(created + 5000)},
 			current: CurrentDeclaration{Exists: true, Declared: true, Generation: new(created + 5000)}, want: created + 5000},
 		{name: "never lowered below the recorded generation", previous: &v1beta1.L2Status{Generation: int64(created + 1)}, want: created + 1},
-		{name: "both lost: the creation time", current: CurrentDeclaration{}, want: created},
-
-		// Status lost: the ConfigMap's generation is the floor, not the creation time.
 		{name: "status lost, the ConfigMap still holds a higher generation: a re-declaration stays at it",
 			current: CurrentDeclaration{Exists: true, Declared: true, Generation: new(created + 9000)}, want: created + 9000},
 		{name: "status stale, the ConfigMap holds the raised generation: no second raise",
@@ -192,21 +199,38 @@ func TestNextGeneration(t *testing.T) {
 		{name: "withdrawn in place per status rises to now", previous: &v1beta1.L2Status{Generation: int64(created), WithdrawnSince: withdrawn}, want: nowMillis},
 		{name: "status lost, a ConfigMap without pool.json still shows the withdrawal", current: CurrentDeclaration{Exists: true}, want: nowMillis},
 		{name: "a floor ahead of the clock still rises by one", previous: &v1beta1.L2Status{Generation: int64(nowMillis + 7), WithdrawnSince: withdrawn}, want: nowMillis + 8},
+		{name: "the raise saturates at MaxInt64", previous: &v1beta1.L2Status{Generation: math.MaxInt64, WithdrawnSince: withdrawn}, want: math.MaxInt64},
+
+		// Tenant-written ConfigMap generations are ignored, never adopted.
+		{name: "a ConfigMap generation within the lead is a floor", previous: &v1beta1.L2Status{Generation: int64(created)},
+			current: CurrentDeclaration{Exists: true, Declared: true, Generation: new(nowMillis + uint64(MaxGenerationLead.Milliseconds()))},
+			want:    nowMillis + uint64(MaxGenerationLead.Milliseconds())},
+		{name: "a ConfigMap generation far ahead is ignored", previous: &v1beta1.L2Status{Generation: int64(created)},
+			current: CurrentDeclaration{Exists: true, Declared: true, Generation: new(nowMillis + uint64(MaxGenerationLead.Milliseconds()) + 1)},
+			want:    created, wantIgnored: true},
+		{name: "a ConfigMap generation of 2^63 is ignored", previous: &v1beta1.L2Status{Generation: int64(created)},
+			current: CurrentDeclaration{Exists: true, Declared: true, Generation: new(twoTo63)}, want: created, wantIgnored: true},
+		{name: "a ConfigMap generation of 2^64-1 is ignored", previous: &v1beta1.L2Status{Generation: int64(created)},
+			current: CurrentDeclaration{Exists: true, Declared: true, Generation: new(uint64(math.MaxUint64))}, want: created, wantIgnored: true},
+		{name: "with status lost, an ignored ConfigMap generation leaves a first declaration",
+			current: CurrentDeclaration{Exists: true, Declared: true, Generation: new(uint64(math.MaxUint64))}, want: nowMillis, wantIgnored: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			t.Log("Compute the next generation")
-			generation, ok := NextGeneration(dgd, test.previous, &test.current, now)
-			require.True(t, ok)
+			clock := now
+			if !test.now.IsZero() {
+				clock = test.now
+			}
+			generation, ignored := NextGeneration(dgd, test.previous, &test.current, clock)
 			require.Equal(t, test.want, generation)
+			require.Equal(t, test.wantIgnored, ignored)
+			require.LessOrEqual(t, generation, uint64(math.MaxInt64), "status.l2 must hold every generation")
 		})
 	}
 
-	t.Log("A DGD without a creation time has no generation")
-	_, ok := NextGeneration(poolGraph(func(dgd *v1beta1.DynamoGraphDeployment) { dgd.CreationTimestamp = metav1.Time{} }), nil, &CurrentDeclaration{}, now)
-	require.False(t, ok)
-
 	t.Log("Only a rendered file with a generation counts as declared")
 	require.Equal(t, new(uint64(1796119200000)), DeclaredGeneration(`{"backend_kind":"dynamo","routing_key":"k","models":[{"name":"m"}],"desired_state":"active","generation":1796119200000}`))
+	require.Equal(t, new(uint64(math.MaxUint64)), DeclaredGeneration(`{"generation":18446744073709551615}`))
 	require.Nil(t, DeclaredGeneration(`{"models":[{"name":"m"}]}`))
 	require.Nil(t, DeclaredGeneration(`not json`))
 }

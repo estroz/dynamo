@@ -6,6 +6,7 @@ package l2
 import (
 	"encoding/json"
 	"fmt"
+	"math"
 	"slices"
 	"strings"
 	"time"
@@ -93,18 +94,19 @@ func desiredState() string {
 	return desiredStateActive
 }
 
-// D-DEP-03 (SRD MDL-01, SVC-06), D-PRL-02 (SRD PRL-02, DSC-07): the
-// withdrawal-fence generation starts at the DGD's creation time, which keeps
-// rising across a delete and recreate of the same name, where
-// metadata.generation restarts at 1.
+// D-DEP-03 (SRD MDL-01, SVC-06), D-PRL-02 (SRD PRL-02, DSC-07): no
+// generation is below the DGD's creation time, which keeps rising across a
+// delete and recreate of the same name, where metadata.generation restarts at
+// 1.
 //
 // Design note: the API server stores creationTimestamp with second resolution,
-// so the stamp is a multiple of 1000. A recreated DGD is created at least one
-// second after the original (the original waits for its pool's withdrawal
-// before it is deleted), so the stamp still rises.
+// so this lower bound is a multiple of 1000. A recreated DGD is created at
+// least one second after the original (the original waits for its pool's
+// withdrawal before it is deleted), so it still rises.
 //
-// CreationGeneration returns the first declaration generation of dgd, or
-// false when dgd has no creation time yet. dgd must not be nil.
+// CreationGeneration returns dgd's creation time in Unix milliseconds, the
+// lower bound of its first declaration's generation, or false when dgd has no
+// creation time yet. dgd must not be nil.
 func CreationGeneration(dgd *v1beta1.DynamoGraphDeployment) (uint64, bool) {
 	millis := dgd.CreationTimestamp.UnixMilli()
 	if dgd.CreationTimestamp.IsZero() || millis <= 0 {
@@ -126,48 +128,90 @@ type CurrentDeclaration struct {
 	Generation *uint64
 }
 
-// D-DEP-03 (SRD MDL-01, SVC-06), D-PRL-02 (SRD PRL-02, DSC-07): a pool
-// declared again after the operator withdrew it in place (spec.l2 removed and
-// restored, the routing-key label removed and restored, a refusal cleared, L2
-// turned back on) rises to the current time in milliseconds, at least one
-// above the last generation, so its replicas pass Stargate's tombstone of the
-// withdrawn generation at once. The floor is the higher of status.l2.generation
-// and the generation in the declaration ConfigMap's `pool.json`; only when
-// both are lost does it fall back to the creation time, and a pool withdrawn
-// in the last hold then waits out the tombstone. The same rule as the Pylon
-// Operator's.
+// MaxGenerationLead is how far a generation read back from the declaration
+// ConfigMap may be ahead of the operator's clock and still count as a floor.
+// The operator writes at most the current time, or one millisecond above the
+// last generation; the ConfigMap is writable in the tenant's namespace, so a
+// value further ahead is not the operator's and is ignored. The Pylon
+// Operator uses the same lead.
+const MaxGenerationLead = time.Hour
+
+// maxGeneration is the largest generation the operator writes: status.l2 is
+// an int64, so a generation above it could not be kept.
+const maxGeneration = uint64(math.MaxInt64)
+
+// TrustedGeneration returns the generation of the current `pool.json` when it
+// can be the operator's own: at most MaxGenerationLead ahead of now and at
+// most MaxInt64. ignored reports a generation present but refused (a tenant
+// write); the caller reports it. c must not be nil.
+func (c *CurrentDeclaration) TrustedGeneration(now time.Time) (generation *uint64, ignored bool) {
+	if c.Generation == nil {
+		return nil, false
+	}
+	limit := min(uint64(max(now.Add(MaxGenerationLead).UnixMilli(), 0)), maxGeneration)
+	if *c.Generation > limit {
+		return nil, true
+	}
+	return c.Generation, false
+}
+
+// D-DEP-03 (SRD MDL-01, SVC-06), D-PRL-02 (SRD PRL-02, DSC-07): the
+// generation of the withdrawal fence, as the SDD states it for both
+// operators.
+//
+//   - A pool's first declaration is stamped with the current time in Unix
+//     milliseconds, never below the DGD's creation time. When status.l2 and
+//     the declaration ConfigMap are both lost, the next declaration is a
+//     first declaration again: the current time is above any tombstone of
+//     the old pool, so a replica refused with "pool withdrawn" rejoins
+//     without a restart.
+//   - A declaration after an in-place withdrawal (spec.l2 removed and
+//     restored, the routing-key label removed and restored, a refusal
+//     cleared, L2 turned back on) rises to max(floor+1, now ms), so the
+//     replicas pass the tombstone of the withdrawn generation at once.
+//   - Otherwise the generation is the floor: the higher of
+//     status.l2.generation and the declared `pool.json`'s generation. It is
+//     never lowered. A ConfigMap value more than MaxGenerationLead ahead of
+//     the clock or above MaxInt64 is ignored (TrustedGeneration), and the
+//     arithmetic saturates at MaxInt64, so no generation wraps around or
+//     exceeds what status.l2 can hold.
 //
 // NextGeneration returns the generation of the declaration about to be
-// rendered for dgd. previous is status.l2 (nil when absent); current is what
-// dgd's own declaration ConfigMap holds now; now is the clock. The pool was
-// withdrawn in place when the ConfigMap holds no `pool.json` and either exists
-// or status.l2.withdrawnSince is set; the generation then rises to
-// max(floor+1, now ms). Otherwise it is the floor. It returns false when it
-// must fall back to the creation time and dgd has none. dgd and current must
-// not be nil; nothing is mutated.
-func NextGeneration(dgd *v1beta1.DynamoGraphDeployment, previous *v1beta1.L2Status, current *CurrentDeclaration, now time.Time) (uint64, bool) {
-	// The floor: the recorded and the declared generation, else the creation time.
+// rendered for dgd, at most MaxInt64, and whether a ConfigMap generation was
+// ignored. previous is status.l2 (nil when absent); current is what dgd's own
+// declaration ConfigMap holds now; now is the clock. The pool was withdrawn
+// in place when the ConfigMap holds no `pool.json` and either exists or
+// status.l2.withdrawnSince is set. dgd and current must not be nil; nothing
+// is mutated.
+func NextGeneration(dgd *v1beta1.DynamoGraphDeployment, previous *v1beta1.L2Status, current *CurrentDeclaration, now time.Time) (generation uint64, ignored bool) {
+	nowMillis := uint64(max(now.UnixMilli(), 1))
+
+	// The floor: the recorded and the trusted declared generation.
 	var floor uint64
 	if previous != nil && previous.Generation > 0 {
 		floor = uint64(previous.Generation)
 	}
-	if current.Generation != nil {
-		floor = max(floor, *current.Generation)
+	declared, ignored := current.TrustedGeneration(now)
+	if declared != nil {
+		floor = max(floor, *declared)
 	}
+
+	// Nothing kept: a first declaration takes now, never below the creation time.
 	if floor == 0 {
-		created, ok := CreationGeneration(dgd)
-		if !ok {
-			return 0, false
-		}
-		floor = created
+		created, _ := CreationGeneration(dgd)
+		return min(max(nowMillis, created), maxGeneration), ignored
 	}
 
 	// A declaration after an in-place withdrawal rises above the floor, to now.
 	withdrawn := !current.Declared && (current.Exists || (previous != nil && previous.WithdrawnSince != nil))
 	if withdrawn {
-		return max(floor+1, uint64(now.UnixMilli())), true
+		above := floor
+		if floor < maxGeneration {
+			above = floor + 1
+		}
+		return min(max(above, nowMillis), maxGeneration), ignored
 	}
-	return floor, true
+	return min(floor, maxGeneration), ignored
 }
 
 // DeclaredGeneration returns the generation of a rendered `pool.json`, or

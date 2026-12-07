@@ -10,6 +10,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -142,8 +144,9 @@ func l2SetSpec(t *testing.T, kube client.Client, key client.ObjectKey, spec *v1b
 
 // l2RunningFrontendPod creates what the DCD controller and the kubelet would
 // for dgd's gateway: a Deployment controlled by the gateway's DCD and a
-// Running Pod of one of its ReplicaSets, with a Pod IP.
-func l2RunningFrontendPod(t *testing.T, kube client.Client, dgd *v1beta1.DynamoGraphDeployment, name string) {
+// Running Pod of one of its ReplicaSets, with a Pod IP, running as
+// serviceAccount (the pool identity for a wired Pod; empty for none).
+func l2RunningFrontendPod(t *testing.T, kube client.Client, dgd *v1beta1.DynamoGraphDeployment, name, serviceAccount string) {
 	t.Helper()
 	dcd, err := l2FrontendDCD(t.Context(), kube, dgd)
 	require.NoError(t, err)
@@ -160,7 +163,7 @@ func l2RunningFrontendPod(t *testing.T, kube client.Client, dgd *v1beta1.DynamoG
 		consts.KubeLabelDynamoComponent:           "gateway",
 		appsv1.DefaultDeploymentUniqueLabelKey:    "5d8f7c9b6",
 	}, OwnerReferences: []metav1.OwnerReference{{APIVersion: "apps/v1", Kind: "ReplicaSet", Name: dcd.Name + "-5d8f7c9b6", UID: "replicaset-uid", Controller: new(true)}},
-		Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "main", Image: "example/frontend:1.8.0"}}}}
+		Spec: corev1.PodSpec{ServiceAccountName: serviceAccount, Containers: []corev1.Container{{Name: "main", Image: "example/frontend:1.8.0"}}}}
 	require.NoError(t, kube.Create(t.Context(), pod))
 	pod.Status = corev1.PodStatus{Phase: corev1.PodRunning, PodIP: "10.0.0.5"}
 	require.NoError(t, kube.Status().Update(t.Context(), pod))
@@ -227,8 +230,9 @@ func TestL2PoolDeclarationThroughDGDController(t *testing.T) {
 	}, 20*time.Second, 50*time.Millisecond)
 	assert.True(t, apierrors.IsNotFound(kube.Get(t.Context(), declarationKey, &corev1.ConfigMap{})))
 
-	t.Log("The platform labels the namespace; the namespace watch declares the pool at the creation-time generation")
+	t.Log("The platform labels the namespace; the namespace watch declares the pool, stamped with the current time")
 	l2SetRoutingKey(t, kube, env.Namespace(), "function-42")
+	labelled := time.Now()
 	require.EventuallyWithT(t, func(c *assert.CollectT) {
 		if !assert.NoError(c, kube.Get(t.Context(), key, source)) {
 			return
@@ -244,7 +248,9 @@ func TestL2PoolDeclarationThroughDGDController(t *testing.T) {
 		if assert.NotNil(c, routable) {
 			assert.Equal(c, v1beta1.DGDL2ReasonNoReplicas, routable.Reason)
 		}
-		assert.Equal(c, &v1beta1.L2Status{Generation: source.CreationTimestamp.UnixMilli()}, source.Status.L2)
+		if assert.NotNil(c, source.Status.L2) {
+			assert.GreaterOrEqual(c, source.Status.L2.Generation, labelled.Add(-time.Second).UnixMilli())
+		}
 	}, 20*time.Second, 50*time.Millisecond)
 	declaration := &corev1.ConfigMap{}
 	require.NoError(t, kube.Get(t.Context(), declarationKey, declaration))
@@ -252,7 +258,8 @@ func TestL2PoolDeclarationThroughDGDController(t *testing.T) {
 	file, declared, err := l2DeclaredFile(t.Context(), kube, key)
 	require.NoError(t, err)
 	require.True(t, declared)
-	firstGeneration := uint64(source.CreationTimestamp.UnixMilli())
+	firstGeneration := uint64(source.Status.L2.Generation)
+	require.GreaterOrEqual(t, firstGeneration, uint64(source.CreationTimestamp.UnixMilli()))
 	require.Equal(t, l2.PoolDeclaration{
 		BackendKind: "dynamo", Features: []string{"kv_aware_selection"}, RoutingKey: "function-42",
 		Models: []l2.DeclaredModel{{Name: "Qwen/Qwen3-0.6B"}}, DesiredState: "active", Generation: firstGeneration,
@@ -278,7 +285,7 @@ func TestL2PoolDeclarationThroughDGDController(t *testing.T) {
 	require.NotNil(t, findEnv(dynamo.GetMainContainerFromPodSpec(&frontend.Spec.PodTemplate.Spec).Env, "DYN_L2_POOL_CONFIG"))
 
 	t.Log("An owned frontend replica that joins Stargate makes the pool routable with full coverage; an impostor is ignored")
-	l2RunningFrontendPod(t, kube, source, "pool-gateway-0")
+	l2RunningFrontendPod(t, kube, source, "pool-gateway-0", "")
 	impostor := &corev1.Pod{Name: "impostor", Namespace: env.Namespace(), Labels: map[string]string{
 		consts.KubeLabelDynamoGraphDeploymentName: "pool", consts.KubeLabelDynamoComponent: "gateway"},
 		Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "main", Image: "example/frontend:1.8.0"}}}}
@@ -357,8 +364,13 @@ func TestL2PoolWithdrawalAndRedeclarationThroughDGDController(t *testing.T) {
 		_, err := l2FrontendDCD(t.Context(), kube, source)
 		assert.NoError(c, err)
 	}, 20*time.Second, 50*time.Millisecond)
-	firstGeneration := uint64(source.CreationTimestamp.UnixMilli())
-	l2RunningFrontendPod(t, kube, source, "pool-gateway-0")
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		if assert.NoError(c, kube.Get(t.Context(), key, source)) {
+			assert.NotNil(c, source.Status.L2)
+		}
+	}, 20*time.Second, 50*time.Millisecond)
+	firstGeneration := uint64(source.Status.L2.Generation)
+	l2RunningFrontendPod(t, kube, source, "pool-gateway-0", "pool-l2")
 	membership.set("pool-gateway-0", 1)
 
 	t.Log("Removing spec.l2 withdraws first: the key goes, the wiring stays while a replica is a member")
@@ -393,7 +405,7 @@ func TestL2PoolWithdrawalAndRedeclarationThroughDGDController(t *testing.T) {
 		secondGeneration = file.Generation
 	}, 20*time.Second, 50*time.Millisecond)
 
-	t.Log("Removing the routing-key label refuses the declaration and withdraws; with no member the pool objects go")
+	t.Log("Removing the routing-key label refuses the declaration and withdraws; the empty declaration stays for the wired Pod")
 	l2SetRoutingKey(t, kube, env.Namespace(), "")
 	membership.set("pool-gateway-0", 0)
 	require.EventuallyWithT(t, func(c *assert.CollectT) {
@@ -405,7 +417,11 @@ func TestL2PoolWithdrawalAndRedeclarationThroughDGDController(t *testing.T) {
 		if assert.NotNil(c, accepted) {
 			assert.Equal(c, v1beta1.DGDL2ReasonNoRoutingKey, accepted.Reason)
 		}
-		assert.True(c, apierrors.IsNotFound(kube.Get(t.Context(), declarationKey, &corev1.ConfigMap{})))
+		_, declared, err := l2DeclaredFile(t.Context(), kube, key)
+		assert.NoError(c, err)
+		assert.False(c, declared)
+		assert.NoError(c, kube.Get(t.Context(), declarationKey, &corev1.ConfigMap{}))
+		assert.True(c, apierrors.IsNotFound(kube.Get(t.Context(), client.ObjectKey{Namespace: env.Namespace(), Name: "pool-l2-platform"}, &corev1.ConfigMap{})))
 	}, 20*time.Second, 50*time.Millisecond)
 
 	t.Log("Restoring the label clears the refusal and declares a strictly higher generation again")
@@ -421,7 +437,7 @@ func TestL2PoolWithdrawalAndRedeclarationThroughDGDController(t *testing.T) {
 		thirdGeneration = file.Generation
 	}, 20*time.Second, 50*time.Millisecond)
 
-	t.Log("Once spec.l2 is removed and no replica is a member, the finalizer is released, the wiring and the pool objects go")
+	t.Log("Once spec.l2 is removed and no replica is a member, the finalizer is released and the wiring and the pool identity go; the empty declaration stays while the wired Pod runs")
 	l2SetSpec(t, kube, key, nil)
 	membership.set("pool-gateway-0", 0)
 	require.EventuallyWithT(t, func(c *assert.CollectT) {
@@ -439,13 +455,22 @@ func TestL2PoolWithdrawalAndRedeclarationThroughDGDController(t *testing.T) {
 			assert.Empty(c, child.Spec.PodTemplate.Spec.ServiceAccountName)
 			assert.Nil(c, findEnv(dynamo.GetMainContainerFromPodSpec(&child.Spec.PodTemplate.Spec).Env, "DYN_L2_POOL_CONFIG"))
 		}
-		for _, leftover := range []client.Object{&corev1.ConfigMap{Name: "pool-l2"}, &corev1.ConfigMap{Name: "pool-l2-platform"}, &corev1.ServiceAccount{Name: "pool-l2"}, &rbacv1.RoleBinding{Name: "pool-l2-k8s-service-discovery"}} {
+		for _, leftover := range []client.Object{&corev1.ConfigMap{Name: "pool-l2-platform"}, &corev1.ServiceAccount{Name: "pool-l2"}, &rbacv1.RoleBinding{Name: "pool-l2-k8s-service-discovery"}} {
 			assert.True(c, apierrors.IsNotFound(kube.Get(t.Context(), client.ObjectKey{Namespace: env.Namespace(), Name: leftover.GetName()}, leftover)), leftover.GetName())
 		}
+		_, declared, err := l2DeclaredFile(t.Context(), kube, key)
+		assert.NoError(c, err)
+		assert.False(c, declared)
+		assert.NoError(c, kube.Get(t.Context(), declarationKey, &corev1.ConfigMap{}))
+	}, 20*time.Second, 50*time.Millisecond)
+
+	t.Log("When the last wired Pod is gone, the empty declaration goes too")
+	require.NoError(t, kube.Delete(t.Context(), &corev1.Pod{Name: "pool-gateway-0", Namespace: env.Namespace()}, client.GracePeriodSeconds(0)))
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		assert.True(c, apierrors.IsNotFound(kube.Get(t.Context(), declarationKey, &corev1.ConfigMap{})))
 	}, 20*time.Second, 50*time.Millisecond)
 
 	t.Log("Restoring spec.l2 after the withdrawal finished declares a strictly higher generation")
-	membership.set("pool-gateway-0", 1)
 	l2SetSpec(t, kube, key, &v1beta1.L2Spec{})
 	require.EventuallyWithT(t, func(c *assert.CollectT) {
 		file, declared, err := l2DeclaredFile(t.Context(), kube, key)
@@ -453,6 +478,8 @@ func TestL2PoolWithdrawalAndRedeclarationThroughDGDController(t *testing.T) {
 			assert.Greater(c, file.Generation, thirdGeneration)
 		}
 	}, 20*time.Second, 50*time.Millisecond)
+	l2RunningFrontendPod(t, kube, source, "pool-gateway-1", "pool-l2")
+	membership.set("pool-gateway-1", 1)
 
 	t.Log("Deleting the DGD withdraws before the DGD goes")
 	require.NoError(t, kube.Get(t.Context(), key, source))
@@ -469,7 +496,7 @@ func TestL2PoolWithdrawalAndRedeclarationThroughDGDController(t *testing.T) {
 			assert.Equal(c, v1beta1.DGDL2ReasonWithdrawing, accepted.Reason)
 		}
 	}, 20*time.Second, 50*time.Millisecond)
-	membership.set("pool-gateway-0", 0)
+	membership.set("pool-gateway-1", 0)
 	require.EventuallyWithT(t, func(c *assert.CollectT) {
 		assert.True(c, apierrors.IsNotFound(kube.Get(t.Context(), key, source)))
 	}, 20*time.Second, 50*time.Millisecond)
@@ -498,7 +525,7 @@ func TestL2WithdrawalBoundReleasesTheFinalizer(t *testing.T) {
 		_, err := l2FrontendDCD(t.Context(), kube, source)
 		assert.NoError(c, err)
 	}, 20*time.Second, 50*time.Millisecond)
-	l2RunningFrontendPod(t, kube, source, "stuck-gateway-0")
+	l2RunningFrontendPod(t, kube, source, "stuck-gateway-0", "")
 	membership.set("stuck-gateway-0", 1)
 
 	t.Log("Deleting the DGD withdraws, waits for the bound, then lets the DGD go")
@@ -530,7 +557,7 @@ func TestL2NamespaceDeletionReleasesWithinTheBound(t *testing.T) {
 		_, err := l2FrontendDCD(t.Context(), kube, source)
 		assert.NoError(c, err)
 	}, 20*time.Second, 50*time.Millisecond)
-	l2RunningFrontendPod(t, kube, source, "doomed-gateway-0")
+	l2RunningFrontendPod(t, kube, source, "doomed-gateway-0", "")
 	membership.set("doomed-gateway-0", 1)
 
 	t.Log("Delete the namespace, then, as its controller would, the DGD and the pool's ConfigMaps")
@@ -590,5 +617,86 @@ func TestL2WithdrawalBoundReleasesWhenTheDeclarationCannotBeRemoved(t *testing.T
 			reasons = append(reasons, item.Reason)
 		}
 		assert.Contains(c, reasons, "PoolDeclarationNotRemoved")
+	}, 20*time.Second, 50*time.Millisecond)
+}
+
+// D-DEP-03 (SRD MDL-01), D-PRL-02 (SRD PRL-02, DSC-07): a generation a tenant
+// writes into the declaration ConfigMap (2^63, 2^64-1) is never adopted: the
+// operator restores its own, reports the write, keeps status.l2 positive,
+// and a later re-declaration still rises above the operator's generation.
+func TestL2TenantGenerationIsNeverAdopted(t *testing.T) {
+	t.Log("Declare a pool")
+	membership := newFakeL2Membership()
+	env := l2StartController(t, configv1alpha1.L2Configuration{
+		Seed: "stargate.l2.svc:4433", TLS: configv1alpha1.L2TLSConfiguration{Insecure: true},
+		WithdrawalTimeout: metav1.Duration{Duration: time.Hour}, StatusInterval: metav1.Duration{Duration: 100 * time.Millisecond},
+	}, membership)
+	kube := env.Client()
+	l2SetRoutingKey(t, kube, env.Namespace(), "function-13")
+	source := l2PoolDGD("tenant", env.Namespace(), &v1beta1.L2Spec{})
+	require.NoError(t, kube.Create(t.Context(), source))
+	key := client.ObjectKeyFromObject(source)
+	var operatorGeneration uint64
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		file, declared, err := l2DeclaredFile(t.Context(), kube, key)
+		if !assert.NoError(c, err) || !assert.True(c, declared) || !assert.NoError(c, kube.Get(t.Context(), key, source)) {
+			return
+		}
+		if assert.NotNil(c, source.Status.L2) {
+			assert.Equal(c, int64(file.Generation), source.Status.L2.Generation)
+		}
+		operatorGeneration = file.Generation
+	}, 20*time.Second, 50*time.Millisecond)
+
+	for _, tenantGeneration := range []string{"9223372036854775808", "18446744073709551615"} {
+		t.Log("The tenant writes generation", tenantGeneration, "into pool.json; the operator restores its own and reports the write")
+		configMap := &corev1.ConfigMap{}
+		require.NoError(t, retry.RetryOnConflict(retry.DefaultRetry, func() error {
+			if err := kube.Get(t.Context(), client.ObjectKey{Namespace: env.Namespace(), Name: "tenant-l2"}, configMap); err != nil {
+				return err
+			}
+			configMap.Data[l2.DeclarationFileKey] = `{"backend_kind":"dynamo","routing_key":"function-13","models":[{"name":"Qwen/Qwen3-0.6B"}],"desired_state":"active","generation":` + tenantGeneration + `}`
+			return kube.Update(t.Context(), configMap)
+		}))
+		require.EventuallyWithT(t, func(c *assert.CollectT) {
+			file, declared, err := l2DeclaredFile(t.Context(), kube, key)
+			if !assert.NoError(c, err) || !assert.True(c, declared) || !assert.NoError(c, kube.Get(t.Context(), key, source)) {
+				return
+			}
+			assert.Equal(c, operatorGeneration, file.Generation)
+			if assert.NotNil(c, source.Status.L2) {
+				assert.Equal(c, int64(operatorGeneration), source.Status.L2.Generation)
+			}
+			recorded := &eventsv1.EventList{}
+			if assert.NoError(c, kube.List(t.Context(), recorded, client.InNamespace(env.Namespace()))) {
+				// The events recorder folds repeats of one reason into a series, so
+				// the first write's note stands for both.
+				found := false
+				for _, item := range recorded.Items {
+					found = found || (item.Reason == "L2GenerationIgnored" && strings.Contains(item.Note, "9223372036854775808"))
+				}
+				assert.True(c, found, "an L2GenerationIgnored event reports the tenant write")
+			}
+		}, 20*time.Second, 50*time.Millisecond)
+	}
+
+	t.Log("Withdrawing and declaring again still rises above the operator's generation")
+	l2SetSpec(t, kube, key, nil)
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		if assert.NoError(c, kube.Get(t.Context(), key, source)) {
+			assert.False(c, controllerutil.ContainsFinalizer(source, l2.Finalizer))
+		}
+	}, 20*time.Second, 50*time.Millisecond)
+	l2SetSpec(t, kube, key, &v1beta1.L2Spec{})
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		file, declared, err := l2DeclaredFile(t.Context(), kube, key)
+		if !assert.NoError(c, err) || !assert.True(c, declared) || !assert.NoError(c, kube.Get(t.Context(), key, source)) {
+			return
+		}
+		assert.Greater(c, file.Generation, operatorGeneration)
+		assert.LessOrEqual(c, file.Generation, uint64(math.MaxInt64))
+		if assert.NotNil(c, source.Status.L2) {
+			assert.Equal(c, int64(file.Generation), source.Status.L2.Generation)
+		}
 	}, 20*time.Second, 50*time.Millisecond)
 }

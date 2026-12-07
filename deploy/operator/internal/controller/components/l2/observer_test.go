@@ -88,8 +88,16 @@ func TestObserverPassesOwnPodsReuseAndEvents(t *testing.T) {
 				OwnerReferences: controllerRef("nvidia.com/v1beta1", "DynamoGraphDeployment", "graph", graphUID)},
 			&grovev1alpha1.PodClique{Name: "graph-0-frontend", Namespace: "ns", UID: "clique-uid",
 				OwnerReferences: controllerRef("grove.io/v1alpha1", "PodCliqueSet", "graph", "pcs-uid")},
+			&grovev1alpha1.PodCliqueScalingGroup{Name: "graph-0-group", Namespace: "ns", UID: "group-uid",
+				OwnerReferences: controllerRef("grove.io/v1alpha1", "PodCliqueSet", "graph", "pcs-uid")},
+			&grovev1alpha1.PodClique{Name: "graph-0-group-0-frontend", Namespace: "ns", UID: "grouped-clique-uid",
+				OwnerReferences: controllerRef("grove.io/v1alpha1", "PodCliqueScalingGroup", "graph-0-group", "group-uid")},
+			&appsv1.Deployment{Name: "stale-frontend", Namespace: "ns", UID: "stale-deploy-uid",
+				OwnerReferences: controllerRef("nvidia.com/v1beta1", "DynamoComponentDeployment", "graph-frontend", "old-dcd-uid")},
 			frontendPod("deployment-pod", "abc12", controllerRef("apps/v1", "ReplicaSet", "graph-frontend-abc12", "rs-uid")),
 			frontendPod("clique-pod", "", controllerRef("grove.io/v1alpha1", "PodClique", "graph-0-frontend", "clique-uid")),
+			frontendPod("grouped-clique-pod", "", controllerRef("grove.io/v1alpha1", "PodClique", "graph-0-group-0-frontend", "grouped-clique-uid")),
+			frontendPod("other-incarnation", "abc12", controllerRef("apps/v1", "ReplicaSet", "stale-frontend-abc12", "rs3-uid")),
 			frontendPod("unowned", "", nil),
 			frontendPod("foreign-deployment", "abc12", controllerRef("apps/v1", "ReplicaSet", "foreign-abc12", "rs2-uid")),
 			frontendPod("forged-hash", "zzz", controllerRef("apps/v1", "ReplicaSet", "graph-frontend-abc12", "rs-uid")),
@@ -97,19 +105,22 @@ func TestObserverPassesOwnPodsReuseAndEvents(t *testing.T) {
 	membership := &fakeMembership{readings: map[string]ReplicaMembership{}, failing: map[string]bool{}}
 	membership.set("deployment-pod", ReplicaMembership{Proxy: true, Member: 1}, false)
 	membership.set("clique-pod", ReplicaMembership{Proxy: true, NotMember: 1}, false)
+	membership.set("grouped-clique-pod", ReplicaMembership{Proxy: true, NotMember: 1}, false)
 	observer := NewObserver(reader, membership.scrape, 10*time.Second)
 	clock := time.Date(2026, 12, 6, 10, 0, 0, 0, time.UTC)
 	observer.now = func() time.Time { return clock }
 	graph := types.NamespacedName{Namespace: "ns", Name: "graph"}
 	observer.Track(ObserverTarget{Graph: graph, UID: graphUID, Frontends: []string{"frontend"}})
 
-	t.Log("A pass reads only the Pods whose controller chain reaches the graph, and wakes the graph")
+	t.Log("A pass reads only the Pods whose controller chain reaches the graph, also through a PodCliqueScalingGroup, and wakes the graph")
+	t.Log("A Deployment controlled by another incarnation of the frontend DCD does not count")
 	observer.Observe(t.Context(), graph)
 	snapshot, found := observer.Snapshot(graph)
 	require.True(t, found)
 	require.Equal(t, []PodReading{
 		{Pod: "clique-pod", UID: "clique-pod-uid", Running: true, Scraped: true, Membership: ReplicaMembership{Pod: "clique-pod", Proxy: true, NotMember: 1}},
 		{Pod: "deployment-pod", UID: "deployment-pod-uid", Running: true, Scraped: true, Membership: ReplicaMembership{Pod: "deployment-pod", Proxy: true, Member: 1}},
+		{Pod: "grouped-clique-pod", UID: "grouped-clique-pod-uid", Running: true, Scraped: true, Membership: ReplicaMembership{Pod: "grouped-clique-pod", Proxy: true, NotMember: 1}},
 	}, snapshot.Pods)
 	require.Len(t, observer.Events(), 1)
 	<-observer.Events()

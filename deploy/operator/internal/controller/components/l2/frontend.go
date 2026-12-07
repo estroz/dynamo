@@ -42,17 +42,17 @@ const (
 	// owner arguments with it on an L2 frontend.
 	ArgPrefix = "--l2-"
 
-	// SessionAffinityEnvPrefix and SessionAffinityArgPrefix name the router's
-	// session affinity settings, which the operator owns on an L2 frontend;
-	// admission refuses owner variables and flags with them.
-	SessionAffinityEnvPrefix = "DYN_ROUTER_SESSION_AFFINITY_"
-	SessionAffinityArgPrefix = "--router-session-affinity-"
-
-	// Session affinity settings of the frontend's router
-	// (components/src/dynamo/common/configuration/groups/router_args.py).
-	envSessionAffinityMode = "DYN_ROUTER_SESSION_AFFINITY_MODE"
-	envSessionAffinityTTL  = "DYN_ROUTER_SESSION_AFFINITY_TTL_SECS"
-	sessionAffinitySoft    = "soft"
+	// The session affinity settings of the frontend's router
+	// (components/src/dynamo/common/configuration/groups/router_args.py) that
+	// the operator owns on an L2 frontend, as variables and as flags; admission
+	// refuses owner copies on the frontend. The table size
+	// (`--router-session-affinity-max-entries`) stays the owner's: an L2 pool
+	// may need a larger table.
+	EnvSessionAffinityMode  = "DYN_ROUTER_SESSION_AFFINITY_MODE"
+	EnvSessionAffinityTTL   = "DYN_ROUTER_SESSION_AFFINITY_TTL_SECS"
+	FlagSessionAffinityMode = "--router-session-affinity-mode"
+	FlagSessionAffinityTTL  = "--router-session-affinity-ttl-secs"
+	sessionAffinitySoft     = "soft"
 	// DefaultSessionAffinityTTLSeconds is the session affinity idle TTL when
 	// spec.l2 sets none (D-PXY-08, Proposed 900 s).
 	DefaultSessionAffinityTTLSeconds int32 = 900
@@ -194,7 +194,7 @@ func (w *FrontendWiring) Apply(component *v1beta1.DynamoComponentDeploymentShare
 	}
 	// D-SG-32 (SRD PXY-14): the affinity TTL is owned even when affinity is off,
 	// so an owner TTL cannot turn it back on.
-	owned[envSessionAffinityTTL] = true
+	owned[EnvSessionAffinityTTL] = true
 	for _, binding := range main.Env {
 		if !owned[binding.Name] {
 			bindings = append(bindings, binding)
@@ -233,9 +233,9 @@ func (w *FrontendWiring) environment() []corev1.EnvVar {
 	// D-SG-32 (SRD SEL-05, SEL-06, PXY-14, UC-1): always soft, never hard
 	// pinning, which would override the pool's load-based admission; the TTL
 	// turns affinity on (the router leaves it off without one).
-	env = append(env, corev1.EnvVar{Name: envSessionAffinityMode, Value: sessionAffinitySoft})
+	env = append(env, corev1.EnvVar{Name: EnvSessionAffinityMode, Value: sessionAffinitySoft})
 	if w.SessionAffinityEnabled {
-		env = append(env, corev1.EnvVar{Name: envSessionAffinityTTL, Value: strconv.Itoa(int(w.SessionAffinityTTLSeconds))})
+		env = append(env, corev1.EnvVar{Name: EnvSessionAffinityTTL, Value: strconv.Itoa(int(w.SessionAffinityTTLSeconds))})
 	}
 	return env
 }

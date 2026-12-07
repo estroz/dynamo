@@ -174,6 +174,12 @@ func TestSnapshotWithdrawn(t *testing.T) {
 			{Pod: "f-0", Running: true, Reused: true}}},
 		{name: "an unreadable replica holds the removal", at: after, pods: []PodReading{
 			{Pod: "f-0", Running: true}, {Pod: "f-1", Running: true, Scraped: true}}},
+		{name: "a joining replica may still be accepted", at: after, pods: []PodReading{
+			{Pod: "f-0", Running: true, Scraped: true, Membership: ReplicaMembership{Proxy: true, Joining: 1, NotMember: 1}}}},
+		{name: "an unresponsive replica may rejoin when Stargate answers", at: after, pods: []PodReading{
+			{Pod: "f-0", Running: true, Scraped: true, Membership: ReplicaMembership{Proxy: true, Unresponsive: 1}}}},
+		{name: "a replica without a pool proxy has left", at: after, want: true, pods: []PodReading{
+			{Pod: "f-0", Running: true, Scraped: true, Membership: ReplicaMembership{}}}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			t.Log("Decide the withdrawal from one pass")

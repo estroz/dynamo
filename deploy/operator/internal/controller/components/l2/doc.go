@@ -7,13 +7,15 @@
 //
 // SDD 5 items implemented here:
 //   - D-DEP-03 (SRD MDL-01, SVC-06, MDL-06): the operator, not the owner,
-//     produces every pool component. The declaration's generation starts at
-//     the DGD's creation time in Unix milliseconds, never
-//     metadata.generation, and rises to the current time, at least one above
-//     the last, whenever the pool is declared again after an in-place
-//     withdrawal. It is kept in status.l2.generation and never lowered: its
-//     floor is the higher of that and the generation in the declaration
-//     ConfigMap's `pool.json`, the creation time only when both are lost.
+//     produces every pool component. The first declaration's generation is
+//     the current time in Unix milliseconds (never below the DGD's creation
+//     time, never metadata.generation); a declaration after an in-place
+//     withdrawal rises to the current time, at least one above the last. It
+//     is kept in status.l2.generation and never lowered: its floor is the
+//     higher of that and the generation in the declaration ConfigMap's
+//     `pool.json`, which is ignored when a tenant wrote it (more than
+//     MaxGenerationLead ahead, or above MaxInt64); the arithmetic saturates.
+//     With both lost the next declaration is a first declaration again.
 //     D-PRL-02 (SRD PRL-02, DSC-07) fences withdrawals with it.
 //   - D-DEP-08 (SRD MDL-11, MDL-12, UC-2, UC-4): the owner writes only models,
 //     features, weight and sessionAffinity; the routing key comes from the
@@ -34,9 +36,13 @@
 //   - D-DEP-13 (SRD MDL-16, PRL-02): withdrawal removes the `pool.json` key,
 //     never the ConfigMap, and the finalizer `l2.nvidia.com/pool` is the
 //     durable marker that the frontend carries L2 wiring. The finalizer is
-//     held until every running frontend Pod was read in one pass and is a
-//     member of nothing, or until the bound, measured from the DGD's deletion
-//     or status.l2.withdrawnSince, never from a write.
+//     held until every running frontend Pod was read in one pass and has
+//     left (a member of none, and neither joining nor unresponsive), or until
+//     the bound, measured from the DGD's deletion or status.l2.withdrawnSince
+//     (restarted when pool.json is still declared), never from a write. After
+//     an in-place release the empty declaration ConfigMap stays until no Pod
+//     runs as the pool identity, since a deleted ConfigMap leaves the mounted
+//     file in place.
 //   - D-DEP-16 (SRD BKD-05, BKD-07, UC-7): declared features are the
 //     intersection of what the Dynamo frontend supports, what the platform
 //     allows and what the owner requested.
