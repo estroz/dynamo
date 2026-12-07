@@ -320,6 +320,13 @@ pub(crate) fn is_higher_generation(new: Option<u64>, than: Option<u64>) -> bool 
 }
 
 impl Shared {
+    /// Whether the role has had no declaration yet ([`RelayRole::builder_undeclared`]). Written
+    /// only under the `phase` lock: read it while holding a borrow of `phase` for the value that
+    /// goes with that phase.
+    pub(crate) fn is_undeclared(&self) -> bool {
+        self.undeclared.load(Ordering::Relaxed)
+    }
+
     // D-PRL-02 (SRD PRL-02, DSC-07): a Stargate replica holds the pool's tombstone.
     /// A Stargate replica refused an announcement with `pool withdrawn`: a sibling replica
     /// withdrew the pool, at `generation` (the tombstone's). The role withdraws at it: every
@@ -556,7 +563,10 @@ impl RelayRole {
     /// generation, with or without one ([`Self::would_rejoin`] answers so): the replica never
     /// announced, so no withdrawal of its own stands in the way (Stargate's fence still applies,
     /// and a `pool withdrawn` refusal then withdraws the role as usual). The embedder handles
-    /// the start as after a withdrawal: no tunnels until the role leaves `Withdrawn`.
+    /// the start as after a withdrawal: no tunnels until the role leaves `Withdrawn`. A stream
+    /// opened meanwhile anyway sends nothing, and its status reads
+    /// `MemberState::NotMember { reason: NO_DECLARATION }` (refusal code `other`), never
+    /// `pool withdrawn`: a pool that was never declared is not reported as withdrawn.
     pub fn builder_undeclared(
         backend_kind: BackendKind,
         load: Arc<dyn LoadSource>,
@@ -918,7 +928,9 @@ pub struct Withdrawal {
 }
 
 /// The [`RolePhase::Withdrawn`] reason of a role built without a declaration
-/// ([`RelayRole::builder_undeclared`]) until its first declaration.
+/// ([`RelayRole::builder_undeclared`]) until its first declaration, and the
+/// [`MemberState::NotMember`] reason of a stream opened meanwhile (refusal code `other`,
+/// [`crate::control::refusal_code`]).
 pub const NO_DECLARATION: &str = "no pool declaration";
 
 /// How [`RelayRole::await_withdrawn`] ended.

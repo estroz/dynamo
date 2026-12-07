@@ -83,12 +83,13 @@
 //! the declaration fits one `poolHello` with this replica's ID, so a bad file fails startup. The
 //! running tunnel watches the file and announces changes (`super::start`).
 //!
-//! A file that does not exist at start (D-PRL-02, D-PRL-06; for example a ConfigMap whose key the
-//! operator has not written yet, or removed) does not fail startup: the frontend starts
-//! withdrawn. It announces nothing and dials no Stargate replica, `/health` is ready for direct
+//! A file that does not exist at start, in a directory that does (D-PRL-02, D-PRL-06; for
+//! example a ConfigMap volume whose key the operator has not written yet, or removed), does not
+//! fail startup: the frontend starts withdrawn. It announces nothing and dials no Stargate replica, `/health` is ready for direct
 //! clients (as after a withdraw, D-PXY-05), and the first valid declaration that appears joins,
-//! with or without a `generation`. A file that exists but cannot be read or is not a valid
-//! declaration still fails startup. The frontend reports itself withdrawn meanwhile
+//! with or without a `generation`. A missing directory (a mistyped `--l2-pool-config`, or a
+//! volume that was never mounted) still fails startup, as does a file that exists but cannot be
+//! read or is not a valid declaration. The frontend reports itself withdrawn meanwhile
 //! (`dynamo_frontend_l2_withdrawn{cause="undeclared"}`, `super::metrics`).
 //!
 //! Design note (D-PRL-02, D-PXY-05): the SDD does not say what a proxy does when its declaration
@@ -97,7 +98,11 @@
 //! declaration to announce and nothing to withdraw, the frontend keeps serving direct clients,
 //! and a pod restarted during a removal neither crash-loops nor announces a deleted pool. A
 //! frontend that never announced withdrew nothing, so any valid declaration joins, without
-//! waiting for a higher generation.
+//! waiting for a higher generation. Only a missing file counts: the directory it is in must
+//! exist (a ConfigMap volume's mount point exists without the key), so a mistyped path or a
+//! volume that was never mounted still fails startup instead of leaving a replica ready and
+//! undeclared for ever. This needs the volume to mount the whole ConfigMap (no `items` naming
+//! the key, or `optional`): with `items` naming a removed key, the kubelet does not start the pod.
 //!
 //! Withdrawing a pool (D-PRL-02, SRD PRL-02): a declaration file that disappears (missing on two
 //! polls in a row, about 10 s) is a deleted declaration, and every replica sends `withdraw`, which
@@ -121,7 +126,7 @@
 //! Design note (D-PRL-06): the SDD leaves the file format open; JSON is used because both proxies
 //! already link `serde_json` and a Helm value renders to it with `toJson`.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use dynamo_pool_link::auth::TokenProvider;
@@ -467,8 +472,10 @@ impl L2Settings {
         }
 
         // D-PRL-06 (SRD DSC-11): pool-link's bounded reader, with the `poolHello` size check.
-        // D-PRL-02 (SRD PRL-02, DSC-07): a file that does not exist yet starts the frontend
-        // withdrawn; any other read or parse error fails startup.
+        // D-PRL-02 (SRD PRL-02, DSC-07): a file that does not exist yet, in a directory that
+        // does (a ConfigMap volume without the key), starts the frontend withdrawn; a missing
+        // directory (a mistyped path, a volume that was never mounted), and any other read or
+        // parse error, fails startup.
         let pool = match read_declaration(pool_path, BackendKind::Dynamo, &replica_id) {
             Ok(read) => {
                 if !read.unknown_features.is_empty() {
@@ -480,12 +487,18 @@ impl L2Settings {
                 }
                 Some(read.declaration)
             }
-            Err(error) if error.is_not_found() => {
+            Err(error) if error.is_not_found() && is_directory(declaration_dir(pool_path)) => {
+                let dir = declaration_dir(pool_path);
                 tracing::warn!(
                     path = %pool_path.display(),
-                    "the L2 pool declaration does not exist yet; the frontend starts withdrawn: \
-                     it announces nothing and dials no Stargate replica until a valid \
-                     declaration appears there, and serves direct HTTP clients meanwhile"
+                    dir = %dir.display(),
+                    "the L2 pool declaration {} does not exist yet, but its directory {} does; \
+                     the frontend starts withdrawn: it announces nothing and dials no Stargate \
+                     replica until a valid declaration appears at {}, and serves direct HTTP \
+                     clients meanwhile",
+                    pool_path.display(),
+                    dir.display(),
+                    pool_path.display(),
                 );
                 None
             }
@@ -501,6 +514,19 @@ impl L2Settings {
             input_tps_capacity: self.input_tps_capacity,
         }))
     }
+}
+
+/// The directory the declaration file is in: a ConfigMap volume's mount point exists even when
+/// the declaration's key is absent.
+fn declaration_dir(path: &Path) -> &Path {
+    match path.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir,
+        _ => Path::new("."),
+    }
+}
+
+fn is_directory(path: &Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|metadata| metadata.is_dir())
 }
 
 /// Which seed the settings name, before the trust is read.
@@ -845,7 +871,8 @@ mod tests {
     }
 
     // D-PRL-02 (SRD PRL-02, DSC-07), D-PRL-06 (SRD DSC-11): a declaration file that does not exist
-    // yet resolves without a declaration (the frontend starts withdrawn); its path is kept.
+    // yet, in a directory that does, resolves without a declaration (the frontend starts
+    // withdrawn); its path is kept.
     #[test]
     fn a_missing_declaration_resolves_without_one() {
         let dir = tempfile::tempdir().unwrap();
@@ -859,6 +886,41 @@ mod tests {
         let config = settings.resolve(lookup(&[])).unwrap().unwrap();
         assert!(config.pool.is_none());
         assert_eq!(config.pool_path, path);
+    }
+
+    // D-PRL-02 (SRD PRL-02, DSC-07): the directory checked is the file's parent, the current
+    // directory for a bare file name.
+    #[test]
+    fn the_declaration_directory_is_the_files_parent() {
+        assert_eq!(
+            declaration_dir(Path::new("/etc/l2/pool.json")),
+            Path::new("/etc/l2")
+        );
+        assert_eq!(declaration_dir(Path::new("pool.json")), Path::new("."));
+        assert!(is_directory(Path::new(".")));
+        let file = pool_file(POOL);
+        assert!(!is_directory(file.path()), "a file is not a directory");
+    }
+
+    // D-PRL-02 (SRD PRL-02, DSC-07): a missing declaration whose directory is missing too (a
+    // mistyped path, a volume never mounted) fails startup, naming the path.
+    #[test]
+    fn a_missing_declaration_directory_fails_startup() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("l2-typo").join("pool.json");
+        let settings = L2Settings::from_lookup(lookup(&[
+            (DYN_L2_SEED, "127.0.0.1:4433"),
+            (DYN_L2_POOL_CONFIG, path.to_str().unwrap()),
+            (DYN_L2_TLS_INSECURE, "1"),
+            (DYN_L2_REPLICA_ID, "pod-1"),
+        ]));
+        let error = settings.resolve(lookup(&[])).unwrap_err();
+        assert!(
+            matches!(&error, L2ConfigError::Declaration(error) if error.is_not_found()),
+            "{error}"
+        );
+        let message = error.to_string();
+        assert!(message.contains(path.to_str().unwrap()), "{message}");
     }
 
     // D-PRL-06 (SRD DSC-11): the file is read by pool-link's parser with this proxy's kind.

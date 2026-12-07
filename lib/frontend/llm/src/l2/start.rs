@@ -489,7 +489,8 @@ pub fn start(
 /// `/health` membership condition and registers the
 /// role's and the tunnel's metrics. Spawns one task, which waits for `options.initial_sync`
 /// (bounded) before it dials; must be called inside a Tokio runtime. Fails when the client
-/// configuration, the target, the declaration or the timing is invalid.
+/// configuration, the target, the declaration or the timing is invalid, or when there is neither
+/// a `declaration` nor a `declaration_file` (such a role could never join).
 pub fn start_tunnel(
     service: &HttpService,
     target: ReplicaTarget,
@@ -620,6 +621,13 @@ fn start_links(
     declaration_file: Option<PathBuf>,
     options: L2StartOptions,
 ) -> anyhow::Result<L2Tunnel> {
+    // D-PRL-02 (SRD PRL-02, DSC-07): a role without a declaration joins only through its file.
+    if declaration.is_none() && declaration_file.is_none() {
+        anyhow::bail!(
+            "an L2 pool proxy started without a pool declaration needs its declaration file: it \
+             joins when a valid declaration appears there"
+        );
+    }
     let stop_bound = client_config.drain_timeout
         + client_config.connect_timeout
         + client_config.close_linger

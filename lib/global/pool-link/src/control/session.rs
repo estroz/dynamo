@@ -28,7 +28,9 @@ use tracing::{debug, info, warn};
 
 use crate::auth::refresh_time;
 use crate::client::{BackoffConfig, ControlContext, jittered_delay, random_unit};
-use crate::control::role::{Counters, MemberState, RolePhase, Shared, is_higher_generation};
+use crate::control::role::{
+    Counters, MemberState, NO_DECLARATION, RolePhase, Shared, is_higher_generation,
+};
 use crate::state::PoolShare;
 use crate::wire::ProtocolError;
 use crate::wire::control::{
@@ -546,8 +548,22 @@ impl Session {
 
     // D-PRL-01 (SRD PRL-01, DSC-04), D-PRL-03 (SRD PRL-03): hello, then every model's state.
     fn start(&mut self) {
-        if matches!(self.phase(), RolePhase::Withdrawn { .. }) {
-            // The pool's declaration is gone: nothing to announce, nothing to withdraw.
+        // D-PRL-02 (SRD PRL-02, DSC-07), D-DEP-12 (SRD MDL-15, OBS-11): the status reason, read
+        // with the phase it explains. A role that has had no declaration yet withdrew nothing: its
+        // streams read `NO_DECLARATION` (code `other`), never `pool withdrawn`.
+        let withdrawn = {
+            let phase = self.shared.phase.borrow();
+            matches!(*phase, RolePhase::Withdrawn { .. }).then(|| {
+                if self.shared.is_undeclared() {
+                    NO_DECLARATION
+                } else {
+                    POOL_WITHDRAWN
+                }
+            })
+        };
+        if let Some(reason) = withdrawn {
+            // The pool's declaration is gone, or not there yet: nothing to announce, nothing to
+            // withdraw.
             self.quiet = true;
             self.withdrawn = true;
             self.shared.update_session(self.id, |report| {
@@ -555,7 +571,7 @@ impl Session {
                 report.draining_reported = true;
             });
             self.set_state(MemberState::NotMember {
-                reason: POOL_WITHDRAWN.to_owned(),
+                reason: reason.to_owned(),
             });
             return;
         }

@@ -2585,6 +2585,22 @@ async fn an_undeclared_role_announces_nothing_until_its_first_declaration() {
             .is_err(),
         "no control frame"
     );
+    // D-DEP-12 (SRD MDL-15, OBS-11): its status says the role has no declaration (code `other`),
+    // never that the pool was withdrawn.
+    let role = harness.role.clone();
+    wait_until("the stream's status", move || {
+        role.status()
+            == BTreeMap::from([(
+                STARGATE_ID.to_owned(),
+                MemberState::NotMember {
+                    reason: NO_DECLARATION.to_owned(),
+                },
+            )])
+    })
+    .await;
+    for state in harness.role.status().values() {
+        assert_eq!(state.refusal_code(), Some(REFUSAL_OTHER));
+    }
 
     // An invalid declaration is refused and changes nothing.
     assert!(
