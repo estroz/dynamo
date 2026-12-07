@@ -32,6 +32,7 @@ use tracing::{debug, info, warn};
 
 use crate::auth::TokenProvider;
 use crate::client::{Backoff, BackoffConfig};
+use crate::control::{SEED_IDENTITY_MAY_NOT_READ, SEED_TOKEN_NOT_ACCEPTED};
 use crate::discovery::DiscoveryError;
 use crate::discovery::list::{Replica, ReplicaList, V2Applied, WATCH_STARGATES_VERSION};
 use crate::discovery::pb::stargate_control_plane_client::StargateControlPlaneClient;
@@ -250,6 +251,9 @@ pub enum DiscoveryStatus {
 #[derive(Debug, Clone)]
 pub struct ReplicaListWatch {
     receiver: watch::Receiver<ReplicaList>,
+    /// The follower's status, for a [`crate::discovery::TunnelSet`] that reports the seed's
+    /// credential refusals.
+    status: watch::Receiver<DiscoveryStatus>,
 }
 
 impl ReplicaListWatch {
@@ -271,6 +275,11 @@ impl ReplicaListWatch {
 
     pub(crate) fn borrow_and_update(&mut self) -> ReplicaList {
         self.receiver.borrow_and_update().clone()
+    }
+
+    /// The follower's status, from the [`Discovery`] this watch came from.
+    pub(crate) fn status(&self) -> watch::Receiver<DiscoveryStatus> {
+        self.status.clone()
     }
 }
 
@@ -340,8 +349,8 @@ impl Failure {
     fn from_status(status: &tonic::Status) -> Self {
         let message: String = status.message().chars().take(MAX_REASON_CHARS).collect();
         let (refused, what) = match status.code() {
-            Code::Unauthenticated => (false, "the pool token was not accepted"),
-            Code::PermissionDenied => (true, "the pool identity may not read the replica list"),
+            Code::Unauthenticated => (false, SEED_TOKEN_NOT_ACCEPTED),
+            Code::PermissionDenied => (true, SEED_IDENTITY_MAY_NOT_READ),
             Code::InvalidArgument => (true, "the seed refused the WatchStargates v2 request"),
             Code::Unimplemented => (true, "the seed does not serve WatchStargates"),
             Code::ResourceExhausted => (false, "the seed is at its stream limit"),
@@ -381,6 +390,7 @@ impl Discovery {
     pub fn subscribe(&self) -> ReplicaListWatch {
         ReplicaListWatch {
             receiver: self.inner.list.subscribe(),
+            status: self.inner.status.subscribe(),
         }
     }
 

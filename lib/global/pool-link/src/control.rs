@@ -198,6 +198,8 @@ pub use refusals::{
     REFUSAL_POOL_WITHDRAWN, REFUSAL_REGISTRATION_CONFLICT, REFUSAL_ROUTING_KEY_CONFLICT,
     REFUSAL_STALE_INCARNATION, refusal_code,
 };
+#[cfg(feature = "discovery")]
+pub(crate) use refusals::{SEED_IDENTITY_MAY_NOT_READ, SEED_TOKEN_NOT_ACCEPTED};
 pub use role::{
     LoadSource, MemberState, NO_DECLARATION, RelayRole, RelayRoleBuilder, RelayStats,
     RelayStatusWatch, RelayTiming, RolePhase, RolePhaseWatch, SystemClock, WallClock, Withdrawal,

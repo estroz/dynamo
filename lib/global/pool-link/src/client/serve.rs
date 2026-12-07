@@ -114,6 +114,18 @@ pub trait ControlStreamHook: Send + Sync + 'static {
     fn forget(&self, stargate_id: &str) {
         let _ = stargate_id;
     }
+
+    // D-DEP-12 (SRD MDL-15, OBS-11): a refusal that comes without a connection.
+    /// The Stargate replica known as `stargate_id` refused this replica without a connection that
+    /// could carry a control stream: it answered the tunnel handshake with a NACK (`reason` is its
+    /// text, for example `authentication failed` for a pool token it does not accept), or, for
+    /// `crate::discovery::TunnelSet`, the replica-list seed refused the pool's credential. Called
+    /// once per refused attempt, never for a transient failure (a dial, TLS, timeout or connection
+    /// error). The refusal stands until a connection to that replica serves, or [`Self::forget`]
+    /// is called; the tunnel calls one of them. The default does nothing.
+    fn refused(&self, stargate_id: &str, reason: &str) {
+        let _ = (stargate_id, reason);
+    }
 }
 
 /// What a [`ControlStreamHook`] gets for one connection.

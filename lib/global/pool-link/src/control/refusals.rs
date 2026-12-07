@@ -17,19 +17,23 @@
 //! `routing_state/registration.rs`, which `join` reaches through the control-stream
 //! registration), from pool-link's own `names::UnknownBackendKind` (Stargate parses the backend
 //! kind with pool-link's `BackendKind`), and from the relay's own reasons (`control/session.rs`).
-//! They are matched by prefix, as the relay already sorts permanent from transient refusals; every
+//! Refusals without a control stream map the same way: the tunnel handshake's NACK (nvcf
+//! l2-sdd-poc 73a983941, `tunnel/reverse/handshake.rs`: `authentication failed` for a pool token
+//! Stargate does not accept, and the reasons below; `crate::client::ControlStreamHook::refused`)
+//! and the replica-list seed's credential refusals (`UNAUTHENTICATED`, `PERMISSION_DENIED`;
+//! `crate::discovery`). They are matched by prefix, as the relay already sorts permanent from transient refusals; every
 //! permanent refusal has a code of its own (tested), so `other` never hides a configuration error
 //! the relay knows:
 //!
 //! | Code | The reason starts with | What to fix |
 //! |---|---|---|
 //! | `pool_withdrawn` | `pool withdrawn` (Stargate: `at generation N`, `without a generation after this replica started`; the relay: its own answered `withdraw`) | nothing: the declaration was deleted (D-PRL-02); a recreated one, at a higher generation, rejoins |
-//! | `not_authorized` | `identity lacks the publish right` | the pool identity's rights (D-SEC-05) |
-//! | `routing_key_conflict` | `routing key is not the one declared for this pool` (permanent), `pool is a member under another routing key` (transient, a rollout that changes the key) | the declared routing key, or wait for the rollout (D-SEC-07) |
-//! | `stale_incarnation` | `stale incarnation` | nothing: a newer process of this replica is known (D-SG-08) |
-//! | `registration_conflict` | `pool already registers over the` (transient: the pool also uses the legacy registration stream) | the migration off the registration stream (D-SG-30) |
-//! | `invalid_announcement` | `poolHello replica_id and incarnation must match the handshake`, `unknown backend kind` | the proxy build, or the declared backend kind |
-//! | `other` | anything else: a transient refusal (`membership ended while joining`, `inference_server_id ... is already registered`), `not a member`, the stream's end (`Stargate is going away`, `Stargate ended the control stream`, a read or write failure), or the relay's `no pool declaration` (a stream opened before the role's first declaration) | nothing, or see the proxy's log |
+//! | `not_authorized` | `identity lacks the publish right`; handshake: `authentication failed` (the pool token is not accepted, for example a namespace the issuer registry does not bind), `unauthorized inference_server_id` (v1 path); seed: `the pool token was not accepted`, `the pool identity may not read the replica list` | the pool identity, its token or its rights (D-SEC-05) |
+//! | `routing_key_conflict` | `routing key is not the one declared for this pool` (permanent), `pool is a member under another routing key` (transient, a rollout that changes the key); handshake: `routing key mismatch` (v1 path) | the declared routing key, or wait for the rollout (D-SEC-07) |
+//! | `stale_incarnation` | `stale incarnation` (announcement or handshake) | nothing: a newer process of this replica is known (D-SG-08) |
+//! | `registration_conflict` | `pool already registers over the`; handshake: `pool registers over the registration stream` (transient: the pool also uses the legacy registration stream) | the migration off the registration stream (D-SG-30) |
+//! | `invalid_announcement` | `poolHello replica_id and incarnation must match the handshake`, `unknown backend kind`; handshake: `protocol violation: v2 handshake` (no replica ID, incarnation 0), `empty inference_server_id` | the proxy build, or the declared backend kind |
+//! | `other` | anything else: a transient refusal (`membership ended while joining`, `inference_server_id ... is already registered`; handshake: `duplicate connection`), `not a member`, the stream's end (`Stargate is going away`, `Stargate ended the control stream`, a read or write failure), or the relay's `no pool declaration` (a stream opened before the role's first declaration) | nothing, or see the proxy's log |
 //!
 //! The registration stream's refusals (`routing_state/mod.rs`: `pool withdrawn at generation N`,
 //! `pool withdrawn without a generation`, `pool already registers over the control stream`)
@@ -59,6 +63,14 @@ pub const REFUSAL_INVALID_ANNOUNCEMENT: &str = "invalid_announcement";
 /// Any other reason: a transient refusal, or the control stream's end.
 pub const REFUSAL_OTHER: &str = "other";
 
+/// The start of the reason a replica-list seed's `UNAUTHENTICATED` gets (`crate::discovery`):
+/// read as [`REFUSAL_NOT_AUTHORIZED`].
+pub(crate) const SEED_TOKEN_NOT_ACCEPTED: &str = "the pool token was not accepted";
+/// The start of the reason a replica-list seed's `PERMISSION_DENIED` gets: read as
+/// [`REFUSAL_NOT_AUTHORIZED`].
+pub(crate) const SEED_IDENTITY_MAY_NOT_READ: &str =
+    "the pool identity may not read the replica list";
+
 /// Every code [`refusal_code`] returns, for a bounded label set; [`REFUSAL_OTHER`] last.
 pub const REFUSAL_CODES: &[&str] = &[
     REFUSAL_POOL_WITHDRAWN,
@@ -71,9 +83,25 @@ pub const REFUSAL_CODES: &[&str] = &[
 ];
 
 /// Prefixes of the reasons, with their codes; the first match wins.
-const PREFIXES: [(&str, &str); 8] = [
+const PREFIXES: [(&str, &str); 16] = [
     ("pool withdrawn", REFUSAL_POOL_WITHDRAWN),
     ("identity lacks the publish right", REFUSAL_NOT_AUTHORIZED),
+    // The tunnel handshake's NACK (nvcf `tunnel/reverse/handshake.rs`).
+    ("authentication failed", REFUSAL_NOT_AUTHORIZED),
+    ("unauthorized inference_server_id", REFUSAL_NOT_AUTHORIZED),
+    ("routing key mismatch", REFUSAL_ROUTING_KEY_CONFLICT),
+    (
+        "pool registers over the registration stream",
+        REFUSAL_REGISTRATION_CONFLICT,
+    ),
+    (
+        "protocol violation: v2 handshake",
+        REFUSAL_INVALID_ANNOUNCEMENT,
+    ),
+    ("empty inference_server_id", REFUSAL_INVALID_ANNOUNCEMENT),
+    // The replica-list seed (`crate::discovery`).
+    (SEED_TOKEN_NOT_ACCEPTED, REFUSAL_NOT_AUTHORIZED),
+    (SEED_IDENTITY_MAY_NOT_READ, REFUSAL_NOT_AUTHORIZED),
     (
         "routing key is not the one declared for this pool",
         REFUSAL_ROUTING_KEY_CONFLICT,
@@ -118,6 +146,14 @@ mod tests {
     fn stargate_reasons_map_to_bounded_codes() {
         // Stargate parses the backend kind with pool-link's `BackendKind`: its error is the text.
         let unknown_kind = "vllm-x".parse::<BackendKind>().unwrap_err().to_string();
+        // Stargate NACKs a v2 handshake that fails pool-link's own check with its message.
+        let handshake_violation = crate::wire::HandshakeRequest {
+            protocol_version: crate::wire::PROTOCOL_VERSION,
+            ..Default::default()
+        }
+        .validate()
+        .unwrap_err()
+        .to_string();
         for (reason, code) in [
             // routing_state/pool_view.rs AdmitRefusal (through control.rs `join`)
             (
@@ -170,6 +206,34 @@ mod tests {
             (
                 "pool already registers over the control stream",
                 "registration_conflict",
+            ),
+            // tunnel/reverse/handshake.rs at 73a983941: the handshake's NACK
+            ("authentication failed", "not_authorized"),
+            ("unauthorized inference_server_id", "not_authorized"),
+            ("routing key mismatch", "routing_key_conflict"),
+            (
+                "stale incarnation: this replica was seen with incarnation 9",
+                "stale_incarnation",
+            ),
+            (
+                "pool registers over the registration stream",
+                "registration_conflict",
+            ),
+            (handshake_violation.as_str(), "invalid_announcement"),
+            ("empty inference_server_id", "invalid_announcement"),
+            ("duplicate connection", "other"),
+            // The replica-list seed (discovery/follow.rs `Failure::from_status`).
+            (
+                "the pool token was not accepted (Unauthenticated: authentication failed)",
+                "not_authorized",
+            ),
+            (
+                "the pool identity may not read the replica list (PermissionDenied: no right)",
+                "not_authorized",
+            ),
+            (
+                "the seed is unavailable (Unavailable: no ready pod)",
+                "other",
             ),
             // The relay's own reasons (control/session.rs).
             (POOL_WITHDRAWN, "pool_withdrawn"),

@@ -3000,3 +3000,78 @@ async fn go_away_stops_a_replica_tunnel_built_to_stop() {
     assert_eq!(acceptors.lock().unwrap().len(), 3, "not redialed");
     accepting.abort();
 }
+
+// D-DEP-12 (SRD MDL-15, OBS-11), D-SEC-05 (SRD PSA-09, PSA-10): a Stargate replica that refuses
+// the tunnel handshake (here the pool token: `authentication failed`) is `NotMember` with its
+// reason, the refusal code `not_authorized`, from the refused attempt on, under the replica's
+// server name (a NACK names no Stargate); a transient failure (a connection lost before any
+// answer) neither adds nor clears it; an accepted handshake replaces it with the control stream's
+// own status, and the end of the tunnel leaves no entry.
+#[tokio::test]
+async fn a_refused_handshake_is_a_status_until_a_handshake_is_accepted() {
+    use crate::client::tests::SERVER_NAME;
+    let harness = harness();
+    let (replica, mut tunnel) = harness.client.replica(harness.stargate.target()).unwrap();
+    let shutdown = CancellationToken::new();
+    let run = tokio::spawn(replica.run(shutdown.clone()));
+    let attempt =
+        |n: u32| move |status: &ReplicaStatus| *status == ReplicaStatus::Connecting { attempt: n };
+
+    // A transient failure: no status.
+    let lost = harness.stargate.accept().await;
+    lost.connection.close(0u32.into(), b"lost");
+    within(tunnel.wait_for(attempt(2))).await.unwrap();
+    assert!(
+        harness.role.status().is_empty(),
+        "a lost connection is no refusal"
+    );
+
+    // Refused: the status says so within the attempt.
+    let refused = harness.stargate.accept().await;
+    refused
+        .answer(HandshakeAck {
+            accepted: false,
+            reason: "authentication failed".to_owned(),
+            ..HandshakeAck::default()
+        })
+        .await;
+    let refusal = member_of(
+        SERVER_NAME,
+        MemberState::NotMember {
+            reason: "authentication failed".to_owned(),
+        },
+    );
+    let role = harness.role.clone();
+    let expected = refusal.clone();
+    wait_until("the refusal in the status", move || {
+        role.status() == expected
+    })
+    .await;
+    assert_eq!(
+        harness.role.status()[SERVER_NAME].refusal_code(),
+        Some(REFUSAL_NOT_AUTHORIZED)
+    );
+    assert_eq!(harness.role.stats().sessions, 0, "no control stream");
+
+    // Another transient failure: the refusal stands.
+    within(tunnel.wait_for(attempt(3))).await.unwrap();
+    let lost = harness.stargate.accept().await;
+    lost.connection.close(0u32.into(), b"lost");
+    within(tunnel.wait_for(attempt(4))).await.unwrap();
+    assert_eq!(harness.role.status(), refusal, "the refusal stands");
+
+    // Accepted: the control stream's status replaces the refusal.
+    let peer = harness.stargate.accept().await;
+    let handshake = peer.answer(ack_with_heartbeat(60_000)).await;
+    let mut acceptor = Acceptor::accept(peer, handshake).await;
+    opening(&mut acceptor).await;
+    let role = harness.role.clone();
+    wait_until("only the member", move || {
+        role.status() == member_of(STARGATE_ID, MemberState::Member)
+    })
+    .await;
+
+    shutdown.cancel();
+    within(run).await.unwrap();
+    assert!(harness.role.status().is_empty());
+}
