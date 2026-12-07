@@ -33,7 +33,7 @@ use std::time::Duration;
 
 use dynamo_llm::l2::{L2Settings, L2StartOptions, L2Tunnel, start, start_discovery};
 use dynamo_pool_link::client::{BackoffConfig, ReplicaStatus};
-use dynamo_pool_link::control::{MemberState, PoolDeclaration};
+use dynamo_pool_link::control::{MemberState, PoolDeclaration, RolePhase};
 use dynamo_pool_link::discovery::{DiscoveryConfig, DiscoveryStatus, TunnelState};
 use dynamo_pool_link::names::BackendKind;
 use dynamo_pool_link::state::ModelStatus;
@@ -711,4 +711,252 @@ async fn a_rejoin_dials_the_fresh_replica_list() {
     assert_eq!(b.accepted(), 1, "B, gone from the list, was dialed again");
     assert!(tunnel_state(&tunnel, SG_B).is_none());
     tunnel.stop().await;
+}
+
+// ---------------------------------------------------------------------------------------------
+// The withdrawal fence across two Stargate replicas
+
+/// The generation of the declaration the fence tests start with (a creation time in ms).
+const FENCED_GENERATION: u64 = 1_796_083_200_000;
+
+/// The declaration at `generation`, with `weight`.
+fn fenced_json(generation: u64, weight: u8) -> String {
+    let models = format!(r#"[{{"name": "{ECHO_MODEL}"}}]"#);
+    format!(r#"{{"generation": {generation}, "weight": {weight}, "models": {models}}}"#)
+}
+
+/// Two listed replicas, both members, and a declaration file at [`FENCED_GENERATION`] read every
+/// 50 ms.
+struct Fenced {
+    frontend: Frontend,
+    a: ListedStargate,
+    b: ListedStargate,
+    _seed: TestSeed,
+    tunnel: L2Tunnel,
+    path: std::path::PathBuf,
+    _dir: tempfile::TempDir,
+    shutdown: CancellationToken,
+}
+
+impl Fenced {
+    async fn start(withdraw_timeout: Duration) -> Self {
+        let frontend = frontend();
+        let ca = TestCa::new();
+        let a = ListedStargate::start(&ca, SG_A);
+        let b = ListedStargate::start(&ca, SG_B);
+        let seed = TestSeed::start().await;
+        seed.publish(environment(vec![
+            a.info(REPLICA_READY),
+            b.info(REPLICA_READY),
+        ]));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pool.json");
+        let json = fenced_json(FENCED_GENERATION, 100);
+        std::fs::write(&path, &json).unwrap();
+        let shutdown = CancellationToken::new();
+        let tunnel = start_discovery(
+            &frontend.service,
+            discovery_config(&seed),
+            ca.client_config(),
+            PoolDeclaration::parse(&json, BackendKind::Dynamo)
+                .unwrap()
+                .declaration,
+            Some(path.clone()),
+            L2StartOptions {
+                declaration_poll: Duration::from_millis(50),
+                withdraw_timeout,
+                ..options(&shutdown)
+            },
+        )
+        .unwrap();
+        a.tunnel(1).await;
+        b.tunnel(1).await;
+        wait_until("both members", || {
+            member(&tunnel, SG_A) && member(&tunnel, SG_B)
+        })
+        .await;
+        Self {
+            frontend,
+            a,
+            b,
+            _seed: seed,
+            tunnel,
+            path,
+            _dir: dir,
+            shutdown,
+        }
+    }
+
+    /// A's Stargate replica holds the pool's tombstone at [`FENCED_GENERATION`]; a declaration
+    /// change at the same generation makes the frontend announce again on both streams, and A
+    /// refuses it. Returns once the role withdrew on its own.
+    async fn refuse_on_a(&self) {
+        let (_, control_a) = self.a.tunnel(1).await;
+        control_a.refuse_hellos(Some(&format!(
+            "pool withdrawn at generation {FENCED_GENERATION}"
+        )));
+        std::fs::write(&self.path, fenced_json(FENCED_GENERATION, 50)).unwrap();
+        wait_until("the role withdrawn", || {
+            matches!(self.tunnel.role().phase(), RolePhase::Withdrawn { .. })
+        })
+        .await;
+    }
+}
+
+fn withdraws_at(control: &ControlPeer, generation: u64) -> bool {
+    control.frames().iter().any(|frame| {
+        matches!(frame, ControlFrame::Withdraw(withdraw)
+            if withdraw.declaration_generation == Some(generation))
+    })
+}
+
+fn sent_withdraw(control: &ControlPeer) -> bool {
+    control
+        .frames()
+        .iter()
+        .any(|frame| matches!(frame, ControlFrame::Withdraw(_)))
+}
+
+fn reported_draining(control: &ControlPeer) -> bool {
+    control.updates().iter().any(|update| {
+        update
+            .models
+            .iter()
+            .any(|model| model.status == Some(ModelStatus::Draining))
+    })
+}
+
+// D-PRL-02 (SRD PRL-02, DSC-07), D-PXY-05 (SRD PXY-08): one listed Stargate replica holds the
+// pool's tombstone and refuses the announcement with `pool withdrawn` at N; the role withdraws at
+// N and sends `withdraw` at N to the other replica (which, restarted or new, has no tombstone);
+// the frontend waits for that answer, closes both tunnels and dials neither again; the frontend
+// stays ready. The declaration recreated at N+1 dials both again.
+#[tokio::test]
+async fn a_pool_withdrawn_refusal_withdraws_from_every_listed_replica() {
+    let env = Fenced::start(Duration::from_secs(5)).await;
+    let (connection_a, control_a) = env.a.tunnel(1).await;
+    let (connection_b, control_b) = env.b.tunnel(1).await;
+
+    env.refuse_on_a().await;
+    control_b
+        .wait_for("withdraw at N", |_| {
+            withdraws_at(&control_b, FENCED_GENERATION)
+        })
+        .await;
+    within(connection_a.closed()).await;
+    within(connection_b.closed()).await;
+    wait_until("the tunnel set down", || {
+        env.tunnel.links().tunnels().is_empty()
+    })
+    .await;
+    assert!(
+        !sent_withdraw(&control_a),
+        "the refusing replica knows: {:?}",
+        control_a.frames()
+    );
+    assert_eq!(
+        env.tunnel.role().phase(),
+        RolePhase::Withdrawn {
+            reason: format!("pool withdrawn at generation {FENCED_GENERATION}"),
+            generation: Some(FENCED_GENERATION),
+        }
+    );
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(
+        (env.a.accepted(), env.b.accepted()),
+        (1, 1),
+        "dialed again while withdrawn"
+    );
+    assert_eq!(get(&env.frontend, "/health").await.0, 200);
+
+    // Recreated at N+1: both replicas are dialed again and announce it.
+    std::fs::write(&env.path, fenced_json(FENCED_GENERATION + 1, 100)).unwrap();
+    for listed in [&env.a, &env.b] {
+        let (_, control) = listed.tunnel(2).await;
+        control
+            .wait_for("the new generation", |_| {
+                control
+                    .hellos()
+                    .iter()
+                    .any(|hello| hello.declaration_generation == Some(FENCED_GENERATION + 1))
+            })
+            .await;
+    }
+    wait_until("both members again", || {
+        member(&env.tunnel, SG_A) && member(&env.tunnel, SG_B)
+    })
+    .await;
+    env.tunnel.stop().await;
+}
+
+// D-PRL-02 (SRD PRL-02), D-PXY-06 (SRD PXY-09): SIGTERM while the frontend waits for the answer
+// to the `withdraw` the role sent after a `pool withdrawn` refusal ends that wait at once: the
+// shutdown is not held for the withdraw timeout, and no draining report is sent (a withdrawn role
+// announces nothing).
+#[tokio::test]
+async fn shutdown_during_the_refusal_wait_is_not_held() {
+    let env = Fenced::start(Duration::from_secs(30)).await;
+    let (_, control_a) = env.a.tunnel(1).await;
+    let (_, control_b) = env.b.tunnel(1).await;
+
+    // B stops answering: its answers to the announcement and the `withdraw` never come.
+    control_b.delay_acks(Duration::from_secs(60));
+    env.refuse_on_a().await;
+    // The task is in the wait (the role withdrew, B answers nothing).
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let started = std::time::Instant::now();
+    env.shutdown.cancel();
+    env.tunnel.stop().await;
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "the shutdown waited {:?} for the withdraw's answer",
+        started.elapsed()
+    );
+    for control in [&control_a, &control_b] {
+        assert!(
+            !reported_draining(control),
+            "a draining report: {:?}",
+            control.frames()
+        );
+    }
+}
+
+// D-PRL-02 (SRD PRL-02, DSC-07): a declaration recreated at N+1 while the frontend still waits for
+// the answer to the `withdraw` the role sent after a `pool withdrawn` refusal ends the withdrawal
+// on the open streams: the tunnels stay (neither replica is dialed again) and both announce N+1.
+#[tokio::test]
+async fn a_recreation_during_the_refusal_wait_keeps_the_tunnels() {
+    let env = Fenced::start(Duration::from_secs(10)).await;
+    let (connection_a, control_a) = env.a.tunnel(1).await;
+    let (connection_b, control_b) = env.b.tunnel(1).await;
+
+    // B answers slowly: its `withdraw` is still unanswered when N+1 arrives.
+    control_b.delay_acks(Duration::from_millis(700));
+    env.refuse_on_a().await;
+    control_a.refuse_hellos(None);
+    std::fs::write(&env.path, fenced_json(FENCED_GENERATION + 1, 100)).unwrap();
+    wait_until("the role serving again", || {
+        env.tunnel.role().phase() == RolePhase::Serving
+    })
+    .await;
+    control_b.delay_acks(Duration::ZERO);
+    for control in [&control_a, &control_b] {
+        control
+            .wait_for("the new generation", |_| {
+                control
+                    .hellos()
+                    .iter()
+                    .any(|hello| hello.declaration_generation == Some(FENCED_GENERATION + 1))
+            })
+            .await;
+    }
+    wait_until("both members at N+1", || {
+        member(&env.tunnel, SG_A) && member(&env.tunnel, SG_B)
+    })
+    .await;
+    assert!(connection_a.close_reason().is_none() && connection_b.close_reason().is_none());
+    assert_eq!((env.a.accepted(), env.b.accepted()), (1, 1), "dialed again");
+    let response = chat(&connection_a, "req-rejoined", ECHO_MODEL, &[], false).await;
+    assert_eq!(response.status, 200, "{}", response.text());
+    env.tunnel.stop().await;
 }

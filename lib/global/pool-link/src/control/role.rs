@@ -605,6 +605,68 @@ impl RelayRole {
         }
     }
 
+    // D-PRL-02 (SRD PRL-02, DSC-07): the rejoin rule, for embedders that decide before applying.
+    /// Whether a declaration at `generation` would end the current withdrawal if passed to
+    /// [`Self::set_declaration`] now: the role is [`RolePhase::Withdrawn`], and `generation` is
+    /// higher than the withdrawn one, where any generation is higher than none (as Stargate's
+    /// fence orders them). `false` when the role is not withdrawn: there is nothing to rejoin.
+    ///
+    /// The answer is about the phase at the time of the call. The role can withdraw on its own (a
+    /// `pool withdrawn` refusal) or rejoin through another `set_declaration` call meanwhile, so
+    /// an embedder that acts on it still checks [`Self::phase`] after `set_declaration`, which
+    /// applies the same rule under the phase lock.
+    pub fn would_rejoin(&self, generation: Option<u64>) -> bool {
+        match &*self.shared.phase.borrow() {
+            RolePhase::Withdrawn {
+                generation: withdrawn,
+                ..
+            } => is_higher_generation(generation, *withdrawn),
+            RolePhase::Serving | RolePhase::ReplicaDraining => false,
+        }
+    }
+
+    // D-PRL-02 (SRD PRL-02, DSC-07): wait, without sending, for a withdrawal to be answered.
+    /// Waits, up to `timeout`, until Stargate answered the `withdraw` the role sent on every open
+    /// control stream, and sends nothing itself. For an embedder that sees
+    /// [`RolePhase::Withdrawn`] on [`Self::phase_watch`] without having called [`Self::withdraw`]:
+    /// a Stargate replica refused the announcement with `pool withdrawn`, and the role then sent
+    /// `withdraw` at the tombstone's generation on its other streams (the refusing stream sends
+    /// nothing and counts as answered). Once this returns [`WithdrawnWait::Answered`], close the
+    /// tunnels, as after `withdraw`.
+    ///
+    /// Use it rather than `withdraw` for that wait: `withdraw` sends a real pool-wide `withdraw`
+    /// (of the current declaration) if the role has left `Withdrawn` meanwhile, while this call
+    /// returns [`WithdrawnWait::NotWithdrawn`] at once when the role is not withdrawn, or as soon
+    /// as a declaration with a higher generation ends the withdrawal ([`Self::set_declaration`]):
+    /// the tunnels then serve the new declaration and must stay up. A stream opened while the
+    /// role is withdrawn sends nothing and counts as answered.
+    pub async fn await_withdrawn(&self, timeout: Duration) -> WithdrawnWait {
+        let mut phase = self.shared.phase.subscribe();
+        let mut sessions = self.shared.sessions.subscribe();
+        let wait = async {
+            loop {
+                if !matches!(*phase.borrow_and_update(), RolePhase::Withdrawn { .. }) {
+                    return WithdrawnWait::NotWithdrawn;
+                }
+                if sessions
+                    .borrow_and_update()
+                    .values()
+                    .all(|report| report.withdraw_reported)
+                {
+                    return WithdrawnWait::Answered;
+                }
+                // The senders live in `self.shared`: neither channel closes while this waits.
+                tokio::select! {
+                    _ = phase.changed() => {}
+                    _ = sessions.changed() => {}
+                }
+            }
+        };
+        tokio::time::timeout(timeout, wait)
+            .await
+            .unwrap_or(WithdrawnWait::TimedOut)
+    }
+
     /// Counters across all control streams.
     pub fn stats(&self) -> RelayStats {
         self.shared.counters.snapshot()
@@ -714,6 +776,21 @@ fn status_view(status: &BTreeMap<String, (u64, MemberState)>) -> BTreeMap<String
         .iter()
         .map(|(stargate_id, (_, state))| (stargate_id.clone(), state.clone()))
         .collect()
+}
+
+/// How [`RelayRole::await_withdrawn`] ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WithdrawnWait {
+    /// Stargate answered the `withdraw` on every open control stream (or there was none to
+    /// answer): close the tunnels.
+    Answered,
+    /// The timeout passed first; the role is still withdrawn. Close the tunnels anyway, as after
+    /// a [`RelayRole::withdraw`] that timed out.
+    TimedOut,
+    /// The role is not withdrawn: it was not when the call started, or a declaration with a
+    /// higher generation ended the withdrawal during the wait. Keep the tunnels: they announce
+    /// the new declaration.
+    NotWithdrawn,
 }
 
 /// Notifications of changes to [`RelayRole::phase`].

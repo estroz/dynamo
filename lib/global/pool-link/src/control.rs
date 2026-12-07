@@ -113,12 +113,14 @@
 //!   then shut the tunnels down, but keep reading the declaration file: when it comes back with
 //!   a higher generation, `set_declaration` returns the role to `Serving` (to `ReplicaDraining`
 //!   if the replica reported draining; [`RelayRole::phase_watch`],
-//!   [`RelayRole::withdrawn_generation`]), and the embedder dials its tunnels again. The role
-//!   also withdraws on its own, when a Stargate replica refuses its announcement with
-//!   `pool withdrawn`: watch [`RelayRole::phase_watch`] and handle that [`RolePhase::Withdrawn`]
-//!   as a deletion. `withdraw(reason, timeout)` then sends nothing more and waits for the answers
-//!   to the `withdraw` frames the role sent on its other streams; then shut the tunnels down, and
-//!   keep reading the declaration file.
+//!   [`RelayRole::withdrawn_generation`]), and the embedder dials its tunnels again. An embedder
+//!   that decides before applying a file asks [`RelayRole::would_rejoin`] rather than copying
+//!   the generation rule. The role also withdraws on its own, when a Stargate replica refuses
+//!   its announcement with `pool withdrawn`: watch [`RelayRole::phase_watch`] and handle that
+//!   [`RolePhase::Withdrawn`] as a deletion, except that the wait for Stargate's answers is
+//!   [`RelayRole::await_withdrawn`] (it sends nothing; `withdraw` would send a real pool-wide
+//!   `withdraw` if the role had rejoined meanwhile). On [`WithdrawnWait::NotWithdrawn`] keep the
+//!   tunnels; otherwise shut them down, and keep reading the declaration file.
 //!
 //! # Design notes
 //!
@@ -180,7 +182,7 @@ pub use declaration::{
 };
 pub use role::{
     LoadSource, MemberState, RelayRole, RelayRoleBuilder, RelayStats, RelayStatusWatch,
-    RelayTiming, RolePhase, RolePhaseWatch, SystemClock, WallClock,
+    RelayTiming, RolePhase, RolePhaseWatch, SystemClock, WallClock, WithdrawnWait,
 };
 pub use session::MAX_UNANSWERED_FRAMES;
 
