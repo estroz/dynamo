@@ -61,7 +61,9 @@
 //     (restarted only when it predates status.l2.declaredAt), never from a
 //     write. Only readings begun after pool.json was removed count: the
 //     Observer's readings are invalidated before the removal is written, so a
-//     removal the server applied but the client saw fail is covered too. A
+//     removal the server applied but the client saw fail is covered too, once
+//     per withdrawal; Invalidate only discards readings (no wake, no event),
+//     so a removal that keeps failing cannot spin the Observer. A
 //     removal is reported with a Normal PoolWithdrawing event. After an
 //     in-place release the pool's objects (ServiceAccount, discovery
 //     RoleBinding, platform ConfigMap and the emptied declaration ConfigMap)

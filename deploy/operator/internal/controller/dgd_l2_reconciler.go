@@ -318,7 +318,7 @@ func (r *dgdL2Reconciler) reconcileDeclared(ctx context.Context, dgd *nvidiacomv
 	key := client.ObjectKeyFromObject(dgd)
 	r.observer.Track(observerTarget(dgd))
 	if written && (previous == nil || previous.Generation != status.Generation) {
-		r.observer.Invalidate(key)
+		r.observer.Invalidate(key, fmt.Sprintf("generation %d", status.Generation))
 		if previous != nil && previous.Generation > 0 {
 			r.observer.OpenRedeclaration(key, declaration.Generation)
 		}
@@ -487,9 +487,10 @@ func (r *dgdL2Reconciler) reconcileWithdrawal(ctx context.Context, dgd *nvidiaco
 
 	// D-DEP-13 (SRD MDL-16, PRL-02): no reading begun before the key goes counts
 	// as evidence. Invalidated before the write, so a removal the server applied
-	// but the client saw fail is covered too.
+	// but the client saw fail is covered too, and once per withdrawal, so a
+	// removal that keeps failing does not discard every later pass.
 	if current.Declared {
-		r.observer.Invalidate(client.ObjectKeyFromObject(dgd))
+		r.observer.Invalidate(client.ObjectKeyFromObject(dgd), "withdrawal from "+start.UTC().Format(time.RFC3339Nano))
 	}
 
 	// Remove the key; past the bound a failure no longer holds the finalizer.
@@ -670,11 +671,14 @@ func (r *dgdL2Reconciler) recordEvent(dgd *nvidiacomv1beta1.DynamoGraphDeploymen
 // membershipConditions returns L2Routable and L2Coverage from the Observer's
 // latest pass for dgd, a pool declared at declared (0 while it withdraws),
 // Unknown before its first pass. Inside a re-declaration window they follow
-// Redeclaration.Conditions, which may end the window; requeue is then when
-// the window ends, so its expiry is reported without a new pass, else 0.
-// dgd must not be nil.
+// Redeclaration.Conditions, which may end the window. requeue is the status
+// interval while L2Routable is Unknown (no pass yet, Pending, or unreadable
+// metrics), since a pass that reads the same as the one before enqueues
+// nothing, and at most the end of an open window; else 0. dgd must not be
+// nil.
 func (r *dgdL2Reconciler) membershipConditions(dgd *nvidiacomv1beta1.DynamoGraphDeployment, declared uint64) (routable, coverage metav1.Condition, requeue time.Duration) {
 	key := client.ObjectKeyFromObject(dgd)
+	interval := r.config.L2.StatusInterval.Duration
 	snapshot, observed := r.observer.Snapshot(key)
 
 	// D-DEP-12 (SRD MDL-15, OBS-11): right after a re-declaration, Pending.
@@ -682,20 +686,27 @@ func (r *dgdL2Reconciler) membershipConditions(dgd *nvidiacomv1beta1.DynamoGraph
 		routable, coverage, closed := window.Conditions(snapshot, observed, dgd.Generation, declared)
 		if closed {
 			r.observer.CloseRedeclaration(key)
-			return routable, coverage, 0
+		} else {
+			requeue = min(interval, max(time.Until(window.At.Add(l2.RedeclarationGrace)), time.Second))
 		}
-		return routable, coverage, max(time.Until(window.At.Add(l2.RedeclarationGrace)), time.Second)
+		if routable.Status == metav1.ConditionUnknown && requeue == 0 {
+			requeue = interval
+		}
+		return routable, coverage, requeue
 	}
 	if observed {
 		routable, coverage = snapshot.Conditions(dgd.Generation, declared)
-		return routable, coverage, 0
+		if routable.Status == metav1.ConditionUnknown {
+			requeue = interval
+		}
+		return routable, coverage, requeue
 	}
 	message := "the frontends' L2 membership has not been read yet"
 	routable = metav1.Condition{Type: nvidiacomv1beta1.DGDConditionL2Routable, Status: metav1.ConditionUnknown, ObservedGeneration: dgd.Generation,
 		Reason: nvidiacomv1beta1.DGDL2ReasonMetricsUnavailable, Message: message}
 	coverage = metav1.Condition{Type: nvidiacomv1beta1.DGDConditionL2Coverage, Status: metav1.ConditionUnknown, ObservedGeneration: dgd.Generation,
 		Reason: nvidiacomv1beta1.DGDL2ReasonMetricsUnavailable, Message: message}
-	return routable, coverage, 0
+	return routable, coverage, interval
 }
 
 // observerTarget names dgd's frontend components for the Observer. dgd must

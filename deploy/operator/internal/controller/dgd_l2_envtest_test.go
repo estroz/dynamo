@@ -41,12 +41,13 @@ import (
 // fakeL2Membership stands in for the frontends' metrics: the number of
 // Stargate replicas each frontend Pod is a member of, of one known replica
 // (the older metrics shape), a withdrawal (the newer shape), or a failed
-// scrape.
+// scrape. It counts the scrapes.
 type fakeL2Membership struct {
 	mu          sync.Mutex
 	members     map[string]int64
 	failing     map[string]bool
 	withdrawals map[string]l2.ReplicaWithdrawal
+	scrapes     int
 }
 
 func newFakeL2Membership() *fakeL2Membership {
@@ -75,9 +76,17 @@ func (f *fakeL2Membership) fail(pod string) {
 	f.failing[pod] = true
 }
 
+// scraped returns how many scrapes were answered so far.
+func (f *fakeL2Membership) scraped() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.scrapes
+}
+
 func (f *fakeL2Membership) scrape(_ context.Context, pod *corev1.Pod) (l2.ReplicaMembership, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.scrapes++
 	if f.failing[pod.Name] {
 		return l2.ReplicaMembership{}, errors.New("connection refused")
 	}
@@ -610,6 +619,62 @@ func TestL2PoolWithdrawnByStargateIsReportedNotRaised(t *testing.T) {
 			assert.NotContains(c, reasons, "PoolWithdrawalTimedOut")
 		}
 	}, 20*time.Second, 50*time.Millisecond)
+}
+
+// D-DEP-13 (SRD MDL-16, PRL-02), D-DEP-12 (SRD MDL-15, OBS-11): a removal of
+// pool.json that keeps failing (the declaration ConfigMap is immutable)
+// invalidates the readings once, not on every reconcile, so the frontends
+// are read at the status interval and the DGD controller does not spin
+// until the bound.
+func TestL2FailingRemovalDoesNotSpinTheObserver(t *testing.T) {
+	t.Log("Declare a pool with a half-second status interval and an hour bound, whose wired replica is a member")
+	membership := newFakeL2Membership()
+	env := l2StartController(t, configv1alpha1.L2Configuration{
+		Seed: "stargate.l2.svc:4433", TLS: configv1alpha1.L2TLSConfiguration{Insecure: true},
+		WithdrawalTimeout: metav1.Duration{Duration: time.Hour}, StatusInterval: metav1.Duration{Duration: 500 * time.Millisecond},
+	}, membership)
+	kube := env.Client()
+	l2SetRoutingKey(t, kube, env.Namespace(), "function-23")
+	source := l2PoolDGD("spin", env.Namespace(), &v1beta1.L2Spec{})
+	require.NoError(t, kube.Create(t.Context(), source))
+	key := client.ObjectKeyFromObject(source)
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		if assert.NoError(c, kube.Get(t.Context(), key, source)) {
+			assert.True(c, controllerutil.ContainsFinalizer(source, l2.Finalizer))
+		}
+		_, err := l2FrontendDCD(t.Context(), kube, source)
+		assert.NoError(c, err)
+	}, 20*time.Second, 50*time.Millisecond)
+	l2RunningFrontendPod(t, kube, source, "spin-gateway-0", "spin-l2")
+	membership.set("spin-gateway-0", 1)
+
+	t.Log("The tenant marks the declaration immutable and the owner removes spec.l2: the removal keeps failing")
+	configMap := &corev1.ConfigMap{}
+	require.NoError(t, retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		if err := kube.Get(t.Context(), client.ObjectKey{Namespace: env.Namespace(), Name: "spin-l2"}, configMap); err != nil {
+			return err
+		}
+		configMap.Immutable = new(true)
+		return kube.Update(t.Context(), configMap)
+	}))
+	l2SetSpec(t, kube, key, nil)
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		if assert.NoError(c, kube.Get(t.Context(), key, source)) {
+			accepted := meta.FindStatusCondition(source.Status.Conditions, v1beta1.DGDConditionL2Accepted)
+			if assert.NotNil(c, accepted) {
+				assert.Equal(c, v1beta1.DGDL2ReasonWithdrawing, accepted.Reason)
+			}
+		}
+	}, 20*time.Second, 50*time.Millisecond)
+
+	t.Log("Over five seconds of the failing removal the one replica is read about once per status interval")
+	before := membership.scraped()
+	time.Sleep(5 * time.Second)
+	scrapes := membership.scraped() - before
+	t.Log("scrapes in 5 s:", scrapes)
+	require.LessOrEqual(t, scrapes, 20, "the Observer reads at the status interval, not in a loop")
+	require.NoError(t, kube.Get(t.Context(), key, source))
+	require.True(t, controllerutil.ContainsFinalizer(source, l2.Finalizer), "the bound has not passed")
 }
 
 // D-DEP-13 (SRD MDL-16, PRL-02), D-DEP-10 (SRD MDL-13, PSA-08): an in-place

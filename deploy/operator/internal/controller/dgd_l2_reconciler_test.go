@@ -394,9 +394,9 @@ func TestL2NewGenerationInvalidatesReadings(t *testing.T) {
 			}
 			_, open := observer.Redeclaration(client.ObjectKeyFromObject(dgd))
 			require.Equal(t, test.wantReason == v1beta1.DGDL2ReasonPending, open)
-			if open {
-				t.Log("The window's end is requeued, so its expiry is reported without a new pass")
-				require.Greater(t, result.RequeueAfter, 50*time.Second)
+			if test.wantReason != v1beta1.DGDL2ReasonNoReplicas {
+				t.Log("While L2Routable is Unknown the status interval is requeued, since a pass that reads the same wakes nothing")
+				require.Equal(t, 15*time.Second, result.RequeueAfter)
 			}
 		})
 	}

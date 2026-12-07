@@ -75,15 +75,17 @@ type lastReading struct {
 
 // observed is one tracked graph.
 type observed struct {
-	target   ObserverTarget
-	due      time.Time
-	inFlight bool
-	// epoch counts Invalidate calls; a pass records its readings only when no
-	// Invalidate came since it began.
-	epoch    uint64
-	snapshot *Snapshot
-	digest   string
-	last     map[types.UID]lastReading
+	target ObserverTarget
+	due    time.Time
+	// epoch is handed out by the Observer when the entry is created and at
+	// every Invalidate, never twice; a pass records its readings only into
+	// the entry, at the epoch, it began with.
+	epoch uint64
+	// invalidated is the mark of the latest Invalidate.
+	invalidated string
+	snapshot    *Snapshot
+	digest      string
+	last        map[types.UID]lastReading
 	// redeclared is the window after the graph's latest re-declaration.
 	redeclared *Redeclaration
 }
@@ -102,6 +104,17 @@ type Observer struct {
 
 	mu      sync.Mutex
 	targets map[types.NamespacedName]*observed
+	// epochs is the last epoch handed out.
+	epochs uint64
+	// running holds the graphs a pass is running for, whatever their entry:
+	// one pass per graph at a time, across Untrack and Track.
+	running map[types.NamespacedName]bool
+}
+
+// nextEpoch hands out a new epoch. o.mu must be held.
+func (o *Observer) nextEpoch() uint64 {
+	o.epochs++
+	return o.epochs
 }
 
 // NewObserver returns an Observer that reads Pods and their controllers
@@ -118,6 +131,7 @@ func NewObserver(reader client.Reader, scrape MembershipScraper, interval time.D
 		wake:     make(chan struct{}, 1),
 		now:      time.Now,
 		targets:  map[types.NamespacedName]*observed{},
+		running:  map[types.NamespacedName]bool{},
 	}
 }
 
@@ -131,7 +145,8 @@ func (o *Observer) Events() <-chan event.GenericEvent {
 // observed at once. A target whose DGD UID changed (a DGD of the same name
 // created again) starts afresh: nothing observed of the earlier DGD, its
 // Snapshot, readings, a pass in flight or a re-declaration window, carries
-// over.
+// over. A new entry never reuses an epoch, so a pass begun before an
+// Untrack never records into the entry a later Track creates.
 func (o *Observer) Track(target ObserverTarget) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
@@ -140,12 +155,7 @@ func (o *Observer) Track(target ObserverTarget) {
 		current.target = target
 		return
 	}
-	fresh := &observed{target: target, last: map[types.UID]lastReading{}}
-	if found {
-		fresh.epoch = current.epoch + 1
-		fresh.inFlight = current.inFlight
-	}
-	o.targets[target.Graph] = fresh
+	o.targets[target.Graph] = &observed{target: target, epoch: o.nextEpoch(), last: map[types.UID]lastReading{}}
 	select {
 	case o.wake <- struct{}{}:
 	default:
@@ -163,26 +173,26 @@ func (o *Observer) Untrack(graph types.NamespacedName) {
 // change counts after it, as in the Pylon Operator's Poller.
 //
 // Invalidate discards graph's Snapshot, its last good readings and the
-// readings of a pass already in flight, and makes its next pass due at once,
-// so every reading Snapshot returns afterwards began after the call. It is
-// called before pool.json is removed (a removal the server applied but the
-// client saw fail is covered too) and when a new generation is declared. A
-// graph that is not tracked is left alone.
-func (o *Observer) Invalidate(graph types.NamespacedName) {
+// readings of a pass already in flight, so every reading Snapshot returns
+// afterwards began after the call. It only discards: it neither wakes a pass
+// nor clears the change digest, so the next pass enqueues the graph only if
+// it reads differently, and a caller that keeps invalidating cannot drive
+// the Observer and the DGD controller in a loop. It acts once per mark (a
+// call with the mark of the previous one does nothing): the caller names
+// the withdrawal or the generation it invalidates for, which must not be
+// empty. It is called before pool.json is removed (a removal the server
+// applied but the client saw fail is covered too) and when a new generation
+// is declared. A graph that is not tracked is left alone.
+func (o *Observer) Invalidate(graph types.NamespacedName, mark string) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	current, found := o.targets[graph]
-	if !found {
+	if !found || current.invalidated == mark {
 		return
 	}
-	current.epoch++
-	current.snapshot, current.digest = nil, ""
+	current.epoch, current.invalidated = o.nextEpoch(), mark
+	current.snapshot = nil
 	current.last = map[types.UID]lastReading{}
-	current.due = o.now()
-	select {
-	case o.wake <- struct{}{}:
-	default:
-	}
 }
 
 // OpenRedeclaration starts graph's re-declaration window now, for the raised
@@ -273,8 +283,8 @@ func (o *Observer) claimDue() []types.NamespacedName {
 	defer o.mu.Unlock()
 	var due []types.NamespacedName
 	for graph, current := range o.targets {
-		if !current.inFlight && !now.Before(current.due) {
-			current.inFlight = true
+		if !o.running[graph] && !now.Before(current.due) {
+			o.running[graph] = true
 			due = append(due, graph)
 		}
 	}
@@ -337,19 +347,19 @@ func (o *Observer) Observe(ctx context.Context, graph types.NamespacedName) {
 // last good reading of a running Pod whose scrape failed when it is at most
 // the reuse window old, drops older and vanished readings, schedules the next
 // pass and enqueues the graph when the Snapshot changed. A pass begun at
-// another epoch (Invalidate came since) records nothing, and the next pass
-// is due at once.
+// another epoch (Invalidate came since, or the entry was replaced) records
+// nothing and leaves the entry's schedule alone, so an invalidated graph is
+// read again at the next tick.
 func (o *Observer) record(ctx context.Context, graph types.NamespacedName, readings []PodReading, start time.Time, epoch uint64) {
 	now := o.now()
 	o.mu.Lock()
+	delete(o.running, graph)
 	current, found := o.targets[graph]
 	if !found {
 		o.mu.Unlock()
 		return
 	}
-	current.inFlight = false
 	if current.epoch != epoch {
-		current.due = now
 		o.mu.Unlock()
 		return
 	}

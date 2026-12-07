@@ -215,8 +215,10 @@ func TestObserverStartRunsPasses(t *testing.T) {
 }
 
 // D-DEP-13 (SRD MDL-16, PRL-02): Invalidate discards the Snapshot and a pass
-// already in flight, never a pass begun after it, and wakes the graph at the
-// next pass even when it reads the same.
+// already in flight, once per mark, never a pass begun after it; it neither
+// wakes the graph nor makes an unchanged pass look like a change. One pass
+// runs per graph at a time, and a pass begun before Untrack never records
+// into the entry a later Track creates.
 func TestObserverInvalidate(t *testing.T) {
 	t.Log("A graph with one DCD-backed frontend Pod that reports no pool proxy")
 	scheme := runtime.NewScheme()
@@ -234,15 +236,18 @@ func TestObserverInvalidate(t *testing.T) {
 		).Build()
 	membership := &gatedMembership{started: make(chan struct{}, 4), gate: make(chan struct{}, 4)}
 	observer := NewObserver(reader, membership.scrape, 10*time.Second)
+	clock := time.Date(2026, 12, 7, 10, 0, 0, 0, time.UTC)
+	observer.now = func() time.Time { return clock }
 	graph := types.NamespacedName{Namespace: "ns", Name: "graph"}
+	target := ObserverTarget{Graph: graph, UID: graphUID, Frontends: []string{"frontend"}}
 
 	t.Log("Invalidating a graph that is not tracked does nothing")
-	observer.Invalidate(graph)
+	observer.Invalidate(graph, "withdrawal 1")
 	_, found := observer.Snapshot(graph)
 	require.False(t, found)
 
 	t.Log("A pass records a Snapshot and wakes the graph")
-	observer.Track(ObserverTarget{Graph: graph, UID: graphUID, Frontends: []string{"frontend"}})
+	observer.Track(target)
 	membership.gate <- struct{}{}
 	observer.Observe(t.Context(), graph)
 	<-membership.started
@@ -251,8 +256,22 @@ func TestObserverInvalidate(t *testing.T) {
 	require.Len(t, observer.Events(), 1)
 	<-observer.Events()
 
-	t.Log("Invalidate discards the Snapshot")
-	observer.Invalidate(graph)
+	t.Log("Invalidate discards the Snapshot; the next pass reads the same, so it records without waking the graph")
+	observer.Invalidate(graph, "withdrawal 1")
+	_, found = observer.Snapshot(graph)
+	require.False(t, found)
+	membership.gate <- struct{}{}
+	observer.Observe(t.Context(), graph)
+	<-membership.started
+	_, found = observer.Snapshot(graph)
+	require.True(t, found)
+	require.Empty(t, observer.Events())
+
+	t.Log("Invalidate with the same mark again does nothing; a new mark discards")
+	observer.Invalidate(graph, "withdrawal 1")
+	_, found = observer.Snapshot(graph)
+	require.True(t, found)
+	observer.Invalidate(graph, "generation 2")
 	_, found = observer.Snapshot(graph)
 	require.False(t, found)
 
@@ -263,25 +282,36 @@ func TestObserverInvalidate(t *testing.T) {
 		close(done)
 	}()
 	<-membership.started
-	observer.Invalidate(graph)
+	observer.Invalidate(graph, "withdrawal 3")
 	membership.gate <- struct{}{}
 	<-done
 	_, found = observer.Snapshot(graph)
 	require.False(t, found)
 	require.Empty(t, observer.Events())
 
-	t.Log("A pass begun after Invalidate records its Snapshot and wakes the graph, though it reads the same")
+	t.Log("A pass claimed before Untrack and Track records nothing into the new entry, and no second pass starts meanwhile")
+	clock = clock.Add(time.Minute)
+	require.Equal(t, []types.NamespacedName{graph}, observer.claimDue())
+	done = make(chan struct{})
+	go func() {
+		observer.Observe(t.Context(), graph)
+		close(done)
+	}()
+	<-membership.started
+	observer.Untrack(graph)
+	observer.Track(target)
+	require.Empty(t, observer.claimDue())
+	membership.gate <- struct{}{}
+	<-done
+	_, found = observer.Snapshot(graph)
+	require.False(t, found)
+
+	t.Log("A DGD of the same name created again starts afresh: no Snapshot, and a pass in flight for the earlier DGD records nothing")
 	membership.gate <- struct{}{}
 	observer.Observe(t.Context(), graph)
 	<-membership.started
-	snapshot, found := observer.Snapshot(graph)
+	_, found = observer.Snapshot(graph)
 	require.True(t, found)
-	require.Len(t, snapshot.Pods, 1)
-	require.True(t, snapshot.Pods[0].Scraped)
-	require.Len(t, observer.Events(), 1)
-	<-observer.Events()
-
-	t.Log("A DGD of the same name created again starts afresh: no Snapshot, and a pass in flight for the earlier DGD records nothing")
 	done = make(chan struct{})
 	go func() {
 		observer.Observe(t.Context(), graph)
@@ -315,7 +345,7 @@ func TestObserverRedeclarationWindow(t *testing.T) {
 	t.Log("An open window stands across Invalidate until the grace passes")
 	observer.Track(ObserverTarget{Graph: graph})
 	observer.OpenRedeclaration(graph, 7)
-	observer.Invalidate(graph)
+	observer.Invalidate(graph, "generation 7")
 	clock = clock.Add(RedeclarationGrace - time.Second)
 	window, open := observer.Redeclaration(graph)
 	require.True(t, open)
