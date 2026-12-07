@@ -21285,8 +21285,10 @@ spec:
                   properties:
                     declaredAt:
                       description: |-
-                        declaredAt is when the operator last wrote a declaring pool.json: the
-                        pool's first declaration, or its re-declaration after a withdrawal.
+                        declaredAt is when the pool's current generation was declared: its first
+                        declaration, or its declaration again after a withdrawal. A tuning change
+                        (models, features, weight) does not move it. The DeclarationNotApplied
+                        grace counts from it.
                       format: date-time
                       type: string
                     generation:
@@ -21302,9 +21304,21 @@ spec:
                         a first declaration again.
                       format: int64
                       type: integer
-                    withdrawnSince:
+                    poolId:
                       description: |-
-                        withdrawnSince is when the operator started removing the pool's
+                        poolId is the pool's identity at Stargate, <clusterID>/<namespace>/<dgd>-l2
+                        (without the cluster when the operator has none configured), derived from
+                        the frontend's ServiceAccount token. Kept while the pool is withdrawn.
+                      type: string
+                    routingKey:
+                      description: |-
+                        routingKey is the routing key the current declaration carries, from the
+                        namespace label l2.nvidia.com/routing-key. Empty while the pool is
+                        withdrawn.
+                      type: string
+                    withdrawnAt:
+                      description: |-
+                        withdrawnAt is when the operator started removing the pool's
                         declaration while the DGD stayed (spec.l2 removed, or the declaration
                         refused). It starts the withdrawal bound, and stands while the removal
                         keeps failing; a value from before declaredAt belongs to an earlier
@@ -40182,8 +40196,10 @@ spec:
                   properties:
                     declaredAt:
                       description: |-
-                        declaredAt is when the operator last wrote a declaring pool.json: the
-                        pool's first declaration, or its re-declaration after a withdrawal.
+                        declaredAt is when the pool's current generation was declared: its first
+                        declaration, or its declaration again after a withdrawal. A tuning change
+                        (models, features, weight) does not move it. The DeclarationNotApplied
+                        grace counts from it.
                       format: date-time
                       type: string
                     generation:
@@ -40199,9 +40215,21 @@ spec:
                         a first declaration again.
                       format: int64
                       type: integer
-                    withdrawnSince:
+                    poolId:
                       description: |-
-                        withdrawnSince is when the operator started removing the pool's
+                        poolId is the pool's identity at Stargate, <clusterID>/<namespace>/<dgd>-l2
+                        (without the cluster when the operator has none configured), derived from
+                        the frontend's ServiceAccount token. Kept while the pool is withdrawn.
+                      type: string
+                    routingKey:
+                      description: |-
+                        routingKey is the routing key the current declaration carries, from the
+                        namespace label l2.nvidia.com/routing-key. Empty while the pool is
+                        withdrawn.
+                      type: string
+                    withdrawnAt:
+                      description: |-
+                        withdrawnAt is when the operator started removing the pool's
                         declaration while the DGD stayed (spec.l2 removed, or the declaration
                         refused). It starts the withdrawal bound, and stands while the removal
                         keeps failing; a value from before declaredAt belongs to an earlier

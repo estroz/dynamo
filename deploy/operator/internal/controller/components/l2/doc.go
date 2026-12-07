@@ -39,7 +39,27 @@
 //     with Stargate's refusal code (the `refusal` label) on L2Routable and
 //     L2Accepted, and a replica withdrawn because Stargate refused the
 //     declared generation as withdrawn sets L2Routable False with reason
-//     PoolWithdrawnByStargate and one Warning event.
+//     PoolWithdrawnByStargate and one Warning event. After a new generation
+//     is declared the Observer's readings are discarded (Observer.Invalidate).
+//     A pool declared again after an in-place withdrawal opens the Pylon
+//     Operator's re-declaration window (Redeclaration, RedeclarationGrace):
+//     L2Routable and L2Coverage are Unknown with reason Pending, with no
+//     event, until a read shows a member, PoolWithdrawnByStargate or a
+//     configuration refusal code, at most one minute. A replica whose gauges
+//     show it has not applied the current declaration reads Pending for
+//     DeclarationNotAppliedGrace (3 minutes) after status.l2.declaredAt (when
+//     the current generation was declared; tuning does not move it), then
+//     L2Routable is False with reason DeclarationNotApplied; a configuration
+//     refusal ranks above both, Pods being deleted are not counted, and the
+//     Member message names such replicas. A replica with an empty Stargate
+//     replica list covers nothing (its one tracked entry may be the list
+//     seed's refusal), and with no listed replica L2Coverage is False. The L2Routable reasons follow the order both
+//     operators share (Snapshot.Conditions). The names follow the Pylon
+//     Operator's: coverage AllStargates or Partial, L2Accepted
+//     FeaturesDropped, status.l2.withdrawnAt, the PoolRedeclared event, and
+//     one event per L2 condition status or reason change (Normal to True,
+//     Warning to False, none to Unknown). status.l2 carries the pool ID and,
+//     while declared, the routing key.
 //   - D-DEP-13 (SRD MDL-16, PRL-02): withdrawal removes the `pool.json` key,
 //     never the ConfigMap, and the finalizer `l2.nvidia.com/pool` is the
 //     durable marker that the frontend carries L2 wiring. The finalizer is
@@ -47,11 +67,20 @@
 //     left (ReplicaMembership.Left: with the withdrawal gauges, withdrawn at
 //     the last declared generation, or never declared; from an older
 //     frontend, a member of none, and neither joining nor unresponsive), or
-//     until the bound, measured from the DGD's deletion or status.l2.withdrawnSince
+//     until the bound, measured from the DGD's deletion or status.l2.withdrawnAt
 //     (restarted only when it predates status.l2.declaredAt), never from a
-//     write. After an in-place release the empty declaration ConfigMap stays
-//     until no Pod runs as the pool identity, since a deleted ConfigMap leaves
-//     the mounted file in place.
+//     write. Only readings begun after pool.json was removed count: the
+//     Observer's readings are invalidated before the removal is written, so a
+//     removal the server applied but the client saw fail is covered too, once
+//     per withdrawal; Invalidate only discards readings (no wake, no event),
+//     so a removal that keeps failing cannot spin the Observer. A
+//     removal is reported with a Normal PoolWithdrawing event. After an
+//     in-place release the pool's objects (ServiceAccount, discovery
+//     RoleBinding, platform ConfigMap and the emptied declaration ConfigMap)
+//     stay while spec.l2 is set or a Pod runs as the pool identity: a
+//     deleted ConfigMap leaves the mounted file in place, and a
+//     ServiceAccount created again has a new UID, which refuses a wired Pod's
+//     token. Garbage collection removes them with the DGD.
 //   - D-DEP-16 (SRD BKD-05, BKD-07, UC-7): declared features are the
 //     intersection of what the Dynamo frontend supports, what the platform
 //     allows and what the owner requested.

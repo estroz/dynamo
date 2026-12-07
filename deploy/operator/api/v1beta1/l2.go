@@ -103,6 +103,18 @@ type L2SessionAffinitySpec struct {
 // withdrawal. It stays after spec.l2 is removed, so a later re-declaration
 // still rises above the last generation.
 type L2Status struct {
+	// poolId is the pool's identity at Stargate, <clusterID>/<namespace>/<dgd>-l2
+	// (without the cluster when the operator has none configured), derived from
+	// the frontend's ServiceAccount token. Kept while the pool is withdrawn.
+	// +optional
+	PoolID string `json:"poolId,omitempty"`
+
+	// routingKey is the routing key the current declaration carries, from the
+	// namespace label l2.nvidia.com/routing-key. Empty while the pool is
+	// withdrawn.
+	// +optional
+	RoutingKey string `json:"routingKey,omitempty"`
+
 	// generation is the withdrawal-fence generation of the pool's current or
 	// last declaration, in Unix milliseconds. The first declaration takes the
 	// current time (never below the DGD's creation time); a declaration after
@@ -115,16 +127,18 @@ type L2Status struct {
 	// +optional
 	Generation int64 `json:"generation,omitempty"`
 
-	// withdrawnSince is when the operator started removing the pool's
+	// withdrawnAt is when the operator started removing the pool's
 	// declaration while the DGD stayed (spec.l2 removed, or the declaration
 	// refused). It starts the withdrawal bound, and stands while the removal
 	// keeps failing; a value from before declaredAt belongs to an earlier
 	// withdrawal and is restarted. Absent while the pool is declared.
 	// +optional
-	WithdrawnSince *metav1.Time `json:"withdrawnSince,omitempty"`
+	WithdrawnAt *metav1.Time `json:"withdrawnAt,omitempty"`
 
-	// declaredAt is when the operator last wrote a declaring pool.json: the
-	// pool's first declaration, or its re-declaration after a withdrawal.
+	// declaredAt is when the pool's current generation was declared: its first
+	// declaration, or its declaration again after a withdrawal. A tuning change
+	// (models, features, weight) does not move it. The DeclarationNotApplied
+	// grace counts from it.
 	// +optional
 	DeclaredAt *metav1.Time `json:"declaredAt,omitempty"`
 }
@@ -148,8 +162,12 @@ const (
 
 // Reasons of the L2 status conditions.
 const (
-	// DGDL2ReasonAccepted: the declaration is valid and rendered.
+	// DGDL2ReasonAccepted: the declaration is valid and rendered, and announces every requested feature.
 	DGDL2ReasonAccepted = "Accepted"
+	// DGDL2ReasonFeaturesDropped (L2Accepted, True): the declaration is rendered, but a requested feature
+	// is not supported by the Dynamo frontend, not allowed by the platform or not a known feature; the
+	// message names each one (the Pylon Operator's reason).
+	DGDL2ReasonFeaturesDropped = "FeaturesDropped"
 	// DGDL2ReasonNotConfigured: the operator has no L2 discovery seed configured.
 	DGDL2ReasonNotConfigured = "NotConfigured"
 	// DGDL2ReasonNoRoutingKey: the namespace has no `l2.nvidia.com/routing-key` label.
@@ -170,6 +188,10 @@ const (
 	DGDL2ReasonMember = "Member"
 	// DGDL2ReasonNotMember: frontend replicas report no Stargate membership.
 	DGDL2ReasonNotMember = "NotMember"
+	// DGDL2ReasonDeclarationNotApplied (L2Routable, False): frontend replicas have not applied the
+	// current declaration within three minutes of its writing (status.l2.declaredAt), and no replica is
+	// a member.
+	DGDL2ReasonDeclarationNotApplied = "DeclarationNotApplied"
 	// DGDL2ReasonPoolWithdrawnByStargate: a frontend replica withdrew the pool because Stargate
 	// refused its declared generation as withdrawn; a higher generation is needed to rejoin.
 	DGDL2ReasonPoolWithdrawnByStargate = "PoolWithdrawnByStargate"
@@ -178,8 +200,15 @@ const (
 	// DGDL2ReasonMetricsUnavailable: a running frontend replica's metrics could not be read for
 	// several intervals, so the condition is Unknown.
 	DGDL2ReasonMetricsUnavailable = "MetricsUnavailable"
-	// DGDL2ReasonFullCoverage: one frontend replica is a member of every Stargate replica it knows.
-	DGDL2ReasonFullCoverage = "FullCoverage"
-	// DGDL2ReasonPartialCoverage: no frontend replica is a member of every Stargate replica.
-	DGDL2ReasonPartialCoverage = "PartialCoverage"
+	// DGDL2ReasonAllStargates: one frontend replica is a member of every Stargate replica it knows
+	// (the Pylon Operator's reason for the same state).
+	DGDL2ReasonAllStargates = "AllStargates"
+	// DGDL2ReasonPending (L2Routable and L2Coverage, Unknown): the pool was declared again and no read
+	// shows a frontend replica a member yet (at most one minute, as in the Pylon Operator), or frontend
+	// replicas have not applied the current declaration yet, within three minutes of its writing (the
+	// kubelet refreshes a mounted ConfigMap within about a minute), so their membership says nothing
+	// about it.
+	DGDL2ReasonPending = "Pending"
+	// DGDL2ReasonPartial: no frontend replica is a member of every Stargate replica.
+	DGDL2ReasonPartial = "Partial"
 )

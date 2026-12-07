@@ -41,12 +41,13 @@ import (
 // fakeL2Membership stands in for the frontends' metrics: the number of
 // Stargate replicas each frontend Pod is a member of, of one known replica
 // (the older metrics shape), a withdrawal (the newer shape), or a failed
-// scrape.
+// scrape. It counts the scrapes.
 type fakeL2Membership struct {
 	mu          sync.Mutex
 	members     map[string]int64
 	failing     map[string]bool
 	withdrawals map[string]l2.ReplicaWithdrawal
+	scrapes     int
 }
 
 func newFakeL2Membership() *fakeL2Membership {
@@ -75,9 +76,17 @@ func (f *fakeL2Membership) fail(pod string) {
 	f.failing[pod] = true
 }
 
+// scraped returns how many scrapes were answered so far.
+func (f *fakeL2Membership) scraped() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.scrapes
+}
+
 func (f *fakeL2Membership) scrape(_ context.Context, pod *corev1.Pod) (l2.ReplicaMembership, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.scrapes++
 	if f.failing[pod.Name] {
 		return l2.ReplicaMembership{}, errors.New("connection refused")
 	}
@@ -399,7 +408,7 @@ func TestL2PoolWithdrawalAndRedeclarationThroughDGDController(t *testing.T) {
 		}
 		assert.True(c, controllerutil.ContainsFinalizer(source, l2.Finalizer))
 		if assert.NotNil(c, source.Status.L2) {
-			assert.NotNil(c, source.Status.L2.WithdrawnSince)
+			assert.NotNil(c, source.Status.L2.WithdrawnAt)
 		}
 		accepted := meta.FindStatusCondition(source.Status.Conditions, v1beta1.DGDConditionL2Accepted)
 		if assert.NotNil(c, accepted) {
@@ -418,13 +427,13 @@ func TestL2PoolWithdrawalAndRedeclarationThroughDGDController(t *testing.T) {
 		assert.Greater(c, file.Generation, firstGeneration)
 		if assert.NotNil(c, source.Status.L2) {
 			assert.Equal(c, int64(file.Generation), source.Status.L2.Generation)
-			assert.Nil(c, source.Status.L2.WithdrawnSince)
+			assert.Nil(c, source.Status.L2.WithdrawnAt)
 			assert.NotNil(c, source.Status.L2.DeclaredAt)
 		}
 		secondGeneration = file.Generation
 	}, 20*time.Second, 50*time.Millisecond)
 
-	t.Log("Removing the routing-key label refuses the declaration and withdraws; the empty declaration stays for the wired Pod")
+	t.Log("Removing the routing-key label refuses the declaration and withdraws; the pool's objects stay while spec.l2 is set, the declaration empty")
 	l2SetRoutingKey(t, kube, env.Namespace(), "")
 	membership.set("pool-gateway-0", 0)
 	require.EventuallyWithT(t, func(c *assert.CollectT) {
@@ -440,7 +449,8 @@ func TestL2PoolWithdrawalAndRedeclarationThroughDGDController(t *testing.T) {
 		assert.NoError(c, err)
 		assert.False(c, declared)
 		assert.NoError(c, kube.Get(t.Context(), declarationKey, &corev1.ConfigMap{}))
-		assert.True(c, apierrors.IsNotFound(kube.Get(t.Context(), client.ObjectKey{Namespace: env.Namespace(), Name: "pool-l2-platform"}, &corev1.ConfigMap{})))
+		assert.NoError(c, kube.Get(t.Context(), client.ObjectKey{Namespace: env.Namespace(), Name: "pool-l2-platform"}, &corev1.ConfigMap{}))
+		assert.NoError(c, kube.Get(t.Context(), client.ObjectKey{Namespace: env.Namespace(), Name: "pool-l2"}, &corev1.ServiceAccount{}))
 	}, 20*time.Second, 50*time.Millisecond)
 
 	t.Log("Restoring the label clears the refusal and declares a strictly higher generation again")
@@ -456,7 +466,7 @@ func TestL2PoolWithdrawalAndRedeclarationThroughDGDController(t *testing.T) {
 		thirdGeneration = file.Generation
 	}, 20*time.Second, 50*time.Millisecond)
 
-	t.Log("Once spec.l2 is removed and no replica is a member, the finalizer is released and the wiring and the pool identity go; the empty declaration stays while the wired Pod runs")
+	t.Log("Once spec.l2 is removed and no replica is a member, the finalizer is released and the wiring goes; the pool's objects stay while the wired Pod runs")
 	l2SetSpec(t, kube, key, nil)
 	membership.set("pool-gateway-0", 0)
 	require.EventuallyWithT(t, func(c *assert.CollectT) {
@@ -474,19 +484,21 @@ func TestL2PoolWithdrawalAndRedeclarationThroughDGDController(t *testing.T) {
 			assert.Empty(c, child.Spec.PodTemplate.Spec.ServiceAccountName)
 			assert.Nil(c, findEnv(dynamo.GetMainContainerFromPodSpec(&child.Spec.PodTemplate.Spec).Env, "DYN_L2_POOL_CONFIG"))
 		}
-		for _, leftover := range []client.Object{&corev1.ConfigMap{Name: "pool-l2-platform"}, &corev1.ServiceAccount{Name: "pool-l2"}, &rbacv1.RoleBinding{Name: "pool-l2-k8s-service-discovery"}} {
-			assert.True(c, apierrors.IsNotFound(kube.Get(t.Context(), client.ObjectKey{Namespace: env.Namespace(), Name: leftover.GetName()}, leftover)), leftover.GetName())
+		for _, kept := range []client.Object{&corev1.ConfigMap{Name: "pool-l2-platform"}, &corev1.ServiceAccount{Name: "pool-l2"}, &corev1.ConfigMap{Name: "pool-l2"}} {
+			assert.NoError(c, kube.Get(t.Context(), client.ObjectKey{Namespace: env.Namespace(), Name: kept.GetName()}, kept), kept.GetName())
 		}
 		_, declared, err := l2DeclaredFile(t.Context(), kube, key)
 		assert.NoError(c, err)
 		assert.False(c, declared)
-		assert.NoError(c, kube.Get(t.Context(), declarationKey, &corev1.ConfigMap{}))
 	}, 20*time.Second, 50*time.Millisecond)
 
-	t.Log("When the last wired Pod is gone, the empty declaration goes too")
+	t.Log("When the last wired Pod is gone, the pool's objects go: identity, grant, platform settings and declaration")
 	require.NoError(t, kube.Delete(t.Context(), &corev1.Pod{Name: "pool-gateway-0", Namespace: env.Namespace()}, client.GracePeriodSeconds(0)))
 	require.EventuallyWithT(t, func(c *assert.CollectT) {
-		assert.True(c, apierrors.IsNotFound(kube.Get(t.Context(), declarationKey, &corev1.ConfigMap{})))
+		for _, leftover := range []client.Object{&corev1.ConfigMap{Name: "pool-l2-platform"}, &corev1.ServiceAccount{Name: "pool-l2"},
+			&rbacv1.RoleBinding{Name: "pool-l2-k8s-service-discovery"}, &corev1.ConfigMap{Name: "pool-l2"}} {
+			assert.True(c, apierrors.IsNotFound(kube.Get(t.Context(), client.ObjectKey{Namespace: env.Namespace(), Name: leftover.GetName()}, leftover)), leftover.GetName())
+		}
 	}, 20*time.Second, 50*time.Millisecond)
 
 	t.Log("Restoring spec.l2 after the withdrawal finished declares a strictly higher generation")
@@ -605,6 +617,170 @@ func TestL2PoolWithdrawnByStargateIsReportedNotRaised(t *testing.T) {
 			}
 			assert.Contains(c, reasons, "PoolWithdrawn")
 			assert.NotContains(c, reasons, "PoolWithdrawalTimedOut")
+		}
+	}, 20*time.Second, 50*time.Millisecond)
+}
+
+// D-DEP-13 (SRD MDL-16, PRL-02), D-DEP-12 (SRD MDL-15, OBS-11): a removal of
+// pool.json that keeps failing (the declaration ConfigMap is immutable)
+// invalidates the readings once, not on every reconcile, so the frontends
+// are read at the status interval and the DGD controller does not spin
+// until the bound.
+func TestL2FailingRemovalDoesNotSpinTheObserver(t *testing.T) {
+	t.Log("Declare a pool with a half-second status interval and an hour bound, whose wired replica is a member")
+	membership := newFakeL2Membership()
+	env := l2StartController(t, configv1alpha1.L2Configuration{
+		Seed: "stargate.l2.svc:4433", TLS: configv1alpha1.L2TLSConfiguration{Insecure: true},
+		WithdrawalTimeout: metav1.Duration{Duration: time.Hour}, StatusInterval: metav1.Duration{Duration: 500 * time.Millisecond},
+	}, membership)
+	kube := env.Client()
+	l2SetRoutingKey(t, kube, env.Namespace(), "function-23")
+	source := l2PoolDGD("spin", env.Namespace(), &v1beta1.L2Spec{})
+	require.NoError(t, kube.Create(t.Context(), source))
+	key := client.ObjectKeyFromObject(source)
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		if assert.NoError(c, kube.Get(t.Context(), key, source)) {
+			assert.True(c, controllerutil.ContainsFinalizer(source, l2.Finalizer))
+		}
+		_, err := l2FrontendDCD(t.Context(), kube, source)
+		assert.NoError(c, err)
+	}, 20*time.Second, 50*time.Millisecond)
+	l2RunningFrontendPod(t, kube, source, "spin-gateway-0", "spin-l2")
+	membership.set("spin-gateway-0", 1)
+
+	t.Log("The tenant marks the declaration immutable and the owner removes spec.l2: the removal keeps failing")
+	configMap := &corev1.ConfigMap{}
+	require.NoError(t, retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		if err := kube.Get(t.Context(), client.ObjectKey{Namespace: env.Namespace(), Name: "spin-l2"}, configMap); err != nil {
+			return err
+		}
+		configMap.Immutable = new(true)
+		return kube.Update(t.Context(), configMap)
+	}))
+	l2SetSpec(t, kube, key, nil)
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		if assert.NoError(c, kube.Get(t.Context(), key, source)) {
+			accepted := meta.FindStatusCondition(source.Status.Conditions, v1beta1.DGDConditionL2Accepted)
+			if assert.NotNil(c, accepted) {
+				assert.Equal(c, v1beta1.DGDL2ReasonWithdrawing, accepted.Reason)
+			}
+		}
+	}, 20*time.Second, 50*time.Millisecond)
+
+	t.Log("Over five seconds of the failing removal the one replica is read about once per status interval")
+	before := membership.scraped()
+	time.Sleep(5 * time.Second)
+	scrapes := membership.scraped() - before
+	t.Log("scrapes in 5 s:", scrapes)
+	require.LessOrEqual(t, scrapes, 20, "the Observer reads at the status interval, not in a loop")
+	require.NoError(t, kube.Get(t.Context(), key, source))
+	require.True(t, controllerutil.ContainsFinalizer(source, l2.Finalizer), "the bound has not passed")
+}
+
+// D-DEP-13 (SRD MDL-16, PRL-02), D-DEP-10 (SRD MDL-13, PSA-08): an in-place
+// withdrawal while spec.l2 stays set keeps the pool's ServiceAccount, so a
+// wired frontend Pod created meanwhile keeps a valid token, and the
+// declaration accepted again reuses the same ServiceAccount (same UID).
+// D-DEP-12 (SRD MDL-15, OBS-11): status.l2 names the pool ID and, while
+// declared, the routing key; the removal of pool.json is reported with a
+// PoolWithdrawing event and the declaration after it with PoolRedeclared.
+func TestL2PoolIdentityOutlivesAnInPlaceRelease(t *testing.T) {
+	t.Log("Declare a pool with an hour bound, whose wired replica is a member")
+	membership := newFakeL2Membership()
+	env := l2StartController(t, configv1alpha1.L2Configuration{
+		Seed: "stargate.l2.svc:4433", TLS: configv1alpha1.L2TLSConfiguration{Insecure: true}, ClusterID: "cluster-a",
+		WithdrawalTimeout: metav1.Duration{Duration: time.Hour}, StatusInterval: metav1.Duration{Duration: 100 * time.Millisecond},
+	}, membership)
+	kube := env.Client()
+	l2SetRoutingKey(t, kube, env.Namespace(), "function-21")
+	source := l2PoolDGD("steady", env.Namespace(), &v1beta1.L2Spec{})
+	require.NoError(t, kube.Create(t.Context(), source))
+	key := client.ObjectKeyFromObject(source)
+	identityKey := client.ObjectKey{Namespace: env.Namespace(), Name: "steady-l2"}
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		if assert.NoError(c, kube.Get(t.Context(), key, source)) && assert.NotNil(c, source.Status.L2) {
+			assert.True(c, controllerutil.ContainsFinalizer(source, l2.Finalizer))
+			assert.Equal(c, "cluster-a/"+env.Namespace()+"/steady-l2", source.Status.L2.PoolID)
+			assert.Equal(c, "function-21", source.Status.L2.RoutingKey)
+		}
+		assert.NoError(c, kube.Get(t.Context(), identityKey, &corev1.ServiceAccount{}))
+	}, 20*time.Second, 50*time.Millisecond)
+	firstGeneration := source.Status.L2.Generation
+	identity := &corev1.ServiceAccount{}
+	require.NoError(t, kube.Get(t.Context(), identityKey, identity))
+	identityUID := identity.UID
+	l2RunningFrontendPod(t, kube, source, "steady-gateway-0", "steady-l2")
+	membership.set("steady-gateway-0", 1)
+
+	t.Log("The platform removes the routing-key label and the replica leaves: the finalizer goes, the identity and the platform settings stay")
+	l2SetRoutingKey(t, kube, env.Namespace(), "")
+	membership.set("steady-gateway-0", 0)
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		if !assert.NoError(c, kube.Get(t.Context(), key, source)) || !assert.NotNil(c, source.Status.L2) {
+			return
+		}
+		assert.False(c, controllerutil.ContainsFinalizer(source, l2.Finalizer))
+		assert.Equal(c, "cluster-a/"+env.Namespace()+"/steady-l2", source.Status.L2.PoolID)
+		assert.Empty(c, source.Status.L2.RoutingKey)
+		recorded := &eventsv1.EventList{}
+		if assert.NoError(c, kube.List(t.Context(), recorded, client.InNamespace(env.Namespace()))) {
+			reasons := []string{}
+			for _, item := range recorded.Items {
+				reasons = append(reasons, item.Reason)
+			}
+			assert.Contains(c, reasons, "PoolWithdrawing")
+			assert.Contains(c, reasons, "PoolWithdrawn")
+		}
+	}, 20*time.Second, 50*time.Millisecond)
+	require.NoError(t, kube.Get(t.Context(), client.ObjectKey{Namespace: env.Namespace(), Name: "steady-l2-platform"}, &corev1.ConfigMap{}))
+
+	t.Log("A wired frontend Pod created meanwhile runs as the same ServiceAccount")
+	l2RunningFrontendPod(t, kube, source, "steady-gateway-1", "steady-l2")
+	require.NoError(t, kube.Delete(t.Context(), &corev1.Pod{Name: "steady-gateway-0", Namespace: env.Namespace()}, client.GracePeriodSeconds(0)))
+	require.NoError(t, kube.Get(t.Context(), identityKey, identity))
+	require.Equal(t, identityUID, identity.UID)
+
+	t.Log("The label returns: the pool is declared again at a higher generation with the same ServiceAccount, Pending while no replica is a member yet")
+	l2SetRoutingKey(t, kube, env.Namespace(), "function-21")
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		if !assert.NoError(c, kube.Get(t.Context(), key, source)) || !assert.NotNil(c, source.Status.L2) {
+			return
+		}
+		assert.True(c, controllerutil.ContainsFinalizer(source, l2.Finalizer))
+		assert.Greater(c, source.Status.L2.Generation, firstGeneration)
+		assert.Equal(c, "function-21", source.Status.L2.RoutingKey)
+		for _, conditionType := range []string{v1beta1.DGDConditionL2Routable, v1beta1.DGDConditionL2Coverage} {
+			condition := meta.FindStatusCondition(source.Status.Conditions, conditionType)
+			if assert.NotNil(c, condition, conditionType) {
+				assert.Equal(c, metav1.ConditionUnknown, condition.Status, conditionType)
+				assert.Equal(c, v1beta1.DGDL2ReasonPending, condition.Reason, conditionType)
+			}
+		}
+	}, 20*time.Second, 50*time.Millisecond)
+	require.NoError(t, kube.Get(t.Context(), identityKey, identity))
+	require.Equal(t, identityUID, identity.UID)
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		recorded := &eventsv1.EventList{}
+		if assert.NoError(c, kube.List(t.Context(), recorded, client.InNamespace(env.Namespace()))) {
+			reasons := []string{}
+			for _, item := range recorded.Items {
+				reasons = append(reasons, item.Reason)
+			}
+			assert.Contains(c, reasons, "PoolRedeclared")
+		}
+	}, 20*time.Second, 50*time.Millisecond)
+
+	t.Log("A read that shows the replica a member ends the window: routable with full coverage")
+	membership.set("steady-gateway-1", 1)
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		if !assert.NoError(c, kube.Get(t.Context(), key, source)) {
+			return
+		}
+		routable := meta.FindStatusCondition(source.Status.Conditions, v1beta1.DGDConditionL2Routable)
+		coverage := meta.FindStatusCondition(source.Status.Conditions, v1beta1.DGDConditionL2Coverage)
+		if assert.NotNil(c, routable) && assert.NotNil(c, coverage) {
+			assert.Equal(c, v1beta1.DGDL2ReasonMember, routable.Reason)
+			assert.Equal(c, v1beta1.DGDL2ReasonAllStargates, coverage.Reason)
 		}
 	}, 20*time.Second, 50*time.Millisecond)
 }
@@ -729,7 +905,7 @@ func TestL2WithdrawalBoundReleasesWhenTheDeclarationCannotBeRemoved(t *testing.T
 
 // D-DEP-13 (SRD MDL-16, PRL-02): a declaration ConfigMap a tenant marked
 // immutable cannot lose pool.json, and the in-place withdrawal still ends at
-// its bound: withdrawnSince stands while the removal keeps failing. Without a
+// its bound: withdrawnAt stands while the removal keeps failing. Without a
 // wired Pod, the ConfigMap is then deleted.
 func TestL2InPlaceBoundReleasesWithAnImmutableDeclaration(t *testing.T) {
 	t.Log("Declare a pool with a one-second bound")
@@ -772,7 +948,7 @@ func TestL2InPlaceBoundReleasesWithAnImmutableDeclaration(t *testing.T) {
 		}
 		assert.False(c, controllerutil.ContainsFinalizer(source, l2.Finalizer))
 		if assert.NotNil(c, source.Status.L2) {
-			assert.NotNil(c, source.Status.L2.WithdrawnSince)
+			assert.NotNil(c, source.Status.L2.WithdrawnAt)
 		}
 		child, err := l2FrontendDCD(t.Context(), kube, source)
 		if assert.NoError(c, err) {

@@ -218,7 +218,9 @@ DynamoGraphDeploymentStatus.components.updatedReplicas
 DynamoGraphDeploymentStatus.conditions
 DynamoGraphDeploymentStatus.l2.declaredAt
 DynamoGraphDeploymentStatus.l2.generation
-DynamoGraphDeploymentStatus.l2.withdrawnSince
+DynamoGraphDeploymentStatus.l2.poolId
+DynamoGraphDeploymentStatus.l2.routingKey
+DynamoGraphDeploymentStatus.l2.withdrawnAt
 DynamoGraphDeploymentStatus.observedGeneration
 DynamoGraphDeploymentStatus.placement.score
 DynamoGraphDeploymentStatus.placement.state

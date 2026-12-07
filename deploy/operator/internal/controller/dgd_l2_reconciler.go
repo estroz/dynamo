@@ -43,10 +43,16 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 )
 
-// Event reasons of the L2 removal flow, emitted on the DGD after the
-// finalizer is released.
+// Event reasons of the L2 removal flow, emitted on the DGD when pool.json is
+// removed and when the finalizer is released.
 const (
-	// eventReasonPoolWithdrawn: no frontend replica is a member any longer.
+	// eventReasonPoolRedeclared: a pool withdrawn in place was declared again
+	// with a raised generation (the Pylon Operator's reason).
+	eventReasonPoolRedeclared = "PoolRedeclared"
+	// eventReasonPoolWithdrawing: pool.json was removed from the declaration
+	// ConfigMap; the frontends withdraw the pool (the Pylon Operator's reason).
+	eventReasonPoolWithdrawing = "PoolWithdrawing"
+	// eventReasonPoolWithdrawn: every frontend replica has left the pool.
 	eventReasonPoolWithdrawn = "PoolWithdrawn"
 	// eventReasonPoolWithdrawalTimedOut: at the bound a replica was still a
 	// member, or its membership could not be read.
@@ -66,15 +72,17 @@ const (
 const maxRetentionRequeue = 5 * time.Minute
 
 // dgdL2Result is the L2 outcome a program publishes: the three conditions
-// (nil removes a condition), status.l2 (nil leaves it unchanged) and when to
-// look again. KeepConditions leaves the conditions as they are, after an
-// error that settled nothing new.
+// (nil removes a condition), status.l2 (nil leaves it unchanged), the
+// status-transition events Status represents, emitted once it is persisted,
+// and when to look again. KeepConditions leaves the conditions as they are,
+// after an error that settled nothing new.
 type dgdL2Result struct {
 	Accepted       *metav1.Condition
 	Routable       *metav1.Condition
 	Coverage       *metav1.Condition
 	KeepConditions bool
 	Status         *nvidiacomv1beta1.L2Status
+	Events         []workloadProgramEvent
 	RequeueAfter   time.Duration
 }
 
@@ -148,18 +156,22 @@ func (r *dgdL2Reconciler) Reconcile(ctx context.Context, dgd *nvidiacomv1beta1.D
 		return r.reconcileWithdrawal(ctx, dgd, resolution)
 	}
 
-	// Neither declared nor wired: a graph that never declared a pool has no L2 state.
+	// Neither declared nor wired: a graph that never declared a pool has no L2
+	// state, unless its status was lost while the pool's objects remain.
 	if resolution == nil && dgd.Status.L2 == nil {
-		return dgdL2Result{}, nil
+		retained, err := r.controlsPoolIdentity(ctx, dgd)
+		if err != nil {
+			return dgdL2Result{KeepConditions: true}, err
+		}
+		if !retained {
+			return dgdL2Result{}, nil
+		}
 	}
 
-	// After an in-place withdrawal (or a refusal) remove what the pool left,
-	// keeping the empty declaration while a wired Pod still mounts it.
+	// After an in-place withdrawal (or a refusal) remove what the pool left
+	// once nothing uses it any more.
 	r.observer.Untrack(key)
-	if err := r.deleteLeftovers(ctx, dgd); err != nil {
-		return dgdL2Result{KeepConditions: true}, err
-	}
-	pending, err := r.retireDeclaration(ctx, dgd)
+	pending, err := r.retirePool(ctx, dgd)
 	if err != nil {
 		return dgdL2Result{KeepConditions: true}, err
 	}
@@ -174,29 +186,24 @@ func (r *dgdL2Reconciler) Reconcile(ctx context.Context, dgd *nvidiacomv1beta1.D
 	return result, nil
 }
 
-// D-DEP-13 (SRD MDL-16, PRL-02): a deleted ConfigMap leaves the mounted file
-// in place, so the empty declaration outlives every Pod that mounts it.
+// D-DEP-13 (SRD MDL-16, PRL-02), D-DEP-10 (SRD MDL-13, PSA-08): the pool's
+// objects outlive every Pod that uses them. A deleted ConfigMap leaves a
+// mounted file in place, and a ServiceAccount created again under the same
+// name has a new UID, so a wired Pod's token of the deleted one is refused
+// (its Kubernetes discovery gets Unauthorized and it never becomes Ready).
 //
-// retireDeclaration deletes dgd's declaration ConfigMap once no owned
-// frontend Pod still runs as the pool identity (a wired Pod of the old
-// template), and reports pending while one does. While one does, a
-// ConfigMap that still holds `pool.json` is emptied; a failure to empty it
-// (an immutable ConfigMap, say) is logged and does not keep the ConfigMap
-// once the last wired Pod is gone. dgd must not be nil.
-func (r *dgdL2Reconciler) retireDeclaration(ctx context.Context, dgd *nvidiacomv1beta1.DynamoGraphDeployment) (pending bool, err error) {
-	configMap := &corev1.ConfigMap{}
-	key := types.NamespacedName{Namespace: dgd.Namespace, Name: l2.DeclarationConfigMapName(dgd.Name)}
-	if err := r.Get(ctx, key, configMap); err != nil {
-		if apierrors.IsNotFound(err) {
-			return false, nil
-		}
-		return false, fmt.Errorf("read the L2 declaration ConfigMap: %w", err)
-	}
-	if !metav1.IsControlledBy(configMap, dgd) {
-		return false, nil
-	}
-
-	// Without a wired Pod of the old template nothing mounts it.
+// retirePool deletes the pool's objects that dgd controls (the
+// ServiceAccount, the discovery RoleBinding, the platform ConfigMap and the
+// declaration ConfigMap) once spec.l2 is gone and no owned frontend Pod runs
+// as the pool identity (a wired Pod of the old template); it reports pending
+// while such a Pod runs. While spec.l2 is set (and refused) it keeps them,
+// so a declaration accepted again reuses the same ServiceAccount. While a
+// wired Pod runs, a declaration ConfigMap that still holds `pool.json` is
+// emptied; a failure to empty it (an immutable ConfigMap, say) is logged and
+// does not keep it once the last wired Pod is gone. On the DGD's deletion
+// garbage collection removes the objects instead. dgd must not be nil.
+func (r *dgdL2Reconciler) retirePool(ctx context.Context, dgd *nvidiacomv1beta1.DynamoGraphDeployment) (pending bool, err error) {
+	// Which owned frontend Pods still run as the pool identity.
 	pods, err := l2.OwnedFrontendPods(ctx, r, observerTarget(dgd))
 	if err != nil {
 		return false, err
@@ -205,31 +212,58 @@ func (r *dgdL2Reconciler) retireDeclaration(ctx context.Context, dgd *nvidiacomv
 	for i := range pods {
 		wired = wired || pods[i].Spec.ServiceAccountName == l2.ServiceAccountName(dgd.Name)
 	}
-	if !wired {
-		return false, r.deleteIfControlledBy(ctx, dgd, key, &corev1.ConfigMap{}, "ConfigMap")
-	}
 
-	// A wired Pod still mounts it: keep it, without the key.
-	if _, declared := configMap.Data[l2.DeclarationFileKey]; declared {
-		if err := r.removeDeclaration(ctx, dgd, false); err != nil {
-			log.FromContext(ctx).Error(err, "removing pool.json from the retained L2 declaration ConfigMap failed; it is deleted once no wired frontend Pod mounts it", "dgd", dgd.Name)
+	// A wired Pod still mounts the declaration: keep it, without the key.
+	if wired {
+		configMap := &corev1.ConfigMap{}
+		err := r.Get(ctx, types.NamespacedName{Namespace: dgd.Namespace, Name: l2.DeclarationConfigMapName(dgd.Name)}, configMap)
+		if client.IgnoreNotFound(err) != nil {
+			return true, fmt.Errorf("read the L2 declaration ConfigMap: %w", err)
+		}
+		if _, declared := configMap.Data[l2.DeclarationFileKey]; err == nil && declared && metav1.IsControlledBy(configMap, dgd) {
+			if _, err := r.removeDeclaration(ctx, dgd, false); err != nil {
+				log.FromContext(ctx).Error(err, "removing pool.json from the retained L2 declaration ConfigMap failed; it is deleted once no wired frontend Pod mounts it", "dgd", dgd.Name)
+			}
 		}
 	}
-	return true, nil
+	if wired || dgd.Spec.L2 != nil || !dgd.DeletionTimestamp.IsZero() {
+		return wired, nil
+	}
+
+	// Nothing uses the pool any more.
+	return false, r.deletePoolObjects(ctx, dgd)
+}
+
+// D-DEP-13 (SRD MDL-16): with status.l2 lost, the pool's retained objects
+// are still found and retired.
+//
+// controlsPoolIdentity reports whether dgd controls the ServiceAccount
+// `<dgd>-l2`, one cached read. deletePoolObjects deletes it last, so while
+// any other pool object remains, it does too. dgd must not be nil.
+func (r *dgdL2Reconciler) controlsPoolIdentity(ctx context.Context, dgd *nvidiacomv1beta1.DynamoGraphDeployment) (bool, error) {
+	identity := &corev1.ServiceAccount{}
+	err := r.Get(ctx, types.NamespacedName{Namespace: dgd.Namespace, Name: l2.ServiceAccountName(dgd.Name)}, identity)
+	if apierrors.IsNotFound(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("read the L2 pool ServiceAccount: %w", err)
+	}
+	return metav1.IsControlledBy(identity, dgd), nil
 }
 
 // D-DEP-13 (SRD MDL-16): the retained declaration waits on a rollout, so its
 // requeue backs off with the time since the withdrawal started.
 //
 // retentionRequeue returns when to look again at a retained declaration
-// ConfigMap: the time since status.withdrawnSince, at least interval and at
+// ConfigMap: the time since status.withdrawnAt, at least interval and at
 // most maxRetentionRequeue; interval without a recorded withdrawal (status nil
-// or withdrawnSince unset).
+// or withdrawnAt unset).
 func retentionRequeue(status *nvidiacomv1beta1.L2Status, interval time.Duration, now time.Time) time.Duration {
-	if status == nil || status.WithdrawnSince == nil {
+	if status == nil || status.WithdrawnAt == nil {
 		return interval
 	}
-	return min(max(interval, now.Sub(status.WithdrawnSince.Time)), maxRetentionRequeue)
+	return min(max(interval, now.Sub(status.WithdrawnAt.Time)), maxRetentionRequeue)
 }
 
 // currentDeclaration reads what dgd's declaration ConfigMap holds now, for
@@ -290,31 +324,56 @@ func (r *dgdL2Reconciler) reconcileDeclared(ctx context.Context, dgd *nvidiacomv
 
 	// D-DEP-03 (SRD MDL-01), D-PRL-02 (SRD PRL-02): the stamped generation is
 	// kept and never lowered; NextGeneration never exceeds MaxInt64.
-	status := &nvidiacomv1beta1.L2Status{Generation: int64(min(declaration.Generation, uint64(math.MaxInt64)))}
+	status := &nvidiacomv1beta1.L2Status{
+		PoolID:     l2.PoolID(dgd, &r.config.L2),
+		RoutingKey: declaration.RoutingKey,
+		Generation: int64(min(declaration.Generation, uint64(math.MaxInt64))),
+	}
 
-	// D-DEP-13 (SRD MDL-16): declaredAt moves with a written declaration, and with
-	// a re-declaration whose earlier status write was lost, so a withdrawnSince
-	// from before it is known as stale.
+	// D-DEP-13 (SRD MDL-16), D-DEP-12 (SRD MDL-15): declaredAt is when the
+	// current generation was declared. It moves with a new generation, and with
+	// a declaration whose earlier status write was lost, so a withdrawnAt from
+	// before it is known as stale; a tuning change (models, features, weight)
+	// keeps it, so it never restarts the DeclarationNotApplied clock.
 	previous := dgd.Status.L2
+	newGeneration := previous == nil || previous.Generation != status.Generation
 	switch {
-	case written, previous == nil, previous.DeclaredAt == nil, previous.WithdrawnSince != nil:
+	case newGeneration, previous.DeclaredAt == nil, previous.WithdrawnAt != nil:
 		status.DeclaredAt = &metav1.Time{Time: now}
 	default:
 		status.DeclaredAt = previous.DeclaredAt.DeepCopy()
 	}
 
+	// D-DEP-12 (SRD MDL-15, OBS-11): a new generation's frontends are judged
+	// only by readings begun after it was declared, and a pool declared again
+	// is Pending, not unroutable, until a read shows a member; a tuning change
+	// (same generation) does neither. Decided from status, not from this
+	// reconcile's write, so a declaration written by a reconcile that failed
+	// afterwards still counts.
+	key := client.ObjectKeyFromObject(dgd)
+	r.observer.Track(observerTarget(dgd))
+	var transitions []workloadProgramEvent
+	if newGeneration {
+		r.observer.Invalidate(key, fmt.Sprintf("generation %d", status.Generation))
+		if previous != nil && previous.Generation > 0 {
+			r.observer.OpenRedeclaration(key, declaration.Generation)
+			transitions = append(transitions, workloadProgramEvent{Type: corev1.EventTypeNormal, Reason: eventReasonPoolRedeclared, Message: fmt.Sprintf(
+				"Declared the pool again in ConfigMap %q with generation %d, raised after the in-place withdrawal so that Stargate admits it at once",
+				l2.DeclarationConfigMapName(dgd.Name), declaration.Generation)})
+		}
+	}
+
 	// D-DEP-12 (SRD MDL-15, MDL-02, OBS-11): membership from the Observer, never
 	// read here; a refused announcement names Stargate's refusal code.
-	r.observer.Track(observerTarget(dgd))
 	message := resolution.Message
-	if snapshot, observed := r.observer.Snapshot(client.ObjectKeyFromObject(dgd)); observed {
+	if snapshot, observed := r.observer.Snapshot(key); observed {
 		if refusals := snapshot.RefusalMessage(); refusals != "" {
 			message += "; " + refusals
 		}
 	}
 	accepted := l2AcceptedCondition(dgd.Generation, metav1.ConditionTrue, resolution.Reason, message)
-	routable, coverage := r.membershipConditions(dgd, declaration.Generation)
-	return dgdL2Result{Accepted: &accepted, Routable: &routable, Coverage: &coverage, Status: status}, nil
+	routable, coverage, requeue := r.membershipConditions(dgd, l2.Declared{Generation: declaration.Generation, At: status.DeclaredAt.Time})
+	return dgdL2Result{Accepted: &accepted, Routable: &routable, Coverage: &coverage, Status: status, Events: transitions, RequeueAfter: requeue}, nil
 }
 
 // writeDeclared writes the pool identity, its discovery grant, the platform
@@ -403,7 +462,7 @@ func (r *dgdL2Reconciler) frontendPullSecrets(ctx context.Context, dgd *nvidiaco
 // finalizer so the wiring and, on deletion, the owned objects go.
 //
 // The bound starts at the DGD's deletion, or at the in-place withdrawal
-// recorded in status.l2.withdrawnSince, never at a write, and it is checked
+// recorded in status.l2.withdrawnAt, never at a write, and it is checked
 // first: past it, nothing holds the finalizer, neither a member replica, nor
 // unreadable metrics, nor a write that keeps failing. In a terminating
 // namespace, or for a deleting DGD whose ConfigMap is gone, the key is
@@ -416,6 +475,10 @@ func (r *dgdL2Reconciler) reconcileWithdrawal(ctx context.Context, dgd *nvidiaco
 	platform := &r.config.L2
 	deleting := !dgd.DeletionTimestamp.IsZero()
 	now := time.Now()
+
+	// D-DEP-12 (SRD MDL-15, OBS-11): no declaration is rendered, so a
+	// re-declaration window ends.
+	r.observer.CloseRedeclaration(client.ObjectKeyFromObject(dgd))
 
 	// The bound comes from durable state, not from a write that may fail.
 	status := &nvidiacomv1beta1.L2Status{}
@@ -434,18 +497,19 @@ func (r *dgdL2Reconciler) reconcileWithdrawal(ctx context.Context, dgd *nvidiaco
 	if declared, _ := current.TrustedGeneration(now); declared != nil && int64(*declared) > status.Generation {
 		status.Generation = int64(*declared)
 	}
+	status.PoolID, status.RoutingKey = l2.PoolID(dgd, platform), ""
 
-	// A withdrawnSince from before the last declaration belongs to an earlier
+	// A withdrawnAt from before the last declaration belongs to an earlier
 	// withdrawal (its status write was lost) and restarts now; a current one
 	// stands, also while pool.json cannot be removed.
 	start := now
 	switch {
 	case deleting:
 		start = dgd.DeletionTimestamp.Time
-	case status.WithdrawnSince != nil && (status.DeclaredAt == nil || !status.WithdrawnSince.Before(status.DeclaredAt)):
-		start = status.WithdrawnSince.Time
+	case status.WithdrawnAt != nil && (status.DeclaredAt == nil || !status.WithdrawnAt.Before(status.DeclaredAt)):
+		start = status.WithdrawnAt.Time
 	default:
-		status.WithdrawnSince = &metav1.Time{Time: now}
+		status.WithdrawnAt = &metav1.Time{Time: now}
 	}
 	deadline := start.Add(platform.WithdrawalTimeout.Duration)
 	expired := !now.Before(deadline)
@@ -454,16 +518,29 @@ func (r *dgdL2Reconciler) reconcileWithdrawal(ctx context.Context, dgd *nvidiaco
 		if resolution != nil {
 			reason, message = resolution.Reason, resolution.Message
 		}
-		message = fmt.Sprintf("%s; withdrawing pool %s from L2 since %s; the finalizer %s is released when every running frontend replica is read as a member of none, at the latest at %s",
+		message = fmt.Sprintf("%s; withdrawing pool %s from L2 since %s; the finalizer %s is released when every running frontend replica is read as having left the pool, at the latest at %s",
 			message, l2.PoolID(dgd, platform), start.UTC().Format(time.RFC3339), l2.Finalizer, deadline.UTC().Format(time.RFC3339))
 		condition := l2AcceptedCondition(dgd.Generation, metav1.ConditionFalse, reason, message)
 		return &condition
 	}
 
+	// D-DEP-13 (SRD MDL-16, PRL-02): no reading begun before the key goes counts
+	// as evidence. Invalidated before the write, so a removal the server applied
+	// but the client saw fail is covered too, and once per withdrawal, so a
+	// removal that keeps failing does not discard every later pass.
+	if current.Declared {
+		r.observer.Invalidate(client.ObjectKeyFromObject(dgd), "withdrawal from "+start.UTC().Format(time.RFC3339Nano))
+	}
+
 	// Remove the key; past the bound a failure no longer holds the finalizer.
-	removeErr := r.removeDeclaration(ctx, dgd, deleting)
+	removed, removeErr := r.removeDeclaration(ctx, dgd, deleting)
 	if removeErr != nil && !expired {
 		return dgdL2Result{Accepted: withdrawing(), Status: status, RequeueAfter: min(platform.StatusInterval.Duration, deadline.Sub(now))}, removeErr
+	}
+	if removed && current.Declared && r.recorder != nil {
+		r.recorder.Eventf(dgd, nil, corev1.EventTypeNormal, eventReasonPoolWithdrawing, "Withdraw",
+			"Removed %s from ConfigMap %q; waiting until every running frontend replica has left pool %s, at the latest until %s",
+			l2.DeclarationFileKey, l2.DeclarationConfigMapName(dgd.Name), l2.PoolID(dgd, platform), deadline.UTC().Format(time.RFC3339))
 	}
 
 	// Wait for positive evidence, of the withdrawal of the last declared
@@ -472,18 +549,11 @@ func (r *dgdL2Reconciler) reconcileWithdrawal(ctx context.Context, dgd *nvidiaco
 	snapshot, observed := r.observer.Snapshot(client.ObjectKeyFromObject(dgd))
 	withdrawn := observed && snapshot.Withdrawn(start, uint64(max(status.Generation, 0)))
 	if !expired && !withdrawn {
-		routable, coverage := r.membershipConditions(dgd, 0)
+		routable, coverage, _ := r.membershipConditions(dgd, l2.Declared{})
 		return dgdL2Result{Accepted: withdrawing(), Routable: &routable, Coverage: &coverage, Status: status,
 			RequeueAfter: min(platform.StatusInterval.Duration, deadline.Sub(now))}, nil
 	}
 
-	// Remove the pool's objects before the marker, so a failed release retries the whole step.
-	if err := r.deleteLeftovers(ctx, dgd); err != nil {
-		if !expired {
-			return dgdL2Result{Accepted: withdrawing(), Status: status, RequeueAfter: platform.StatusInterval.Duration}, err
-		}
-		log.FromContext(ctx).Error(err, "deleting the L2 pool objects failed at the withdrawal bound; releasing the finalizer", "dgd", dgd.Name)
-	}
 	controllerutil.RemoveFinalizer(dgd, l2.Finalizer)
 	if err := r.Update(ctx, dgd); err != nil {
 		return dgdL2Result{Accepted: withdrawing(), Status: status}, fmt.Errorf("release the %s finalizer: %w", l2.Finalizer, err)
@@ -491,14 +561,14 @@ func (r *dgdL2Reconciler) reconcileWithdrawal(ctx context.Context, dgd *nvidiaco
 	r.observer.Untrack(client.ObjectKeyFromObject(dgd))
 	r.recordReleaseEvent(dgd, withdrawn, removeErr, platform.WithdrawalTimeout.Duration)
 
-	// The pool is gone: report a remaining refusal, else nothing. In place, the
-	// empty declaration stays until no wired Pod mounts it; on deletion garbage
-	// collection removes it.
+	// The pool is gone: report a remaining refusal, else nothing. In place, its
+	// objects stay while spec.l2 is set or a wired Pod uses them; on deletion
+	// garbage collection removes them.
 	result := dgdL2Result{Status: status}
 	if !deleting {
-		pending, err := r.retireDeclaration(ctx, dgd)
+		pending, err := r.retirePool(ctx, dgd)
 		if err != nil {
-			log.FromContext(ctx).V(1).Info("retiring the L2 declaration ConfigMap failed; retrying", "dgd", dgd.Name, "error", err.Error())
+			log.FromContext(ctx).V(1).Info("retiring the L2 pool objects failed; retrying", "dgd", dgd.Name, "error", err.Error())
 			pending = true
 		}
 		if pending {
@@ -512,26 +582,27 @@ func (r *dgdL2Reconciler) reconcileWithdrawal(ctx context.Context, dgd *nvidiaco
 	return result, nil
 }
 
-// removeDeclaration removes `pool.json` from dgd's declaration ConfigMap. A
-// live DGD's missing ConfigMap is recreated without the key, since a deleted
-// ConfigMap leaves the mounted file in place; for a deleting DGD a missing
-// ConfigMap is already gone, and a namespace that is terminating refuses the
-// create: both count as removed. dgd must not be nil.
-func (r *dgdL2Reconciler) removeDeclaration(ctx context.Context, dgd *nvidiacomv1beta1.DynamoGraphDeployment, deleting bool) error {
+// removeDeclaration removes `pool.json` from dgd's declaration ConfigMap;
+// written reports that it created or changed the ConfigMap. A live DGD's
+// missing ConfigMap is recreated without the key, since a deleted ConfigMap
+// leaves the mounted file in place; for a deleting DGD a missing ConfigMap is
+// already gone, and a namespace that is terminating refuses the create: both
+// count as removed. dgd must not be nil.
+func (r *dgdL2Reconciler) removeDeclaration(ctx context.Context, dgd *nvidiacomv1beta1.DynamoGraphDeployment, deleting bool) (written bool, err error) {
 	if deleting {
 		err := r.Get(ctx, types.NamespacedName{Namespace: dgd.Namespace, Name: l2.DeclarationConfigMapName(dgd.Name)}, &corev1.ConfigMap{})
 		if apierrors.IsNotFound(err) {
-			return nil
+			return false, nil
 		}
 		if err != nil {
-			return fmt.Errorf("read the L2 declaration ConfigMap: %w", err)
+			return false, fmt.Errorf("read the L2 declaration ConfigMap: %w", err)
 		}
 	}
-	_, err := r.syncConfigMap(ctx, dgd, l2.RenderWithdrawnDeclarationConfigMap(dgd))
+	written, err = r.syncConfigMap(ctx, dgd, l2.RenderWithdrawnDeclarationConfigMap(dgd))
 	if apierrors.HasStatusCause(err, corev1.NamespaceTerminatingCause) {
-		return nil
+		return false, nil
 	}
-	return err
+	return written, err
 }
 
 // recordReleaseEvent emits the event of a released finalizer: Normal when the
@@ -558,11 +629,11 @@ func (r *dgdL2Reconciler) recordReleaseEvent(dgd *nvidiacomv1beta1.DynamoGraphDe
 // D-DEP-13 (SRD MDL-16): no pool component, identity or authorization is left
 // behind when spec.l2 is removed while the DGD stays.
 //
-// deleteLeftovers deletes the L2 objects of dgd that it controls, except the
-// declaration ConfigMap (retireDeclaration): once its pool has withdrawn, or
-// while spec.l2 is refused. A Pod still running with the old template keeps
-// its mounted files and token until it is replaced. dgd must not be nil.
-func (r *dgdL2Reconciler) deleteLeftovers(ctx context.Context, dgd *nvidiacomv1beta1.DynamoGraphDeployment) error {
+// deletePoolObjects deletes the L2 objects of dgd that it controls: the
+// discovery RoleBinding, the platform and declaration ConfigMaps and the
+// ServiceAccount. Only retirePool calls it, once nothing uses them. dgd must
+// not be nil.
+func (r *dgdL2Reconciler) deletePoolObjects(ctx context.Context, dgd *nvidiacomv1beta1.DynamoGraphDeployment) error {
 	for _, leftover := range []struct {
 		name   string
 		object client.Object
@@ -570,6 +641,7 @@ func (r *dgdL2Reconciler) deleteLeftovers(ctx context.Context, dgd *nvidiacomv1b
 	}{
 		{l2.DiscoveryRoleBindingName(dgd.Name), &rbacv1.RoleBinding{}, "RoleBinding"},
 		{l2.PlatformConfigMapName(dgd.Name), &corev1.ConfigMap{}, "ConfigMap"},
+		{l2.DeclarationConfigMapName(dgd.Name), &corev1.ConfigMap{}, "ConfigMap"},
 		{l2.ServiceAccountName(dgd.Name), &corev1.ServiceAccount{}, "ServiceAccount"},
 	} {
 		key := types.NamespacedName{Namespace: dgd.Namespace, Name: leftover.name}
@@ -636,19 +708,45 @@ func (r *dgdL2Reconciler) recordEvent(dgd *nvidiacomv1beta1.DynamoGraphDeploymen
 }
 
 // membershipConditions returns L2Routable and L2Coverage from the Observer's
-// latest pass for dgd, a pool declared at declared (0 while it withdraws),
-// Unknown before its first pass. dgd must not be nil.
-func (r *dgdL2Reconciler) membershipConditions(dgd *nvidiacomv1beta1.DynamoGraphDeployment, declared uint64) (routable, coverage metav1.Condition) {
-	snapshot, observed := r.observer.Snapshot(client.ObjectKeyFromObject(dgd))
+// latest pass for dgd, for its declaration declared (zero while it withdraws),
+// Unknown before its first pass. Inside a re-declaration window they follow
+// Redeclaration.Conditions, which may end the window. requeue is the status
+// interval while L2Routable is Unknown (no pass yet, Pending, or unreadable
+// metrics), since a pass that reads the same as the one before enqueues
+// nothing, and at most the end of an open window; else 0. dgd must not be
+// nil.
+func (r *dgdL2Reconciler) membershipConditions(dgd *nvidiacomv1beta1.DynamoGraphDeployment, declared l2.Declared) (routable, coverage metav1.Condition, requeue time.Duration) {
+	key := client.ObjectKeyFromObject(dgd)
+	interval := r.config.L2.StatusInterval.Duration
+	now := time.Now()
+	snapshot, observed := r.observer.Snapshot(key)
+
+	// D-DEP-12 (SRD MDL-15, OBS-11): right after a re-declaration, Pending.
+	if window, open := r.observer.Redeclaration(key); open && declared.Generation != 0 {
+		routable, coverage, closed := window.Conditions(snapshot, observed, dgd.Generation, declared, now)
+		if closed {
+			r.observer.CloseRedeclaration(key)
+		} else {
+			requeue = min(interval, max(time.Until(window.At.Add(l2.RedeclarationGrace)), time.Second))
+		}
+		if routable.Status == metav1.ConditionUnknown && requeue == 0 {
+			requeue = interval
+		}
+		return routable, coverage, requeue
+	}
 	if observed {
-		return snapshot.Conditions(dgd.Generation, declared)
+		routable, coverage = snapshot.Conditions(dgd.Generation, declared, now)
+		if routable.Status == metav1.ConditionUnknown {
+			requeue = interval
+		}
+		return routable, coverage, requeue
 	}
 	message := "the frontends' L2 membership has not been read yet"
 	routable = metav1.Condition{Type: nvidiacomv1beta1.DGDConditionL2Routable, Status: metav1.ConditionUnknown, ObservedGeneration: dgd.Generation,
 		Reason: nvidiacomv1beta1.DGDL2ReasonMetricsUnavailable, Message: message}
 	coverage = metav1.Condition{Type: nvidiacomv1beta1.DGDConditionL2Coverage, Status: metav1.ConditionUnknown, ObservedGeneration: dgd.Generation,
 		Reason: nvidiacomv1beta1.DGDL2ReasonMetricsUnavailable, Message: message}
-	return routable, coverage
+	return routable, coverage, interval
 }
 
 // observerTarget names dgd's frontend components for the Observer. dgd must
@@ -704,13 +802,16 @@ func l2AcceptedCondition(generation int64, status metav1.ConditionStatus, reason
 //
 // applyL2Status sets status.l2 when result carries one, sets or removes the
 // three L2 conditions unless result keeps them, and asks for a requeue no
-// later than result.RequeueAfter. When L2Routable enters reason
-// PoolWithdrawnByStargate it queues a Warning event of that reason, emitted
-// once the status is persisted.
+// later than result.RequeueAfter. It queues result.Events, and for every L2
+// condition it sets whose status or reason changes an event of the
+// condition's reason, all emitted once the status is persisted: Normal when
+// it becomes True, Warning when it becomes False or changes reason while
+// False, none for Unknown.
 func (r *workloadProgramResult) applyL2Status(result dgdL2Result) {
 	if result.Status != nil {
 		r.Status.L2 = result.Status
 	}
+	r.Events = append(r.Events, result.Events...)
 	if result.RequeueAfter > 0 && (r.RequeueAfter == 0 || result.RequeueAfter < r.RequeueAfter) {
 		r.RequeueAfter = result.RequeueAfter
 	}
@@ -718,24 +819,29 @@ func (r *workloadProgramResult) applyL2Status(result dgdL2Result) {
 		return
 	}
 
-	// D-DEP-12 (SRD MDL-15, OBS-11), D-DEP-03 (SRD MDL-01): a pool Stargate
-	// withdrew is reported once, when L2Routable enters that reason.
-	if routable := result.Routable; routable != nil && routable.Reason == nvidiacomv1beta1.DGDL2ReasonPoolWithdrawnByStargate {
-		previous := meta.FindStatusCondition(r.Status.Conditions, nvidiacomv1beta1.DGDConditionL2Routable)
-		if previous == nil || previous.Reason != routable.Reason {
-			r.Eventf(corev1.EventTypeWarning, nvidiacomv1beta1.DGDL2ReasonPoolWithdrawnByStargate, "%s", routable.Message)
-		}
-	}
-	for conditionType, condition := range map[string]*metav1.Condition{
-		nvidiacomv1beta1.DGDConditionL2Accepted: result.Accepted,
-		nvidiacomv1beta1.DGDConditionL2Routable: result.Routable,
-		nvidiacomv1beta1.DGDConditionL2Coverage: result.Coverage,
+	// D-DEP-12 (SRD MDL-15, MDL-02, OBS-11): the Pylon Operator's condition
+	// events: one per status or reason change, none for Unknown.
+	for _, update := range []struct {
+		conditionType string
+		condition     *metav1.Condition
+	}{
+		{nvidiacomv1beta1.DGDConditionL2Accepted, result.Accepted},
+		{nvidiacomv1beta1.DGDConditionL2Routable, result.Routable},
+		{nvidiacomv1beta1.DGDConditionL2Coverage, result.Coverage},
 	} {
-		if condition == nil {
-			meta.RemoveStatusCondition(&r.Status.Conditions, conditionType)
+		if update.condition == nil {
+			meta.RemoveStatusCondition(&r.Status.Conditions, update.conditionType)
 			continue
 		}
-		meta.SetStatusCondition(&r.Status.Conditions, *condition)
+		previous := meta.FindStatusCondition(r.Status.Conditions, update.conditionType)
+		changed := previous == nil || previous.Status != update.condition.Status || previous.Reason != update.condition.Reason
+		switch {
+		case changed && update.condition.Status == metav1.ConditionTrue:
+			r.Eventf(corev1.EventTypeNormal, update.condition.Reason, "%s is %s: %s", update.conditionType, update.condition.Status, update.condition.Message)
+		case changed && update.condition.Status == metav1.ConditionFalse:
+			r.Eventf(corev1.EventTypeWarning, update.condition.Reason, "%s is %s: %s", update.conditionType, update.condition.Status, update.condition.Message)
+		}
+		meta.SetStatusCondition(&r.Status.Conditions, *update.condition)
 	}
 }
 

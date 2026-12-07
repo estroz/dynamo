@@ -50,6 +50,23 @@ func (f *fakeMembership) scrape(_ context.Context, pod *corev1.Pod) (ReplicaMemb
 	return reading, nil
 }
 
+// gatedMembership answers every scrape with reading once a token arrives on
+// gate, after signalling started, so a test can act while a pass is in
+// flight.
+type gatedMembership struct {
+	reading ReplicaMembership
+	started chan struct{}
+	gate    chan struct{}
+}
+
+func (g *gatedMembership) scrape(_ context.Context, pod *corev1.Pod) (ReplicaMembership, error) {
+	g.started <- struct{}{}
+	<-g.gate
+	reading := g.reading
+	reading.Pod = pod.Name
+	return reading, nil
+}
+
 // controllerRef is a controller owner reference to kind/name/uid.
 func controllerRef(apiVersion, kind, name string, uid types.UID) []metav1.OwnerReference {
 	return []metav1.OwnerReference{{APIVersion: apiVersion, Kind: kind, Name: name, UID: uid, Controller: new(true)}}
@@ -136,7 +153,7 @@ func TestObserverPassesOwnPodsReuseAndEvents(t *testing.T) {
 	observer.Observe(t.Context(), graph)
 	snapshot, _ = observer.Snapshot(graph)
 	require.True(t, snapshot.Pods[1].Reused)
-	routable, _ := snapshot.Conditions(1, 0)
+	routable, _ := snapshot.Conditions(1, Declared{}, clock)
 	require.Equal(t, metav1.ConditionTrue, routable.Status)
 	require.False(t, snapshot.Withdrawn(clock.Add(-time.Hour), 1), "a reused reading never proves a withdrawal")
 
@@ -145,7 +162,7 @@ func TestObserverPassesOwnPodsReuseAndEvents(t *testing.T) {
 	observer.Observe(t.Context(), graph)
 	snapshot, _ = observer.Snapshot(graph)
 	require.False(t, snapshot.Pods[1].Known())
-	routable, coverage := snapshot.Conditions(1, 0)
+	routable, coverage := snapshot.Conditions(1, Declared{}, clock)
 	require.Equal(t, metav1.ConditionUnknown, routable.Status)
 	require.Equal(t, v1beta1.DGDL2ReasonMetricsUnavailable, routable.Reason)
 	require.Equal(t, metav1.ConditionUnknown, coverage.Status)
@@ -195,4 +212,211 @@ func TestObserverStartRunsPasses(t *testing.T) {
 	t.Log("Stopping the manager stops the Observer")
 	cancel()
 	require.NoError(t, <-done)
+}
+
+// D-DEP-13 (SRD MDL-16, PRL-02): Invalidate discards the Snapshot and a pass
+// already in flight, once per mark, never a pass begun after it; it neither
+// wakes the graph nor makes an unchanged pass look like a change. One pass
+// runs per graph at a time, and a pass begun before Untrack never records
+// into the entry a later Track creates.
+func TestObserverInvalidate(t *testing.T) {
+	t.Log("A graph with one DCD-backed frontend Pod that reports no pool proxy")
+	scheme := runtime.NewScheme()
+	require.NoError(t, clientgoscheme.AddToScheme(scheme))
+	require.NoError(t, v1beta1.AddToScheme(scheme))
+	const graphUID = types.UID("graph-uid")
+	reader := fake.NewClientBuilder().WithScheme(scheme).
+		WithIndex(&corev1.Pod{}, podcontroller.ComponentIndex, podcontroller.ComponentIndexValues).
+		WithObjects(
+			&v1beta1.DynamoComponentDeployment{Name: "graph-frontend", Namespace: "ns", UID: "dcd-uid",
+				OwnerReferences: controllerRef("nvidia.com/v1beta1", "DynamoGraphDeployment", "graph", graphUID)},
+			&appsv1.Deployment{Name: "graph-frontend", Namespace: "ns", UID: "deploy-uid",
+				OwnerReferences: controllerRef("nvidia.com/v1beta1", "DynamoComponentDeployment", "graph-frontend", "dcd-uid")},
+			frontendPod("deployment-pod", "abc12", controllerRef("apps/v1", "ReplicaSet", "graph-frontend-abc12", "rs-uid")),
+		).Build()
+	membership := &gatedMembership{started: make(chan struct{}, 4), gate: make(chan struct{}, 4)}
+	observer := NewObserver(reader, membership.scrape, 10*time.Second)
+	clock := time.Date(2026, 12, 7, 10, 0, 0, 0, time.UTC)
+	observer.now = func() time.Time { return clock }
+	graph := types.NamespacedName{Namespace: "ns", Name: "graph"}
+	target := ObserverTarget{Graph: graph, UID: graphUID, Frontends: []string{"frontend"}}
+
+	t.Log("Invalidating a graph that is not tracked does nothing")
+	observer.Invalidate(graph, "withdrawal 1")
+	_, found := observer.Snapshot(graph)
+	require.False(t, found)
+
+	t.Log("A pass records a Snapshot and wakes the graph")
+	observer.Track(target)
+	membership.gate <- struct{}{}
+	observer.Observe(t.Context(), graph)
+	<-membership.started
+	_, found = observer.Snapshot(graph)
+	require.True(t, found)
+	require.Len(t, observer.Events(), 1)
+	<-observer.Events()
+
+	t.Log("Invalidate discards the Snapshot; the next pass reads the same, so it records without waking the graph")
+	observer.Invalidate(graph, "withdrawal 1")
+	_, found = observer.Snapshot(graph)
+	require.False(t, found)
+	membership.gate <- struct{}{}
+	observer.Observe(t.Context(), graph)
+	<-membership.started
+	_, found = observer.Snapshot(graph)
+	require.True(t, found)
+	require.Empty(t, observer.Events())
+
+	t.Log("Invalidate with the same mark again does nothing; a new mark discards")
+	observer.Invalidate(graph, "withdrawal 1")
+	_, found = observer.Snapshot(graph)
+	require.True(t, found)
+	observer.Invalidate(graph, "generation 2")
+	_, found = observer.Snapshot(graph)
+	require.False(t, found)
+
+	t.Log("A pass in flight when Invalidate comes records nothing")
+	done := make(chan struct{})
+	go func() {
+		observer.Observe(t.Context(), graph)
+		close(done)
+	}()
+	<-membership.started
+	observer.Invalidate(graph, "withdrawal 3")
+	membership.gate <- struct{}{}
+	<-done
+	_, found = observer.Snapshot(graph)
+	require.False(t, found)
+	require.Empty(t, observer.Events())
+
+	t.Log("A pass claimed before Untrack and Track records nothing into the new entry, and no second pass starts meanwhile")
+	clock = clock.Add(time.Minute)
+	require.Equal(t, []types.NamespacedName{graph}, observer.claimDue())
+	done = make(chan struct{})
+	go func() {
+		observer.Observe(t.Context(), graph)
+		close(done)
+	}()
+	<-membership.started
+	observer.Untrack(graph)
+	observer.Track(target)
+	require.Empty(t, observer.claimDue())
+	membership.gate <- struct{}{}
+	<-done
+	_, found = observer.Snapshot(graph)
+	require.False(t, found)
+
+	t.Log("A DGD of the same name created again starts afresh: no Snapshot, and a pass in flight for the earlier DGD records nothing")
+	membership.gate <- struct{}{}
+	observer.Observe(t.Context(), graph)
+	<-membership.started
+	_, found = observer.Snapshot(graph)
+	require.True(t, found)
+	done = make(chan struct{})
+	go func() {
+		observer.Observe(t.Context(), graph)
+		close(done)
+	}()
+	<-membership.started
+	observer.Track(ObserverTarget{Graph: graph, UID: "graph-uid-2", Frontends: []string{"frontend"}})
+	_, found = observer.Snapshot(graph)
+	require.False(t, found)
+	membership.gate <- struct{}{}
+	<-done
+	_, found = observer.Snapshot(graph)
+	require.False(t, found)
+}
+
+// D-DEP-12 (SRD MDL-15, OBS-11): a re-declaration window lasts
+// RedeclarationGrace unless closed, survives Invalidate, and ends with the
+// graph's observation.
+func TestObserverRedeclarationWindow(t *testing.T) {
+	t.Log("An Observer with a settable clock and one tracked graph")
+	observer := NewObserver(nil, nil, 10*time.Second)
+	clock := time.Date(2026, 12, 7, 10, 0, 0, 0, time.UTC)
+	observer.now = func() time.Time { return clock }
+	graph := types.NamespacedName{Namespace: "ns", Name: "graph"}
+
+	t.Log("A graph that is not tracked opens no window")
+	observer.OpenRedeclaration(graph, 7)
+	_, open := observer.Redeclaration(graph)
+	require.False(t, open)
+
+	t.Log("An open window stands across Invalidate until the grace passes")
+	observer.Track(ObserverTarget{Graph: graph})
+	observer.OpenRedeclaration(graph, 7)
+	observer.Invalidate(graph, "generation 7")
+	clock = clock.Add(RedeclarationGrace - time.Second)
+	window, open := observer.Redeclaration(graph)
+	require.True(t, open)
+	require.Equal(t, Redeclaration{At: clock.Add(-RedeclarationGrace + time.Second), Generation: 7}, window)
+	clock = clock.Add(time.Second)
+	_, open = observer.Redeclaration(graph)
+	require.False(t, open)
+
+	t.Log("Opening the window again for the same generation keeps its start")
+	observer.OpenRedeclaration(graph, 12)
+	opened := clock
+	clock = clock.Add(30 * time.Second)
+	observer.OpenRedeclaration(graph, 12)
+	window, open = observer.Redeclaration(graph)
+	require.True(t, open)
+	require.Equal(t, opened, window.At)
+
+	t.Log("Closing a window ends it at once")
+	observer.OpenRedeclaration(graph, 8)
+	observer.CloseRedeclaration(graph)
+	_, open = observer.Redeclaration(graph)
+	require.False(t, open)
+
+	t.Log("Untrack forgets the window")
+	observer.OpenRedeclaration(graph, 9)
+	observer.Untrack(graph)
+	observer.Track(ObserverTarget{Graph: graph})
+	_, open = observer.Redeclaration(graph)
+	require.False(t, open)
+
+	t.Log("A DGD of the same name created again (another UID) inherits neither the window nor the epoch")
+	observer.OpenRedeclaration(graph, 10)
+	observer.Track(ObserverTarget{Graph: graph, UID: "graph-uid-2"})
+	_, open = observer.Redeclaration(graph)
+	require.False(t, open)
+	observer.OpenRedeclaration(graph, 11)
+	observer.Track(ObserverTarget{Graph: graph, UID: "graph-uid-2", Frontends: []string{"frontend"}})
+	_, open = observer.Redeclaration(graph)
+	require.True(t, open, "the same DGD keeps its window when its target is updated")
+}
+
+// D-DEP-12 (SRD MDL-15, OBS-11): a frontend Pod being deleted is read, and
+// marked, so a replica that is shutting down is not counted as one that has
+// not applied the declaration.
+func TestObserverMarksTerminatingPods(t *testing.T) {
+	t.Log("A graph whose one frontend Pod is being deleted")
+	scheme := runtime.NewScheme()
+	require.NoError(t, clientgoscheme.AddToScheme(scheme))
+	require.NoError(t, v1beta1.AddToScheme(scheme))
+	const graphUID = types.UID("graph-uid")
+	terminating := frontendPod("deployment-pod", "abc12", controllerRef("apps/v1", "ReplicaSet", "graph-frontend-abc12", "rs-uid"))
+	terminating.DeletionTimestamp, terminating.Finalizers = new(metav1.Now()), []string{"example.com/hold"}
+	reader := fake.NewClientBuilder().WithScheme(scheme).
+		WithIndex(&corev1.Pod{}, podcontroller.ComponentIndex, podcontroller.ComponentIndexValues).
+		WithObjects(
+			&v1beta1.DynamoComponentDeployment{Name: "graph-frontend", Namespace: "ns", UID: "dcd-uid",
+				OwnerReferences: controllerRef("nvidia.com/v1beta1", "DynamoGraphDeployment", "graph", graphUID)},
+			&appsv1.Deployment{Name: "graph-frontend", Namespace: "ns", UID: "deploy-uid",
+				OwnerReferences: controllerRef("nvidia.com/v1beta1", "DynamoComponentDeployment", "graph-frontend", "dcd-uid")},
+			terminating,
+		).Build()
+	membership := &fakeMembership{readings: map[string]ReplicaMembership{}, failing: map[string]bool{}}
+	observer := NewObserver(reader, membership.scrape, 10*time.Second)
+	graph := types.NamespacedName{Namespace: "ns", Name: "graph"}
+	observer.Track(ObserverTarget{Graph: graph, UID: graphUID, Frontends: []string{"frontend"}})
+
+	t.Log("A pass reads it as running and terminating")
+	observer.Observe(t.Context(), graph)
+	snapshot, found := observer.Snapshot(graph)
+	require.True(t, found)
+	require.Len(t, snapshot.Pods, 1)
+	require.True(t, snapshot.Pods[0].Running)
+	require.True(t, snapshot.Pods[0].Terminating)
 }

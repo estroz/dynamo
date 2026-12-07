@@ -147,6 +147,8 @@ dynamo-operator:
 
   # L2 (NVIDIA's routing layer) platform settings for DynamoGraphDeployments that set spec.l2
   # (SDD 5, D-DEP-10). L2 is available to graphs only when discoverySeed or seed is set.
+  # L2 works with either discoveryBackend: with `kubernetes` the operator binds the discovery
+  # Role to the pool identity `<dgd>-l2`, with `etcd` it binds nothing.
   l2:
     # -- `https://host[:port]` URL of the L2 environment's Stargate replica list (DYN_L2_DISCOVERY_SEED). Mutually exclusive with seed.
     discoverySeed: ""
