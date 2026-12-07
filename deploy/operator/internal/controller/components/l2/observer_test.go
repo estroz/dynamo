@@ -354,6 +354,15 @@ func TestObserverRedeclarationWindow(t *testing.T) {
 	_, open = observer.Redeclaration(graph)
 	require.False(t, open)
 
+	t.Log("Opening the window again for the same generation keeps its start")
+	observer.OpenRedeclaration(graph, 12)
+	opened := clock
+	clock = clock.Add(30 * time.Second)
+	observer.OpenRedeclaration(graph, 12)
+	window, open = observer.Redeclaration(graph)
+	require.True(t, open)
+	require.Equal(t, opened, window.At)
+
 	t.Log("Closing a window ends it at once")
 	observer.OpenRedeclaration(graph, 8)
 	observer.CloseRedeclaration(graph)
@@ -376,4 +385,38 @@ func TestObserverRedeclarationWindow(t *testing.T) {
 	observer.Track(ObserverTarget{Graph: graph, UID: "graph-uid-2", Frontends: []string{"frontend"}})
 	_, open = observer.Redeclaration(graph)
 	require.True(t, open, "the same DGD keeps its window when its target is updated")
+}
+
+// D-DEP-12 (SRD MDL-15, OBS-11): a frontend Pod being deleted is read, and
+// marked, so a replica that is shutting down is not counted as one that has
+// not applied the declaration.
+func TestObserverMarksTerminatingPods(t *testing.T) {
+	t.Log("A graph whose one frontend Pod is being deleted")
+	scheme := runtime.NewScheme()
+	require.NoError(t, clientgoscheme.AddToScheme(scheme))
+	require.NoError(t, v1beta1.AddToScheme(scheme))
+	const graphUID = types.UID("graph-uid")
+	terminating := frontendPod("deployment-pod", "abc12", controllerRef("apps/v1", "ReplicaSet", "graph-frontend-abc12", "rs-uid"))
+	terminating.DeletionTimestamp, terminating.Finalizers = new(metav1.Now()), []string{"example.com/hold"}
+	reader := fake.NewClientBuilder().WithScheme(scheme).
+		WithIndex(&corev1.Pod{}, podcontroller.ComponentIndex, podcontroller.ComponentIndexValues).
+		WithObjects(
+			&v1beta1.DynamoComponentDeployment{Name: "graph-frontend", Namespace: "ns", UID: "dcd-uid",
+				OwnerReferences: controllerRef("nvidia.com/v1beta1", "DynamoGraphDeployment", "graph", graphUID)},
+			&appsv1.Deployment{Name: "graph-frontend", Namespace: "ns", UID: "deploy-uid",
+				OwnerReferences: controllerRef("nvidia.com/v1beta1", "DynamoComponentDeployment", "graph-frontend", "dcd-uid")},
+			terminating,
+		).Build()
+	membership := &fakeMembership{readings: map[string]ReplicaMembership{}, failing: map[string]bool{}}
+	observer := NewObserver(reader, membership.scrape, 10*time.Second)
+	graph := types.NamespacedName{Namespace: "ns", Name: "graph"}
+	observer.Track(ObserverTarget{Graph: graph, UID: graphUID, Frontends: []string{"frontend"}})
+
+	t.Log("A pass reads it as running and terminating")
+	observer.Observe(t.Context(), graph)
+	snapshot, found := observer.Snapshot(graph)
+	require.True(t, found)
+	require.Len(t, snapshot.Pods, 1)
+	require.True(t, snapshot.Pods[0].Running)
+	require.True(t, snapshot.Pods[0].Terminating)
 }

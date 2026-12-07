@@ -132,12 +132,21 @@ func (m ReplicaMembership) Tracked() int64 {
 }
 
 // covers reports whether the replica is a member of every Stargate replica it
-// tracks, and of at least as many as the replica list names.
+// tracks, and of at least as many as the replica list names. A replica whose
+// list is empty covers nothing: its only tracked entry may be the list
+// seed's credential refusal (pool-link's `replica-list seed` relay status,
+// present only while no replica is listed), which is no Stargate replica.
 func (m ReplicaMembership) covers() bool {
-	if m.Member == 0 || m.Member < m.Tracked() {
+	if m.Member == 0 || m.Member < m.Tracked() || (m.Listed != nil && *m.Listed == 0) {
 		return false
 	}
 	return m.Listed == nil || m.Member >= *m.Listed
+}
+
+// listsReplicas reports whether the replica dials Stargate replicas: a
+// single-replica seed (no list), or a non-empty replica list.
+func (m ReplicaMembership) listsReplicas() bool {
+	return m.Listed == nil || *m.Listed > 0
 }
 
 // D-DEP-12 (SRD MDL-15, MDL-02, OBS-11): the membership, the refusal codes
@@ -315,6 +324,8 @@ type PodReading struct {
 	UID types.UID
 	// Running is true in phase Running with a Pod IP; only running Pods are scraped.
 	Running bool
+	// Terminating is true when the Pod is being deleted.
+	Terminating bool
 	// Scraped is true when the Pod's metrics were read in this pass.
 	Scraped bool
 	// Reused is true when this pass's scrape failed and Membership is the
@@ -455,16 +466,17 @@ func (s Snapshot) refusedForConfiguration() bool {
 // D-DEP-12 (SRD MDL-15, OBS-11): after a declaration change, a replica that
 // has not read the new declaration yet says nothing about it.
 //
-// notApplied returns the running Pods, with a known reading, whose replica
-// has not applied the declaration of generation: its withdrawal gauges show
-// it withdrawn (deleted or refused) at a lower generation, or started
-// without a declaration (`undeclared`). None when generation is 0 (no
-// declared generation) or from a frontend without the withdrawal gauges.
+// notApplied returns the running Pods, with a known reading and not being
+// deleted, whose replica has not applied the declaration of generation: its
+// withdrawal gauges show it withdrawn (deleted or refused) at a lower
+// generation, or started without a declaration (`undeclared`). None when
+// generation is 0 (no declared generation) or from a frontend without the
+// withdrawal gauges.
 func (s Snapshot) notApplied(generation uint64) []string {
 	var names []string
 	for _, pod := range s.Pods {
 		withdrawal := pod.Membership.Withdrawal
-		if generation == 0 || !pod.Running || !pod.Known() || withdrawal == nil {
+		if generation == 0 || !pod.Running || pod.Terminating || !pod.Known() || withdrawal == nil {
 			continue
 		}
 		switch withdrawal.Cause {
@@ -568,6 +580,15 @@ func (s Snapshot) Conditions(generation int64, declared Declared, now time.Time)
 		return routable, coverage
 	}
 
+	// D-DEP-12 (SRD MDL-15, OBS-11): with no listed Stargate replica there is
+	// nothing to cover; never Partial, whose count could include the list
+	// seed's refusal, which is no Stargate replica.
+	if s.count(func(p PodReading) bool { return p.Known() && p.Membership.Proxy && p.Membership.listsReplicas() }) == 0 && s.unknown() == 0 {
+		coverage.Status, coverage.Reason = metav1.ConditionFalse, v1beta1.DGDL2ReasonNotRoutable
+		coverage.Message = "no frontend replica lists a Stargate replica (their replica lists are empty), so no listed replica is covered"
+		return routable, coverage
+	}
+
 	// Full coverage needs one known Pod that is a member everywhere it knows.
 	for _, pod := range s.Pods {
 		if pod.Known() && pod.Membership.covers() {
@@ -587,7 +608,7 @@ func (s Snapshot) Conditions(generation int64, declared Declared, now time.Time)
 			best = pod.Membership
 		}
 	}
-	coverage.Status, coverage.Reason = metav1.ConditionFalse, v1beta1.DGDL2ReasonPartialCoverage
+	coverage.Status, coverage.Reason = metav1.ConditionFalse, v1beta1.DGDL2ReasonPartial
 	coverage.Message = fmt.Sprintf("no frontend replica is a member of every Stargate replica; best: %d of %d", best.Member, max(best.Tracked(), ptr.Deref(best.Listed, 0)))
 	return routable, coverage
 }
@@ -629,6 +650,10 @@ func (s Snapshot) routable(generation int64, declared Declared, now time.Time) m
 		}
 		if refusals != "" {
 			routable.Message += "; " + refusals
+		}
+		if len(pending) > 0 {
+			routable.Message += fmt.Sprintf("; frontend replicas %s have not applied the declaration at generation %d, written at %s",
+				strings.Join(pending, ", "), declared.Generation, written.UTC().Format(time.RFC3339))
 		}
 	case running == 0:
 		routable.Status, routable.Reason = metav1.ConditionFalse, v1beta1.DGDL2ReasonNoReplicas

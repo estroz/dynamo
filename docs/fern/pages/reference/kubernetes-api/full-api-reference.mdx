@@ -4270,14 +4270,14 @@ generation is the withdrawal-fence generation of the pool's current or last decl
 **Validation:** Optional: \&#123;\&#125;
 </ParamField>
 
-<ParamField path="withdrawnSince" type="Time">
-withdrawnSince is when the operator started removing the pool's declaration while the DGD stayed (spec.l2 removed, or the declaration refused). It starts the withdrawal bound, and stands while the removal keeps failing; a value from before declaredAt belongs to an earlier withdrawal and is restarted. Absent while the pool is declared.
+<ParamField path="withdrawnAt" type="Time">
+withdrawnAt is when the operator started removing the pool's declaration while the DGD stayed (spec.l2 removed, or the declaration refused). It starts the withdrawal bound, and stands while the removal keeps failing; a value from before declaredAt belongs to an earlier withdrawal and is restarted. Absent while the pool is declared.
 See [Time](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.28/#time-v1-meta).
 **Validation:** Optional: \&#123;\&#125;
 </ParamField>
 
 <ParamField path="declaredAt" type="Time">
-declaredAt is when the operator last wrote a declaring pool.json: the pool's first declaration, or its re-declaration after a withdrawal.
+declaredAt is when the pool's current generation was declared: its first declaration, or its declaration again after a withdrawal. A tuning change (models, features, weight) does not move it. The DeclarationNotApplied grace counts from it.
 See [Time](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.28/#time-v1-meta).
 **Validation:** Optional: \&#123;\&#125;
 </ParamField>

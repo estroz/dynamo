@@ -196,13 +196,16 @@ func (o *Observer) Invalidate(graph types.NamespacedName, mark string) {
 }
 
 // OpenRedeclaration starts graph's re-declaration window now, for the raised
-// generation it declared; a graph that is not tracked is left alone.
+// generation it declared. A window already open for that generation keeps
+// its start; a graph that is not tracked is left alone.
 func (o *Observer) OpenRedeclaration(graph types.NamespacedName, generation uint64) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	if current, found := o.targets[graph]; found {
-		current.redeclared = &Redeclaration{At: o.now(), Generation: generation}
+	current, found := o.targets[graph]
+	if !found || (current.redeclared != nil && current.redeclared.Generation == generation) {
+		return
 	}
+	current.redeclared = &Redeclaration{At: o.now(), Generation: generation}
 }
 
 // Redeclaration returns graph's re-declaration window while it lasts, false
@@ -322,7 +325,8 @@ func (o *Observer) Observe(ctx context.Context, graph types.NamespacedName) {
 	var wait sync.WaitGroup
 	for i := range pods {
 		pod := &pods[i]
-		readings[i] = PodReading{Pod: pod.Name, UID: pod.UID, Running: pod.Status.Phase == corev1.PodRunning && pod.Status.PodIP != ""}
+		readings[i] = PodReading{Pod: pod.Name, UID: pod.UID, Running: pod.Status.Phase == corev1.PodRunning && pod.Status.PodIP != "",
+			Terminating: !pod.DeletionTimestamp.IsZero()}
 		if !readings[i].Running {
 			continue
 		}

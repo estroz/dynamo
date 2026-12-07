@@ -46,6 +46,9 @@ import (
 // Event reasons of the L2 removal flow, emitted on the DGD when pool.json is
 // removed and when the finalizer is released.
 const (
+	// eventReasonPoolRedeclared: a pool withdrawn in place was declared again
+	// with a raised generation (the Pylon Operator's reason).
+	eventReasonPoolRedeclared = "PoolRedeclared"
 	// eventReasonPoolWithdrawing: pool.json was removed from the declaration
 	// ConfigMap; the frontends withdraw the pool (the Pylon Operator's reason).
 	eventReasonPoolWithdrawing = "PoolWithdrawing"
@@ -69,15 +72,17 @@ const (
 const maxRetentionRequeue = 5 * time.Minute
 
 // dgdL2Result is the L2 outcome a program publishes: the three conditions
-// (nil removes a condition), status.l2 (nil leaves it unchanged) and when to
-// look again. KeepConditions leaves the conditions as they are, after an
-// error that settled nothing new.
+// (nil removes a condition), status.l2 (nil leaves it unchanged), the
+// status-transition events Status represents, emitted once it is persisted,
+// and when to look again. KeepConditions leaves the conditions as they are,
+// after an error that settled nothing new.
 type dgdL2Result struct {
 	Accepted       *metav1.Condition
 	Routable       *metav1.Condition
 	Coverage       *metav1.Condition
 	KeepConditions bool
 	Status         *nvidiacomv1beta1.L2Status
+	Events         []workloadProgramEvent
 	RequeueAfter   time.Duration
 }
 
@@ -251,14 +256,14 @@ func (r *dgdL2Reconciler) controlsPoolIdentity(ctx context.Context, dgd *nvidiac
 // requeue backs off with the time since the withdrawal started.
 //
 // retentionRequeue returns when to look again at a retained declaration
-// ConfigMap: the time since status.withdrawnSince, at least interval and at
+// ConfigMap: the time since status.withdrawnAt, at least interval and at
 // most maxRetentionRequeue; interval without a recorded withdrawal (status nil
-// or withdrawnSince unset).
+// or withdrawnAt unset).
 func retentionRequeue(status *nvidiacomv1beta1.L2Status, interval time.Duration, now time.Time) time.Duration {
-	if status == nil || status.WithdrawnSince == nil {
+	if status == nil || status.WithdrawnAt == nil {
 		return interval
 	}
-	return min(max(interval, now.Sub(status.WithdrawnSince.Time)), maxRetentionRequeue)
+	return min(max(interval, now.Sub(status.WithdrawnAt.Time)), maxRetentionRequeue)
 }
 
 // currentDeclaration reads what dgd's declaration ConfigMap holds now, for
@@ -325,27 +330,36 @@ func (r *dgdL2Reconciler) reconcileDeclared(ctx context.Context, dgd *nvidiacomv
 		Generation: int64(min(declaration.Generation, uint64(math.MaxInt64))),
 	}
 
-	// D-DEP-13 (SRD MDL-16): declaredAt moves with a written declaration, and with
-	// a re-declaration whose earlier status write was lost, so a withdrawnSince
-	// from before it is known as stale.
+	// D-DEP-13 (SRD MDL-16), D-DEP-12 (SRD MDL-15): declaredAt is when the
+	// current generation was declared. It moves with a new generation, and with
+	// a declaration whose earlier status write was lost, so a withdrawnAt from
+	// before it is known as stale; a tuning change (models, features, weight)
+	// keeps it, so it never restarts the DeclarationNotApplied clock.
 	previous := dgd.Status.L2
+	newGeneration := previous == nil || previous.Generation != status.Generation
 	switch {
-	case written, previous == nil, previous.DeclaredAt == nil, previous.WithdrawnSince != nil:
+	case newGeneration, previous.DeclaredAt == nil, previous.WithdrawnAt != nil:
 		status.DeclaredAt = &metav1.Time{Time: now}
 	default:
 		status.DeclaredAt = previous.DeclaredAt.DeepCopy()
 	}
 
 	// D-DEP-12 (SRD MDL-15, OBS-11): a new generation's frontends are judged
-	// only by readings begun after it was written, and a pool declared again
+	// only by readings begun after it was declared, and a pool declared again
 	// is Pending, not unroutable, until a read shows a member; a tuning change
-	// (same generation) does neither.
+	// (same generation) does neither. Decided from status, not from this
+	// reconcile's write, so a declaration written by a reconcile that failed
+	// afterwards still counts.
 	key := client.ObjectKeyFromObject(dgd)
 	r.observer.Track(observerTarget(dgd))
-	if written && (previous == nil || previous.Generation != status.Generation) {
+	var transitions []workloadProgramEvent
+	if newGeneration {
 		r.observer.Invalidate(key, fmt.Sprintf("generation %d", status.Generation))
 		if previous != nil && previous.Generation > 0 {
 			r.observer.OpenRedeclaration(key, declaration.Generation)
+			transitions = append(transitions, workloadProgramEvent{Type: corev1.EventTypeNormal, Reason: eventReasonPoolRedeclared, Message: fmt.Sprintf(
+				"Declared the pool again in ConfigMap %q with generation %d, raised after the in-place withdrawal so that Stargate admits it at once",
+				l2.DeclarationConfigMapName(dgd.Name), declaration.Generation)})
 		}
 	}
 
@@ -359,7 +373,7 @@ func (r *dgdL2Reconciler) reconcileDeclared(ctx context.Context, dgd *nvidiacomv
 	}
 	accepted := l2AcceptedCondition(dgd.Generation, metav1.ConditionTrue, resolution.Reason, message)
 	routable, coverage, requeue := r.membershipConditions(dgd, l2.Declared{Generation: declaration.Generation, At: status.DeclaredAt.Time})
-	return dgdL2Result{Accepted: &accepted, Routable: &routable, Coverage: &coverage, Status: status, RequeueAfter: requeue}, nil
+	return dgdL2Result{Accepted: &accepted, Routable: &routable, Coverage: &coverage, Status: status, Events: transitions, RequeueAfter: requeue}, nil
 }
 
 // writeDeclared writes the pool identity, its discovery grant, the platform
@@ -448,7 +462,7 @@ func (r *dgdL2Reconciler) frontendPullSecrets(ctx context.Context, dgd *nvidiaco
 // finalizer so the wiring and, on deletion, the owned objects go.
 //
 // The bound starts at the DGD's deletion, or at the in-place withdrawal
-// recorded in status.l2.withdrawnSince, never at a write, and it is checked
+// recorded in status.l2.withdrawnAt, never at a write, and it is checked
 // first: past it, nothing holds the finalizer, neither a member replica, nor
 // unreadable metrics, nor a write that keeps failing. In a terminating
 // namespace, or for a deleting DGD whose ConfigMap is gone, the key is
@@ -485,17 +499,17 @@ func (r *dgdL2Reconciler) reconcileWithdrawal(ctx context.Context, dgd *nvidiaco
 	}
 	status.PoolID, status.RoutingKey = l2.PoolID(dgd, platform), ""
 
-	// A withdrawnSince from before the last declaration belongs to an earlier
+	// A withdrawnAt from before the last declaration belongs to an earlier
 	// withdrawal (its status write was lost) and restarts now; a current one
 	// stands, also while pool.json cannot be removed.
 	start := now
 	switch {
 	case deleting:
 		start = dgd.DeletionTimestamp.Time
-	case status.WithdrawnSince != nil && (status.DeclaredAt == nil || !status.WithdrawnSince.Before(status.DeclaredAt)):
-		start = status.WithdrawnSince.Time
+	case status.WithdrawnAt != nil && (status.DeclaredAt == nil || !status.WithdrawnAt.Before(status.DeclaredAt)):
+		start = status.WithdrawnAt.Time
 	default:
-		status.WithdrawnSince = &metav1.Time{Time: now}
+		status.WithdrawnAt = &metav1.Time{Time: now}
 	}
 	deadline := start.Add(platform.WithdrawalTimeout.Duration)
 	expired := !now.Before(deadline)
@@ -788,13 +802,16 @@ func l2AcceptedCondition(generation int64, status metav1.ConditionStatus, reason
 //
 // applyL2Status sets status.l2 when result carries one, sets or removes the
 // three L2 conditions unless result keeps them, and asks for a requeue no
-// later than result.RequeueAfter. When L2Routable enters reason
-// PoolWithdrawnByStargate it queues a Warning event of that reason, emitted
-// once the status is persisted.
+// later than result.RequeueAfter. It queues result.Events, and for every L2
+// condition it sets whose status or reason changes an event of the
+// condition's reason, all emitted once the status is persisted: Normal when
+// it becomes True, Warning when it becomes False or changes reason while
+// False, none for Unknown.
 func (r *workloadProgramResult) applyL2Status(result dgdL2Result) {
 	if result.Status != nil {
 		r.Status.L2 = result.Status
 	}
+	r.Events = append(r.Events, result.Events...)
 	if result.RequeueAfter > 0 && (r.RequeueAfter == 0 || result.RequeueAfter < r.RequeueAfter) {
 		r.RequeueAfter = result.RequeueAfter
 	}
@@ -802,24 +819,29 @@ func (r *workloadProgramResult) applyL2Status(result dgdL2Result) {
 		return
 	}
 
-	// D-DEP-12 (SRD MDL-15, OBS-11), D-DEP-03 (SRD MDL-01): a pool Stargate
-	// withdrew is reported once, when L2Routable enters that reason.
-	if routable := result.Routable; routable != nil && routable.Reason == nvidiacomv1beta1.DGDL2ReasonPoolWithdrawnByStargate {
-		previous := meta.FindStatusCondition(r.Status.Conditions, nvidiacomv1beta1.DGDConditionL2Routable)
-		if previous == nil || previous.Reason != routable.Reason {
-			r.Eventf(corev1.EventTypeWarning, nvidiacomv1beta1.DGDL2ReasonPoolWithdrawnByStargate, "%s", routable.Message)
-		}
-	}
-	for conditionType, condition := range map[string]*metav1.Condition{
-		nvidiacomv1beta1.DGDConditionL2Accepted: result.Accepted,
-		nvidiacomv1beta1.DGDConditionL2Routable: result.Routable,
-		nvidiacomv1beta1.DGDConditionL2Coverage: result.Coverage,
+	// D-DEP-12 (SRD MDL-15, MDL-02, OBS-11): the Pylon Operator's condition
+	// events: one per status or reason change, none for Unknown.
+	for _, update := range []struct {
+		conditionType string
+		condition     *metav1.Condition
+	}{
+		{nvidiacomv1beta1.DGDConditionL2Accepted, result.Accepted},
+		{nvidiacomv1beta1.DGDConditionL2Routable, result.Routable},
+		{nvidiacomv1beta1.DGDConditionL2Coverage, result.Coverage},
 	} {
-		if condition == nil {
-			meta.RemoveStatusCondition(&r.Status.Conditions, conditionType)
+		if update.condition == nil {
+			meta.RemoveStatusCondition(&r.Status.Conditions, update.conditionType)
 			continue
 		}
-		meta.SetStatusCondition(&r.Status.Conditions, *condition)
+		previous := meta.FindStatusCondition(r.Status.Conditions, update.conditionType)
+		changed := previous == nil || previous.Status != update.condition.Status || previous.Reason != update.condition.Reason
+		switch {
+		case changed && update.condition.Status == metav1.ConditionTrue:
+			r.Eventf(corev1.EventTypeNormal, update.condition.Reason, "%s is %s: %s", update.conditionType, update.condition.Status, update.condition.Message)
+		case changed && update.condition.Status == metav1.ConditionFalse:
+			r.Eventf(corev1.EventTypeWarning, update.condition.Reason, "%s is %s: %s", update.conditionType, update.condition.Status, update.condition.Message)
+		}
+		meta.SetStatusCondition(&r.Status.Conditions, *update.condition)
 	}
 }
 

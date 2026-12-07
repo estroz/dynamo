@@ -238,6 +238,20 @@ func TestSnapshotConditions(t *testing.T) {
 		{name: "a replica that rejoined settles routability beside one still pending", declared: declared + 1, pods: []PodReading{
 			{Pod: "f-0", Running: true, Scraped: true, Membership: refusedAsWithdrawn},
 			{Pod: "f-1", Running: true, Scraped: true, Membership: ReplicaMembership{Proxy: true, Member: 1, Withdrawal: &ReplicaWithdrawal{}}}},
+			wantRoutable: metav1.ConditionTrue, wantReason: v1beta1.DGDL2ReasonMember, wantMessage: "; frontend replicas f-0 have not applied the declaration at generation 1796119200001",
+			wantCoverage: metav1.ConditionTrue, wantCovReason: v1beta1.DGDL2ReasonAllStargates},
+		{name: "a replica being deleted is not counted as not applied", declared: declared + 1, pods: []PodReading{
+			{Pod: "f-0", Running: true, Terminating: true, Scraped: true, Membership: refusedAsWithdrawn}},
+			wantRoutable: metav1.ConditionFalse, wantReason: v1beta1.DGDL2ReasonNotMember,
+			wantCoverage: metav1.ConditionFalse, wantCovReason: v1beta1.DGDL2ReasonNotRoutable},
+		{name: "an empty replica list covers nothing, and the list seed's refusal is not counted as a Stargate replica", pods: []PodReading{
+			{Pod: "f-0", Running: true, Scraped: true, Membership: ReplicaMembership{Proxy: true, Member: 1, NotMember: 1,
+				Refusals: map[string]int64{RefusalNotAuthorized: 1}, Listed: new(int64(0))}}},
+			wantRoutable: metav1.ConditionTrue, wantReason: v1beta1.DGDL2ReasonMember,
+			wantCoverage: metav1.ConditionFalse, wantCovReason: v1beta1.DGDL2ReasonNotRoutable},
+		{name: "a sibling with an empty replica list does not hide full coverage", pods: []PodReading{
+			{Pod: "f-0", Running: true, Scraped: true, Membership: ReplicaMembership{Proxy: true, NotMember: 1, Refusals: map[string]int64{RefusalNotAuthorized: 1}, Listed: new(int64(0))}},
+			{Pod: "f-1", Running: true, Scraped: true, Membership: ReplicaMembership{Proxy: true, Member: 2, Listed: new(int64(2))}}},
 			wantRoutable: metav1.ConditionTrue, wantReason: v1beta1.DGDL2ReasonMember,
 			wantCoverage: metav1.ConditionTrue, wantCovReason: v1beta1.DGDL2ReasonAllStargates},
 		{name: "a reused reading also shows a replica that has not applied the declaration", declared: declared + 1, pods: []PodReading{
@@ -275,7 +289,7 @@ func TestSnapshotConditions(t *testing.T) {
 		{name: "members of some Stargate replicas only", pods: []PodReading{
 			{Pod: "f-0", Running: true, Scraped: true, Membership: ReplicaMembership{Proxy: true, Member: 1, Unresponsive: 1}},
 			{Pod: "f-1", Running: true, Scraped: true, Membership: ReplicaMembership{Proxy: true, Member: 2, Listed: new(int64(3))}}},
-			wantRoutable: metav1.ConditionTrue, wantReason: v1beta1.DGDL2ReasonMember, wantCoverage: metav1.ConditionFalse, wantCovReason: v1beta1.DGDL2ReasonPartialCoverage},
+			wantRoutable: metav1.ConditionTrue, wantReason: v1beta1.DGDL2ReasonMember, wantCoverage: metav1.ConditionFalse, wantCovReason: v1beta1.DGDL2ReasonPartial},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			t.Log("Derive both conditions at the DGD generation")

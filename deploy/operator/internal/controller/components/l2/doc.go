@@ -47,11 +47,18 @@
 //     event, until a read shows a member, PoolWithdrawnByStargate or a
 //     configuration refusal code, at most one minute. A replica whose gauges
 //     show it has not applied the current declaration reads Pending for
-//     DeclarationNotAppliedGrace (3 minutes) after status.l2.declaredAt, then
+//     DeclarationNotAppliedGrace (3 minutes) after status.l2.declaredAt (when
+//     the current generation was declared; tuning does not move it), then
 //     L2Routable is False with reason DeclarationNotApplied; a configuration
-//     refusal ranks above both. The L2Routable reasons follow the order both
-//     operators share (Snapshot.Conditions). Full coverage has the Pylon
-//     Operator's reason, AllStargates; status.l2 carries the pool ID and,
+//     refusal ranks above both, Pods being deleted are not counted, and the
+//     Member message names such replicas. A replica with an empty Stargate
+//     replica list covers nothing (its one tracked entry may be the list
+//     seed's refusal), and with no listed replica L2Coverage is False. The L2Routable reasons follow the order both
+//     operators share (Snapshot.Conditions). The names follow the Pylon
+//     Operator's: coverage AllStargates or Partial, L2Accepted
+//     FeaturesDropped, status.l2.withdrawnAt, the PoolRedeclared event, and
+//     one event per L2 condition status or reason change (Normal to True,
+//     Warning to False, none to Unknown). status.l2 carries the pool ID and,
 //     while declared, the routing key.
 //   - D-DEP-13 (SRD MDL-16, PRL-02): withdrawal removes the `pool.json` key,
 //     never the ConfigMap, and the finalizer `l2.nvidia.com/pool` is the
@@ -60,7 +67,7 @@
 //     left (ReplicaMembership.Left: with the withdrawal gauges, withdrawn at
 //     the last declared generation, or never declared; from an older
 //     frontend, a member of none, and neither joining nor unresponsive), or
-//     until the bound, measured from the DGD's deletion or status.l2.withdrawnSince
+//     until the bound, measured from the DGD's deletion or status.l2.withdrawnAt
 //     (restarted only when it predates status.l2.declaredAt), never from a
 //     write. Only readings begun after pool.json was removed count: the
 //     Observer's readings are invalidated before the removal is written, so a

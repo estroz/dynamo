@@ -72,7 +72,7 @@ func TestResolveDeclaration(t *testing.T) {
 			labels: labels, served: served, platform: platform,
 			want: &PoolDeclaration{BackendKind: "dynamo", Features: []string{"kv_aware_selection"}, RoutingKey: "function-42",
 				Models: []DeclaredModel{{Name: "b"}, {Name: "a"}}, DesiredState: "active", Weight: new(int32(40)), Generation: creationMillis},
-			wantReason: v1beta1.DGDL2ReasonAccepted,
+			wantReason: v1beta1.DGDL2ReasonFeaturesDropped,
 			wantMessage: `pool k3d-a/team-a/llama-l2 declared with routing key "function-42", models [b, a], features [kv_aware_selection]; ` +
 				`dropped requested features: token_input (not allowed by the platform), stateful_responses (not supported by the dynamo backend)`,
 			wantDropped: []DroppedFeature{
@@ -192,14 +192,14 @@ func TestNextGeneration(t *testing.T) {
 		{name: "status lost, the ConfigMap still holds a higher generation: a re-declaration stays at it",
 			current: CurrentDeclaration{Exists: true, Declared: true, Generation: new(created + 9000)}, want: created + 9000},
 		{name: "status stale, the ConfigMap holds the raised generation: no second raise",
-			previous: &v1beta1.L2Status{Generation: int64(created), WithdrawnSince: withdrawn},
+			previous: &v1beta1.L2Status{Generation: int64(created), WithdrawnAt: withdrawn},
 			current:  CurrentDeclaration{Exists: true, Declared: true, Generation: new(nowMillis - 10)}, want: nowMillis - 10},
 
 		// Re-declaration after an in-place withdrawal: max(floor+1, now).
-		{name: "withdrawn in place per status rises to now", previous: &v1beta1.L2Status{Generation: int64(created), WithdrawnSince: withdrawn}, want: nowMillis},
+		{name: "withdrawn in place per status rises to now", previous: &v1beta1.L2Status{Generation: int64(created), WithdrawnAt: withdrawn}, want: nowMillis},
 		{name: "status lost, a ConfigMap without pool.json still shows the withdrawal", current: CurrentDeclaration{Exists: true}, want: nowMillis},
-		{name: "a floor ahead of the clock still rises by one", previous: &v1beta1.L2Status{Generation: int64(nowMillis + 7), WithdrawnSince: withdrawn}, want: nowMillis + 8},
-		{name: "the raise saturates at MaxInt64", previous: &v1beta1.L2Status{Generation: math.MaxInt64, WithdrawnSince: withdrawn}, want: math.MaxInt64},
+		{name: "a floor ahead of the clock still rises by one", previous: &v1beta1.L2Status{Generation: int64(nowMillis + 7), WithdrawnAt: withdrawn}, want: nowMillis + 8},
+		{name: "the raise saturates at MaxInt64", previous: &v1beta1.L2Status{Generation: math.MaxInt64, WithdrawnAt: withdrawn}, want: math.MaxInt64},
 
 		// Tenant-written ConfigMap generations are ignored, never adopted.
 		{name: "a ConfigMap generation within the lead is a floor", previous: &v1beta1.L2Status{Generation: int64(created)},

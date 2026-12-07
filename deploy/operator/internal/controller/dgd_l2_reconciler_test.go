@@ -29,7 +29,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 )
 
-// D-DEP-13 (SRD MDL-16, PRL-02): a withdrawnSince from before the last
+// D-DEP-13 (SRD MDL-16, PRL-02): a withdrawnAt from before the last
 // declaration was left by a lost status write and restarts now; one from this
 // withdrawal stands, also while pool.json is still declared, so a removal that
 // keeps failing cannot push the bound out.
@@ -44,13 +44,13 @@ func TestL2WithdrawalStartFollowsTheLastDeclaration(t *testing.T) {
 		declared   bool
 		wantHeld   bool
 	}{
-		{name: "withdrawnSince predates the last declaration: the withdrawal restarts now and holds", declaredAt: &declaredAfter, declared: true, wantHeld: true},
-		{name: "withdrawnSince follows the last declaration, pool.json still declared: it stands and the bound has passed", declaredAt: &declaredBefore, declared: true},
-		{name: "no declaredAt recorded: withdrawnSince stands and the bound has passed", declared: true},
-		{name: "pool.json already removed: withdrawnSince stands and the bound has passed", declaredAt: &declaredBefore},
+		{name: "withdrawnAt predates the last declaration: the withdrawal restarts now and holds", declaredAt: &declaredAfter, declared: true, wantHeld: true},
+		{name: "withdrawnAt follows the last declaration, pool.json still declared: it stands and the bound has passed", declaredAt: &declaredBefore, declared: true},
+		{name: "no declaredAt recorded: withdrawnAt stands and the bound has passed", declared: true},
+		{name: "pool.json already removed: withdrawnAt stands and the bound has passed", declaredAt: &declaredBefore},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			t.Log("A DGD whose spec.l2 was removed, holding the finalizer, with a withdrawnSince two hours old and a one-hour bound")
+			t.Log("A DGD whose spec.l2 was removed, holding the finalizer, with a withdrawnAt two hours old and a one-hour bound")
 			scheme := runtime.NewScheme()
 			require.NoError(t, clientgoscheme.AddToScheme(scheme))
 			require.NoError(t, v1beta1.AddToScheme(scheme))
@@ -58,7 +58,7 @@ func TestL2WithdrawalStartFollowsTheLastDeclaration(t *testing.T) {
 				CreationTimestamp: metav1.NewTime(now.Add(-3 * time.Hour)), Finalizers: []string{l2.Finalizer},
 				Spec: v1beta1.DynamoGraphDeploymentSpec{Components: []v1beta1.DynamoComponentDeploymentSharedSpec{
 					{ComponentName: "frontend", ComponentType: v1beta1.ComponentTypeFrontend}}},
-				Status: v1beta1.DynamoGraphDeploymentStatus{L2: &v1beta1.L2Status{Generation: 1796119200000, WithdrawnSince: withdrawn.DeepCopy(), DeclaredAt: test.declaredAt}}}
+				Status: v1beta1.DynamoGraphDeploymentStatus{L2: &v1beta1.L2Status{Generation: 1796119200000, WithdrawnAt: withdrawn.DeepCopy(), DeclaredAt: test.declaredAt}}}
 			declaration := &corev1.ConfigMap{Name: "graph-l2", Namespace: "ns", Labels: map[string]string{"app.kubernetes.io/component": l2.ComponentLabelValue},
 				OwnerReferences: []metav1.OwnerReference{{APIVersion: v1beta1.GroupVersion.String(), Kind: "DynamoGraphDeployment", Name: "graph", UID: "graph-uid", Controller: new(true)}}}
 			if test.declared {
@@ -81,13 +81,13 @@ func TestL2WithdrawalStartFollowsTheLastDeclaration(t *testing.T) {
 			require.True(t, test.declaredAt.Equal(result.Status.DeclaredAt))
 			if !test.wantHeld {
 				t.Log("The recorded start stands, and the released pool's empty declaration goes, since no wired Pod remains")
-				require.True(t, withdrawn.Equal(result.Status.WithdrawnSince))
+				require.True(t, withdrawn.Equal(result.Status.WithdrawnAt))
 				require.True(t, apierrors.IsNotFound(kube.Get(t.Context(), client.ObjectKeyFromObject(declaration), &corev1.ConfigMap{})))
 				return
 			}
 
-			t.Log("The withdrawal restarted now: withdrawnSince is fresh, pool.json is removed and the pool is withdrawing")
-			require.False(t, result.Status.WithdrawnSince.Time.Before(before.Truncate(time.Second)))
+			t.Log("The withdrawal restarted now: withdrawnAt is fresh, pool.json is removed and the pool is withdrawing")
+			require.False(t, result.Status.WithdrawnAt.Time.Before(before.Truncate(time.Second)))
 			require.Equal(t, int64(1796119200000), result.Status.Generation)
 			require.Equal(t, v1beta1.DGDL2ReasonWithdrawing, result.Accepted.Reason)
 			current := &corev1.ConfigMap{}
@@ -183,9 +183,9 @@ func TestL2RetentionRequeueBacksOff(t *testing.T) {
 	}{
 		{name: "no status: the interval", want: 15 * time.Second},
 		{name: "no withdrawal recorded: the interval", status: &v1beta1.L2Status{Generation: 1}, want: 15 * time.Second},
-		{name: "a fresh withdrawal: the interval", status: &v1beta1.L2Status{WithdrawnSince: &metav1.Time{Time: now.Add(-5 * time.Second)}}, want: 15 * time.Second},
-		{name: "a minute in: a minute", status: &v1beta1.L2Status{WithdrawnSince: &metav1.Time{Time: now.Add(-time.Minute)}}, want: time.Minute},
-		{name: "hours in: capped at five minutes", status: &v1beta1.L2Status{WithdrawnSince: &metav1.Time{Time: now.Add(-2 * time.Hour)}}, want: 5 * time.Minute},
+		{name: "a fresh withdrawal: the interval", status: &v1beta1.L2Status{WithdrawnAt: &metav1.Time{Time: now.Add(-5 * time.Second)}}, want: 15 * time.Second},
+		{name: "a minute in: a minute", status: &v1beta1.L2Status{WithdrawnAt: &metav1.Time{Time: now.Add(-time.Minute)}}, want: time.Minute},
+		{name: "hours in: capped at five minutes", status: &v1beta1.L2Status{WithdrawnAt: &metav1.Time{Time: now.Add(-2 * time.Hour)}}, want: 5 * time.Minute},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			t.Log("The requeue follows the withdrawal's age")
@@ -194,38 +194,59 @@ func TestL2RetentionRequeueBacksOff(t *testing.T) {
 	}
 }
 
-// D-DEP-12 (SRD MDL-15, OBS-11), D-DEP-03 (SRD MDL-01): a pool Stargate
-// withdrew is reported by one Warning event when L2Routable enters reason
-// PoolWithdrawnByStargate, not on every reconcile while it stays there.
-func TestL2PoolWithdrawnByStargateEventOnTransition(t *testing.T) {
+// D-DEP-12 (SRD MDL-15, MDL-02, OBS-11): the Pylon Operator's condition
+// events: one per L2 condition status or reason change, Normal when it
+// becomes True, Warning when it becomes False or changes reason while False,
+// none for Unknown, a new message or a removed condition.
+func TestL2ConditionTransitionEvents(t *testing.T) {
 	for _, test := range []struct {
-		name       string
-		previous   string
-		next       string
-		wantEvents int
+		name         string
+		previous     *metav1.Condition
+		next         *metav1.Condition
+		wantType     string
+		wantReason   string
+		wantNoEvents bool
 	}{
-		{name: "entering the reason from Member", previous: v1beta1.DGDL2ReasonMember, next: v1beta1.DGDL2ReasonPoolWithdrawnByStargate, wantEvents: 1},
-		{name: "entering the reason without an earlier condition", next: v1beta1.DGDL2ReasonPoolWithdrawnByStargate, wantEvents: 1},
-		{name: "staying in the reason", previous: v1beta1.DGDL2ReasonPoolWithdrawnByStargate, next: v1beta1.DGDL2ReasonPoolWithdrawnByStargate},
-		{name: "leaving the reason", previous: v1beta1.DGDL2ReasonPoolWithdrawnByStargate, next: v1beta1.DGDL2ReasonMember},
+		{name: "becomes True without an earlier condition", next: &metav1.Condition{Status: metav1.ConditionTrue, Reason: v1beta1.DGDL2ReasonMember},
+			wantType: corev1.EventTypeNormal, wantReason: v1beta1.DGDL2ReasonMember},
+		{name: "stays True with a new message", previous: &metav1.Condition{Status: metav1.ConditionTrue, Reason: v1beta1.DGDL2ReasonMember, Message: "before"},
+			next: &metav1.Condition{Status: metav1.ConditionTrue, Reason: v1beta1.DGDL2ReasonMember}, wantNoEvents: true},
+		{name: "becomes False", previous: &metav1.Condition{Status: metav1.ConditionTrue, Reason: v1beta1.DGDL2ReasonMember},
+			next: &metav1.Condition{Status: metav1.ConditionFalse, Reason: v1beta1.DGDL2ReasonNotMember}, wantType: corev1.EventTypeWarning, wantReason: v1beta1.DGDL2ReasonNotMember},
+		{name: "a new reason while False", previous: &metav1.Condition{Status: metav1.ConditionFalse, Reason: v1beta1.DGDL2ReasonNotMember},
+			next:     &metav1.Condition{Status: metav1.ConditionFalse, Reason: v1beta1.DGDL2ReasonPoolWithdrawnByStargate},
+			wantType: corev1.EventTypeWarning, wantReason: v1beta1.DGDL2ReasonPoolWithdrawnByStargate},
+		{name: "the same reason while False", previous: &metav1.Condition{Status: metav1.ConditionFalse, Reason: v1beta1.DGDL2ReasonPoolWithdrawnByStargate},
+			next: &metav1.Condition{Status: metav1.ConditionFalse, Reason: v1beta1.DGDL2ReasonPoolWithdrawnByStargate}, wantNoEvents: true},
+		{name: "becomes Unknown", previous: &metav1.Condition{Status: metav1.ConditionFalse, Reason: v1beta1.DGDL2ReasonNotMember},
+			next: &metav1.Condition{Status: metav1.ConditionUnknown, Reason: v1beta1.DGDL2ReasonPending}, wantNoEvents: true},
+		{name: "removed", previous: &metav1.Condition{Status: metav1.ConditionFalse, Reason: v1beta1.DGDL2ReasonNotMember}, wantNoEvents: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			t.Log("A program result initialized from the persisted status")
 			dgd := &v1beta1.DynamoGraphDeployment{Name: "graph", Namespace: "ns", Generation: 4}
-			if test.previous != "" {
-				dgd.Status.Conditions = []metav1.Condition{{Type: v1beta1.DGDConditionL2Routable, Status: metav1.ConditionFalse, Reason: test.previous, Message: "before"}}
+			if test.previous != nil {
+				previous := *test.previous
+				previous.Type = v1beta1.DGDConditionL2Routable
+				dgd.Status.Conditions = []metav1.Condition{previous}
 			}
 			result := newWorkloadProgramResult(dgd)
 
-			t.Log("Apply the L2 result and count the queued events")
-			routable := metav1.Condition{Type: v1beta1.DGDConditionL2Routable, Status: metav1.ConditionFalse, ObservedGeneration: 4, Reason: test.next, Message: "frontend replicas f-0 withdrew the pool"}
-			result.applyL2Status(dgdL2Result{Routable: &routable})
-			require.Len(t, result.Events, test.wantEvents)
-			for _, queued := range result.Events {
-				require.Equal(t, corev1.EventTypeWarning, queued.Type)
-				require.Equal(t, v1beta1.DGDL2ReasonPoolWithdrawnByStargate, queued.Reason)
-				require.Equal(t, routable.Message, queued.Message)
+			t.Log("Apply the L2 result and read the queued events")
+			var routable *metav1.Condition
+			if test.next != nil {
+				routable = test.next.DeepCopy()
+				routable.Type, routable.ObservedGeneration, routable.Message = v1beta1.DGDConditionL2Routable, 4, "frontend replicas f-0"
 			}
+			result.applyL2Status(dgdL2Result{Routable: routable})
+			if test.wantNoEvents {
+				require.Empty(t, result.Events)
+				return
+			}
+			require.Len(t, result.Events, 1)
+			require.Equal(t, test.wantType, result.Events[0].Type)
+			require.Equal(t, test.wantReason, result.Events[0].Reason)
+			require.Equal(t, "L2Routable is "+string(routable.Status)+": frontend replicas f-0", result.Events[0].Message)
 		})
 	}
 }
@@ -250,12 +271,12 @@ func TestL2RemovalInvalidatesEarlierReadings(t *testing.T) {
 			require.NoError(t, v1beta1.AddToScheme(scheme))
 			now := time.Now().Truncate(time.Second)
 			declaredAt := metav1.NewTime(now.Add(-time.Hour))
-			withdrawnSince := metav1.NewTime(now.Add(-30 * time.Second))
+			withdrawnAt := metav1.NewTime(now.Add(-30 * time.Second))
 			dgd := &v1beta1.DynamoGraphDeployment{Name: "graph", Namespace: "ns", UID: "graph-uid", Generation: 3,
 				CreationTimestamp: metav1.NewTime(now.Add(-3 * time.Hour)), Finalizers: []string{l2.Finalizer},
 				Spec: v1beta1.DynamoGraphDeploymentSpec{Components: []v1beta1.DynamoComponentDeploymentSharedSpec{
 					{ComponentName: "frontend", ComponentType: v1beta1.ComponentTypeFrontend}}},
-				Status: v1beta1.DynamoGraphDeploymentStatus{L2: &v1beta1.L2Status{Generation: 1796119200000, DeclaredAt: &declaredAt, WithdrawnSince: &withdrawnSince}}}
+				Status: v1beta1.DynamoGraphDeploymentStatus{L2: &v1beta1.L2Status{Generation: 1796119200000, DeclaredAt: &declaredAt, WithdrawnAt: &withdrawnAt}}}
 			declaration := &corev1.ConfigMap{Name: "graph-l2", Namespace: "ns", Labels: map[string]string{"app.kubernetes.io/component": l2.ComponentLabelValue},
 				OwnerReferences: []metav1.OwnerReference{{APIVersion: v1beta1.GroupVersion.String(), Kind: "DynamoGraphDeployment", Name: "graph", UID: "graph-uid", Controller: new(true)}},
 				Data:            map[string]string{l2.DeclarationFileKey: `{"backend_kind":"dynamo","routing_key":"k","models":[{"name":"m"}],"desired_state":"active","generation":1796119200000}`}}
@@ -276,7 +297,7 @@ func TestL2RemovalInvalidatesEarlierReadings(t *testing.T) {
 			observer.Observe(t.Context(), client.ObjectKeyFromObject(dgd))
 			snapshot, found := observer.Snapshot(client.ObjectKeyFromObject(dgd))
 			require.True(t, found)
-			require.True(t, snapshot.Withdrawn(withdrawnSince.Time, 1796119200000), "the pass alone would count as evidence")
+			require.True(t, snapshot.Withdrawn(withdrawnAt.Time, 1796119200000), "the pass alone would count as evidence")
 			observer.OpenRedeclaration(client.ObjectKeyFromObject(dgd), 1796119200000)
 
 			t.Log("Reconcile the removal: the pass begun before it no longer counts")
@@ -343,7 +364,10 @@ func TestL2NewGenerationInvalidatesReadings(t *testing.T) {
 		wantReason    string
 	}{
 		{name: "declared again after an in-place withdrawal: Pending", wantGenerated: true, wantReason: v1beta1.DGDL2ReasonPending,
-			status: &v1beta1.L2Status{Generation: 1796119200000, WithdrawnSince: new(metav1.NewTime(time.Now().Add(-time.Minute)))}},
+			status: &v1beta1.L2Status{Generation: 1796119200000, WithdrawnAt: new(metav1.NewTime(time.Now().Add(-time.Minute)))}},
+		{name: "declared again by a reconcile whose status was not persisted: still a re-declaration", wantGenerated: true, wantReason: v1beta1.DGDL2ReasonPending,
+			status:   &v1beta1.L2Status{Generation: 1796119200000, WithdrawnAt: new(metav1.NewTime(time.Now().Add(-time.Minute)))},
+			poolJSON: `{"backend_kind":"dynamo","routing_key":"k","models":[{"name":"m"}],"desired_state":"active","weight":50,"generation":1796119200005}`},
 		{name: "the weight changes at the same generation: no window", wantKept: true, wantReason: v1beta1.DGDL2ReasonNoReplicas,
 			status:   &v1beta1.L2Status{Generation: 1796119200000, DeclaredAt: new(metav1.NewTime(time.Now().Add(-time.Hour)))},
 			poolJSON: `{"backend_kind":"dynamo","routing_key":"k","models":[{"name":"m"}],"desired_state":"active","generation":1796119200000}`},
@@ -396,6 +420,17 @@ func TestL2NewGenerationInvalidatesReadings(t *testing.T) {
 			}
 			_, open := observer.Redeclaration(client.ObjectKeyFromObject(dgd))
 			require.Equal(t, test.wantReason == v1beta1.DGDL2ReasonPending, open)
+			redeclared := 0
+			for _, queued := range result.Events {
+				if queued.Reason == "PoolRedeclared" && queued.Type == corev1.EventTypeNormal {
+					redeclared++
+				}
+			}
+			require.Equal(t, test.wantReason == v1beta1.DGDL2ReasonPending, redeclared == 1, "PoolRedeclared is queued once for a re-declaration")
+			if test.wantKept {
+				t.Log("A tuning change keeps declaredAt, so it never restarts the DeclarationNotApplied clock")
+				require.True(t, result.Status.DeclaredAt.Time.Equal(test.status.DeclaredAt.Truncate(time.Second)), "%v", result.Status.DeclaredAt)
+			}
 			if test.wantReason != v1beta1.DGDL2ReasonNoReplicas {
 				t.Log("While L2Routable is Unknown the status interval is requeued, since a pass that reads the same wakes nothing")
 				require.Equal(t, 15*time.Second, result.RequeueAfter)

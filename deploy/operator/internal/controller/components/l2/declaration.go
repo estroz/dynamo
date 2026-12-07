@@ -184,7 +184,7 @@ func (c *CurrentDeclaration) TrustedGeneration(now time.Time) (generation *uint6
 // ignored. previous is status.l2 (nil when absent); current is what dgd's own
 // declaration ConfigMap holds now; now is the clock. The pool was withdrawn
 // in place when the ConfigMap holds no `pool.json` and either exists or
-// status.l2.withdrawnSince is set. dgd and current must not be nil; nothing
+// status.l2.withdrawnAt is set. dgd and current must not be nil; nothing
 // is mutated.
 func NextGeneration(dgd *v1beta1.DynamoGraphDeployment, previous *v1beta1.L2Status, current *CurrentDeclaration, now time.Time) (generation uint64, ignored bool) {
 	nowMillis := uint64(max(now.UnixMilli(), 1))
@@ -206,7 +206,7 @@ func NextGeneration(dgd *v1beta1.DynamoGraphDeployment, previous *v1beta1.L2Stat
 	}
 
 	// A declaration after an in-place withdrawal rises above the floor, to now.
-	withdrawn := !current.Declared && (current.Exists || (previous != nil && previous.WithdrawnSince != nil))
+	withdrawn := !current.Declared && (current.Exists || (previous != nil && previous.WithdrawnAt != nil))
 	if withdrawn {
 		above := floor
 		if floor < maxGeneration {
@@ -312,9 +312,13 @@ func ResolveDeclaration(
 		Weight:       spec.Weight,
 		Generation:   generation,
 	}
+	reason := v1beta1.DGDL2ReasonAccepted
+	if len(dropped) > 0 {
+		reason = v1beta1.DGDL2ReasonFeaturesDropped
+	}
 	return Resolution{
 		Declaration: declaration,
-		Reason:      v1beta1.DGDL2ReasonAccepted,
+		Reason:      reason,
 		Message:     acceptedMessage(PoolID(dgd, platform), declaration, dropped),
 		Dropped:     dropped,
 	}

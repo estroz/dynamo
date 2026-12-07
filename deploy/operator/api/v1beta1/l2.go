@@ -127,16 +127,18 @@ type L2Status struct {
 	// +optional
 	Generation int64 `json:"generation,omitempty"`
 
-	// withdrawnSince is when the operator started removing the pool's
+	// withdrawnAt is when the operator started removing the pool's
 	// declaration while the DGD stayed (spec.l2 removed, or the declaration
 	// refused). It starts the withdrawal bound, and stands while the removal
 	// keeps failing; a value from before declaredAt belongs to an earlier
 	// withdrawal and is restarted. Absent while the pool is declared.
 	// +optional
-	WithdrawnSince *metav1.Time `json:"withdrawnSince,omitempty"`
+	WithdrawnAt *metav1.Time `json:"withdrawnAt,omitempty"`
 
-	// declaredAt is when the operator last wrote a declaring pool.json: the
-	// pool's first declaration, or its re-declaration after a withdrawal.
+	// declaredAt is when the pool's current generation was declared: its first
+	// declaration, or its declaration again after a withdrawal. A tuning change
+	// (models, features, weight) does not move it. The DeclarationNotApplied
+	// grace counts from it.
 	// +optional
 	DeclaredAt *metav1.Time `json:"declaredAt,omitempty"`
 }
@@ -160,8 +162,12 @@ const (
 
 // Reasons of the L2 status conditions.
 const (
-	// DGDL2ReasonAccepted: the declaration is valid and rendered.
+	// DGDL2ReasonAccepted: the declaration is valid and rendered, and announces every requested feature.
 	DGDL2ReasonAccepted = "Accepted"
+	// DGDL2ReasonFeaturesDropped (L2Accepted, True): the declaration is rendered, but a requested feature
+	// is not supported by the Dynamo frontend, not allowed by the platform or not a known feature; the
+	// message names each one (the Pylon Operator's reason).
+	DGDL2ReasonFeaturesDropped = "FeaturesDropped"
 	// DGDL2ReasonNotConfigured: the operator has no L2 discovery seed configured.
 	DGDL2ReasonNotConfigured = "NotConfigured"
 	// DGDL2ReasonNoRoutingKey: the namespace has no `l2.nvidia.com/routing-key` label.
@@ -203,6 +209,6 @@ const (
 	// kubelet refreshes a mounted ConfigMap within about a minute), so their membership says nothing
 	// about it.
 	DGDL2ReasonPending = "Pending"
-	// DGDL2ReasonPartialCoverage: no frontend replica is a member of every Stargate replica.
-	DGDL2ReasonPartialCoverage = "PartialCoverage"
+	// DGDL2ReasonPartial: no frontend replica is a member of every Stargate replica.
+	DGDL2ReasonPartial = "Partial"
 )

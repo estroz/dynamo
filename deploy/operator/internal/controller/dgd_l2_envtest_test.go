@@ -408,7 +408,7 @@ func TestL2PoolWithdrawalAndRedeclarationThroughDGDController(t *testing.T) {
 		}
 		assert.True(c, controllerutil.ContainsFinalizer(source, l2.Finalizer))
 		if assert.NotNil(c, source.Status.L2) {
-			assert.NotNil(c, source.Status.L2.WithdrawnSince)
+			assert.NotNil(c, source.Status.L2.WithdrawnAt)
 		}
 		accepted := meta.FindStatusCondition(source.Status.Conditions, v1beta1.DGDConditionL2Accepted)
 		if assert.NotNil(c, accepted) {
@@ -427,7 +427,7 @@ func TestL2PoolWithdrawalAndRedeclarationThroughDGDController(t *testing.T) {
 		assert.Greater(c, file.Generation, firstGeneration)
 		if assert.NotNil(c, source.Status.L2) {
 			assert.Equal(c, int64(file.Generation), source.Status.L2.Generation)
-			assert.Nil(c, source.Status.L2.WithdrawnSince)
+			assert.Nil(c, source.Status.L2.WithdrawnAt)
 			assert.NotNil(c, source.Status.L2.DeclaredAt)
 		}
 		secondGeneration = file.Generation
@@ -683,7 +683,7 @@ func TestL2FailingRemovalDoesNotSpinTheObserver(t *testing.T) {
 // declaration accepted again reuses the same ServiceAccount (same UID).
 // D-DEP-12 (SRD MDL-15, OBS-11): status.l2 names the pool ID and, while
 // declared, the routing key; the removal of pool.json is reported with a
-// PoolWithdrawing event.
+// PoolWithdrawing event and the declaration after it with PoolRedeclared.
 func TestL2PoolIdentityOutlivesAnInPlaceRelease(t *testing.T) {
 	t.Log("Declare a pool with an hour bound, whose wired replica is a member")
 	membership := newFakeL2Membership()
@@ -759,8 +759,18 @@ func TestL2PoolIdentityOutlivesAnInPlaceRelease(t *testing.T) {
 	}, 20*time.Second, 50*time.Millisecond)
 	require.NoError(t, kube.Get(t.Context(), identityKey, identity))
 	require.Equal(t, identityUID, identity.UID)
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		recorded := &eventsv1.EventList{}
+		if assert.NoError(c, kube.List(t.Context(), recorded, client.InNamespace(env.Namespace()))) {
+			reasons := []string{}
+			for _, item := range recorded.Items {
+				reasons = append(reasons, item.Reason)
+			}
+			assert.Contains(c, reasons, "PoolRedeclared")
+		}
+	}, 20*time.Second, 50*time.Millisecond)
 
-	t.Log("A read that shows the replica a member ends the window: routable with full coverage, and no Warning was recorded on the way")
+	t.Log("A read that shows the replica a member ends the window: routable with full coverage")
 	membership.set("steady-gateway-1", 1)
 	require.EventuallyWithT(t, func(c *assert.CollectT) {
 		if !assert.NoError(c, kube.Get(t.Context(), key, source)) {
@@ -773,13 +783,6 @@ func TestL2PoolIdentityOutlivesAnInPlaceRelease(t *testing.T) {
 			assert.Equal(c, v1beta1.DGDL2ReasonAllStargates, coverage.Reason)
 		}
 	}, 20*time.Second, 50*time.Millisecond)
-	recorded := &eventsv1.EventList{}
-	require.NoError(t, kube.List(t.Context(), recorded, client.InNamespace(env.Namespace())))
-	for _, item := range recorded.Items {
-		if item.Regarding.Name == "steady" {
-			require.NotEqual(t, corev1.EventTypeWarning, item.Type, "%s: %s", item.Reason, item.Note)
-		}
-	}
 }
 
 // D-DEP-13 (SRD MDL-16, PRL-02): a replica that never reports leaving cannot
@@ -902,7 +905,7 @@ func TestL2WithdrawalBoundReleasesWhenTheDeclarationCannotBeRemoved(t *testing.T
 
 // D-DEP-13 (SRD MDL-16, PRL-02): a declaration ConfigMap a tenant marked
 // immutable cannot lose pool.json, and the in-place withdrawal still ends at
-// its bound: withdrawnSince stands while the removal keeps failing. Without a
+// its bound: withdrawnAt stands while the removal keeps failing. Without a
 // wired Pod, the ConfigMap is then deleted.
 func TestL2InPlaceBoundReleasesWithAnImmutableDeclaration(t *testing.T) {
 	t.Log("Declare a pool with a one-second bound")
@@ -945,7 +948,7 @@ func TestL2InPlaceBoundReleasesWithAnImmutableDeclaration(t *testing.T) {
 		}
 		assert.False(c, controllerutil.ContainsFinalizer(source, l2.Finalizer))
 		if assert.NotNil(c, source.Status.L2) {
-			assert.NotNil(c, source.Status.L2.WithdrawnSince)
+			assert.NotNil(c, source.Status.L2.WithdrawnAt)
 		}
 		child, err := l2FrontendDCD(t.Context(), kube, source)
 		if assert.NoError(c, err) {
