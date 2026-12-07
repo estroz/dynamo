@@ -51,6 +51,7 @@ func TestProjectConsumerContract(t *testing.T) {
 				Image:   "large-image",
 				Command: []string{"python"},
 				Args:    []string{"-m", "dynamo"},
+				Ports:   []corev1.ContainerPort{{Name: "http", ContainerPort: 8000, Protocol: corev1.ProtocolTCP, HostPort: 18000}},
 				Env:     []corev1.EnvVar{{Name: "LARGE", Value: "discard-me"}},
 				Resources: corev1.ResourceRequirements{
 					Limits: corev1.ResourceList{corev1.ResourceMemory: resourceQuantity("1Gi")},
@@ -164,7 +165,12 @@ func TestProjectConsumerContract(t *testing.T) {
 	})
 	t.Run("model retains Ready identity command and arguments", func(t *testing.T) {
 		require.Len(t, got.Spec.Containers, 1)
-		assert.Equal(t, corev1.Container{Name: "main", Command: []string{"python"}, Args: []string{"-m", "dynamo"}}, got.Spec.Containers[0])
+		assert.Equal(t, corev1.Container{Name: "main", Command: []string{"python"}, Args: []string{"-m", "dynamo"},
+			Ports: []corev1.ContainerPort{{Name: "http", ContainerPort: 8000}}}, got.Spec.Containers[0])
+	})
+	t.Run("L2 membership retains the Pod IP and named container ports", func(t *testing.T) {
+		assert.Equal(t, "10.0.0.1", got.Status.PodIP)
+		assert.Equal(t, []corev1.ContainerPort{{Name: "http", ContainerPort: 8000}}, got.Spec.Containers[0].Ports)
 	})
 	t.Run("snapshot retains restore state", func(t *testing.T) {
 		assert.Empty(t, got.Spec.SchedulerName)
@@ -215,7 +221,6 @@ func TestProjectConsumerContract(t *testing.T) {
 		assert.Empty(t, got.Spec.Containers[0].Image)
 		assert.Empty(t, got.Spec.Containers[0].Env)
 		assert.Empty(t, got.Spec.Containers[0].Resources)
-		assert.Empty(t, got.Status.PodIP)
 		assert.Empty(t, got.Status.ContainerStatuses[0].Image)
 		assert.Zero(t, got.Status.ContainerStatuses[1].State.Terminated.Signal)
 		assert.Empty(t, got.Status.ContainerStatuses[1].State.Terminated.ContainerID)

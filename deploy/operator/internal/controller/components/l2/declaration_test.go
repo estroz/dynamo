@@ -1,0 +1,179 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+package l2
+
+import (
+	"testing"
+	"time"
+
+	configv1alpha1 "github.com/ai-dynamo/dynamo/deploy/operator/api/config/v1alpha1"
+	"github.com/ai-dynamo/dynamo/deploy/operator/api/v1beta1"
+	"github.com/stretchr/testify/require"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+)
+
+// poolGraph is the test DSL for a graph with one frontend and one worker that
+// declares spec.l2; change edits it before use.
+func poolGraph(change func(*v1beta1.DynamoGraphDeployment)) *v1beta1.DynamoGraphDeployment {
+	dgd := &v1beta1.DynamoGraphDeployment{
+		Name:              "llama",
+		Namespace:         "team-a",
+		CreationTimestamp: metav1.NewTime(time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)),
+		Spec: v1beta1.DynamoGraphDeploymentSpec{
+			Components: []v1beta1.DynamoComponentDeploymentSharedSpec{
+				{ComponentName: "frontend", ComponentType: v1beta1.ComponentTypeFrontend},
+				{ComponentName: "worker", ComponentType: v1beta1.ComponentTypeWorker},
+			},
+			L2: &v1beta1.L2Spec{},
+		},
+	}
+	if change != nil {
+		change(dgd)
+	}
+	return dgd
+}
+
+// D-DEP-03 (SRD MDL-01), D-DEP-08 (SRD MDL-11, MDL-12), D-DEP-16 (SRD BKD-05,
+// BKD-07), D-PRL-02 (SRD PRL-02, DSC-07): resolution of spec.l2 into the
+// declaration or a refusal.
+func TestResolveDeclaration(t *testing.T) {
+	const creationMillis uint64 = 1796119200000
+	labels := map[string]string{RoutingKeyLabel: "function-42"}
+	served := []string{"Qwen/Qwen3-0.6B"}
+	platform := &configv1alpha1.L2Configuration{Seed: "stargate:4433", TLS: configv1alpha1.L2TLSConfiguration{Insecure: true}, ClusterID: "k3d-a",
+		AllowedFeatures: []string{string(v1beta1.L2FeatureKVAwareSelection), string(v1beta1.L2FeatureStatefulResponses)}}
+	for _, test := range []struct {
+		name        string
+		dgd         *v1beta1.DynamoGraphDeployment
+		labels      map[string]string
+		served      []string
+		platform    *configv1alpha1.L2Configuration
+		want        *PoolDeclaration
+		wantReason  string
+		wantMessage string
+		wantDropped []DroppedFeature
+	}{
+		{
+			name: "defaults declare the served model with the namespace key and the creation-time generation",
+			dgd:  poolGraph(nil), labels: labels, served: served, platform: platform,
+			want:        &PoolDeclaration{BackendKind: "dynamo", RoutingKey: "function-42", Models: []DeclaredModel{{Name: "Qwen/Qwen3-0.6B"}}, DesiredState: "active", Generation: creationMillis},
+			wantReason:  v1beta1.DGDL2ReasonAccepted,
+			wantMessage: `pool k3d-a/team-a/llama-l2 declared with routing key "function-42", models [Qwen/Qwen3-0.6B], features []`,
+		},
+		{
+			name: "owner models, weight and features: supported x allowed x requested",
+			dgd: poolGraph(func(dgd *v1beta1.DynamoGraphDeployment) {
+				dgd.Spec.L2 = &v1beta1.L2Spec{Models: []string{"b", "a"}, Weight: new(int32(40)), Features: []v1beta1.L2Feature{
+					v1beta1.L2FeatureStatefulResponses, v1beta1.L2FeatureTokenInput, v1beta1.L2FeatureKVAwareSelection,
+				}}
+			}),
+			labels: labels, served: served, platform: platform,
+			want: &PoolDeclaration{BackendKind: "dynamo", Features: []string{"kv_aware_selection"}, RoutingKey: "function-42",
+				Models: []DeclaredModel{{Name: "b"}, {Name: "a"}}, DesiredState: "active", Weight: new(int32(40)), Generation: creationMillis},
+			wantReason: v1beta1.DGDL2ReasonAccepted,
+			wantMessage: `pool k3d-a/team-a/llama-l2 declared with routing key "function-42", models [b, a], features [kv_aware_selection]; ` +
+				`dropped requested features: token_input (not allowed by the platform), stateful_responses (not supported by the dynamo backend)`,
+			wantDropped: []DroppedFeature{
+				{Feature: v1beta1.L2FeatureTokenInput, Reason: droppedNotAllowed},
+				{Feature: v1beta1.L2FeatureStatefulResponses, Reason: droppedNotSupported},
+			},
+		},
+		{
+			name: "served models are deduplicated and a pool ID without cluster omits it",
+			dgd:  poolGraph(nil), labels: labels, served: []string{"m", "m"}, platform: &configv1alpha1.L2Configuration{DiscoverySeed: "https://seed"},
+			want:        &PoolDeclaration{BackendKind: "dynamo", RoutingKey: "function-42", Models: []DeclaredModel{{Name: "m"}}, DesiredState: "active", Generation: creationMillis},
+			wantReason:  v1beta1.DGDL2ReasonAccepted,
+			wantMessage: `pool team-a/llama-l2 declared with routing key "function-42", models [m], features []`,
+		},
+		{
+			name: "no seed configured", dgd: poolGraph(nil), labels: labels, served: served, platform: &configv1alpha1.L2Configuration{},
+			wantReason: v1beta1.DGDL2ReasonNotConfigured, wantMessage: "L2 is not configured on this cluster: the operator has no l2.discoverySeed or l2.seed",
+		},
+		{
+			name: "missing routing key label renders no pool", dgd: poolGraph(nil), served: served, platform: platform,
+			wantReason: v1beta1.DGDL2ReasonNoRoutingKey, wantMessage: `namespace "team-a" has no l2.nvidia.com/routing-key label; no pool is declared`,
+		},
+		{
+			name: "blank routing key label renders no pool", dgd: poolGraph(nil), labels: map[string]string{RoutingKeyLabel: " "}, served: served, platform: platform,
+			wantReason: v1beta1.DGDL2ReasonNoRoutingKey, wantMessage: `namespace "team-a" has no l2.nvidia.com/routing-key label; no pool is declared`,
+		},
+		{
+			name: "two frontends", labels: labels, served: served, platform: platform,
+			dgd: poolGraph(func(dgd *v1beta1.DynamoGraphDeployment) {
+				dgd.Spec.Components = append(dgd.Spec.Components, v1beta1.DynamoComponentDeploymentSharedSpec{ComponentName: "frontend-b", ComponentType: v1beta1.ComponentTypeFrontend})
+			}),
+			wantReason: v1beta1.DGDL2ReasonInvalid, wantMessage: "spec.l2 requires exactly one frontend component, found 2",
+		},
+		{
+			name: "no models anywhere", dgd: poolGraph(nil), labels: labels, platform: platform,
+			wantReason:  v1beta1.DGDL2ReasonNoModels,
+			wantMessage: "spec.l2.models is empty and no worker names a served model (--served-model-name, --model-name, --model, --model-path or modelRef.name)",
+		},
+		{
+			name: "blank model name", labels: labels, served: served, platform: platform,
+			dgd:        poolGraph(func(dgd *v1beta1.DynamoGraphDeployment) { dgd.Spec.L2.Models = []string{" "} }),
+			wantReason: v1beta1.DGDL2ReasonInvalid, wantMessage: "model names must not be blank",
+		},
+		{
+			name: "no creation time to stamp", labels: labels, served: served, platform: platform,
+			dgd:        poolGraph(func(dgd *v1beta1.DynamoGraphDeployment) { dgd.CreationTimestamp = metav1.Time{} }),
+			wantReason: v1beta1.DGDL2ReasonInvalid, wantMessage: "the DynamoGraphDeployment has no creation time to stamp as the declaration generation",
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Log("Resolve the declaration without touching the input DGD")
+			original := test.dgd.DeepCopy()
+			resolution := ResolveDeclaration(test.dgd, test.labels, test.served, test.platform)
+			require.Equal(t, original, test.dgd)
+
+			t.Log("Compare the declaration, the L2Accepted reason and message, and the dropped features")
+			require.Equal(t, test.want, resolution.Declaration)
+			require.Equal(t, test.wantReason, resolution.Reason)
+			require.Equal(t, test.wantMessage, resolution.Message)
+			require.Equal(t, test.wantDropped, resolution.Dropped)
+		})
+	}
+}
+
+// D-PRL-02 (SRD PRL-02, DSC-07): the generation is the creation time in Unix
+// milliseconds, so a recreated DGD (a later creation time) always stamps a
+// higher generation, whatever its metadata.generation.
+func TestGenerationRisesAcrossRecreation(t *testing.T) {
+	t.Log("Stamp the original and a recreated DGD of the same name")
+	original := poolGraph(func(dgd *v1beta1.DynamoGraphDeployment) { dgd.Generation = 9 })
+	recreated := poolGraph(func(dgd *v1beta1.DynamoGraphDeployment) {
+		dgd.Generation = 1
+		dgd.CreationTimestamp = metav1.NewTime(original.CreationTimestamp.Add(time.Second))
+	})
+	first, ok := Generation(original)
+	require.True(t, ok)
+	second, ok := Generation(recreated)
+	require.True(t, ok)
+
+	t.Log("The stamp is the creation time in milliseconds and rises across the recreate")
+	require.Equal(t, uint64(original.CreationTimestamp.UnixMilli()), first)
+	require.Greater(t, second, first)
+	require.EqualValues(t, 1000, second-first)
+}
+
+// D-DEP-11 (SRD MDL-14): the file encoding is pool-link's format and stable.
+func TestRenderDeclarationFileGolden(t *testing.T) {
+	t.Log("Encode a declaration with every field the operator writes")
+	file, err := RenderDeclarationFile(&PoolDeclaration{
+		BackendKind: "dynamo", Features: []string{"kv_aware_selection", "token_input"}, RoutingKey: "function-42",
+		Models: []DeclaredModel{{Name: "Qwen/Qwen3-0.6B"}}, DesiredState: "active", Weight: new(int32(0)), Generation: 1796119200000,
+	})
+	require.NoError(t, err)
+
+	t.Log("Compare the exact bytes: field names are pool-link's and an explicit zero weight is kept")
+	require.Equal(t,
+		`{"backend_kind":"dynamo","features":["kv_aware_selection","token_input"],"routing_key":"function-42",`+
+			`"models":[{"name":"Qwen/Qwen3-0.6B"}],"desired_state":"active","weight":0,"generation":1796119200000}`,
+		file)
+
+	t.Log("Omitted optional fields are left out")
+	file, err = RenderDeclarationFile(&PoolDeclaration{BackendKind: "dynamo", RoutingKey: "k", Models: []DeclaredModel{{Name: "m"}}, DesiredState: "active", Generation: 1000})
+	require.NoError(t, err)
+	require.Equal(t, `{"backend_kind":"dynamo","routing_key":"k","models":[{"name":"m"}],"desired_state":"active","generation":1000}`, file)
+}

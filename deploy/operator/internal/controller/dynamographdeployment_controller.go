@@ -37,6 +37,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/log"
@@ -49,6 +50,7 @@ import (
 	nvidiacomv1beta1 "github.com/ai-dynamo/dynamo/deploy/operator/api/v1beta1"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/checkpoint"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/consts"
+	"github.com/ai-dynamo/dynamo/deploy/operator/internal/controller/components/l2"
 	commoncontroller "github.com/ai-dynamo/dynamo/deploy/operator/internal/controller_common"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/dynamo"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/dynamo/epp"
@@ -77,6 +79,10 @@ type DynamoGraphDeploymentReconciler struct {
 	Recorder              events.EventRecorder
 	DockerSecretRetriever DockerSecretRetriever
 	SSHKeyManager         *secret.SSHKeyManager
+	// L2Membership reads a frontend Pod's L2 membership for the L2 status
+	// conditions and the withdrawal wait (D-DEP-12, D-DEP-13). Production
+	// setup supplies l2.ScrapeFrontendMembership.
+	L2Membership l2.MembershipScraper
 }
 
 // +kubebuilder:rbac:groups=nvidia.com,resources=dynamographdeployments,verbs=get;list;watch;create;update;patch;delete
@@ -99,9 +105,11 @@ type DynamoGraphDeploymentReconciler struct {
 // +kubebuilder:rbac:groups=resource.k8s.io,resources=deviceclasses,verbs=get;list;watch
 // +kubebuilder:rbac:groups=core,resources=pods,verbs=get;list;watch
 // +kubebuilder:rbac:groups=core,resources=persistentvolumeclaims,verbs=get;list;watch;create;delete
-// +kubebuilder:rbac:groups=core,resources=serviceaccounts,verbs=get;list;watch;create;update
+// +kubebuilder:rbac:groups=core,resources=serviceaccounts,verbs=get;list;watch;create;update;delete
+// +kubebuilder:rbac:groups=core,resources=configmaps,verbs=get;list;watch;create;update;delete
+// +kubebuilder:rbac:groups=core,resources=namespaces,verbs=get;list;watch
 // +kubebuilder:rbac:groups=rbac.authorization.k8s.io,resources=roles,verbs=get;list;watch;create;update
-// +kubebuilder:rbac:groups=rbac.authorization.k8s.io,resources=rolebindings,verbs=get;list;watch;create;update
+// +kubebuilder:rbac:groups=rbac.authorization.k8s.io,resources=rolebindings,verbs=get;list;watch;create;update;delete
 // +kubebuilder:rbac:groups=apps,resources=daemonsets,verbs=get;list;watch
 
 // Reconcile is part of the main kubernetes reconciliation loop which aims to
@@ -123,6 +131,18 @@ func (r *DynamoGraphDeploymentReconciler) Reconcile(ctx context.Context, req ctr
 
 	// Finalize deleting resources before validating their now-immutable live configuration.
 	if !dynamoDeployment.GetDeletionTimestamp().IsZero() {
+		// D-DEP-13 (SRD MDL-16, PRL-02): withdraw the L2 pool before the DGD may go.
+		if controllerutil.ContainsFinalizer(dynamoDeployment, l2.Finalizer) {
+			pool, poolErr := r.newL2Reconciler().Reconcile(ctx, dynamoDeployment)
+			if poolErr != nil {
+				return ctrl.Result{}, fmt.Errorf("withdraw the L2 pool: %w", poolErr)
+			}
+			if controllerutil.ContainsFinalizer(dynamoDeployment, l2.Finalizer) {
+				programResult := newWorkloadProgramResult(dynamoDeployment)
+				programResult.applyL2Status(pool)
+				return programResult.Result, r.persistWorkloadProgramResult(ctx, dynamoDeployment, programResult)
+			}
+		}
 		_, err = commoncontroller.HandleFinalizer(ctx, dynamoDeployment, r.Client, r)
 		if errors.Is(err, errAutomaticSnapshotCleanupPending) {
 			return ctrl.Result{Requeue: true}, nil
@@ -250,6 +270,12 @@ func (r *DynamoGraphDeploymentReconciler) persistWorkloadProgramResult(
 	return nil
 }
 
+// newL2Reconciler builds the L2 pool reconciler shared by the workload
+// programs and the deletion path.
+func (r *DynamoGraphDeploymentReconciler) newL2Reconciler() *dgdL2Reconciler {
+	return newDGDL2Reconciler(r.Client, r.Recorder, r.Config, r.L2Membership)
+}
+
 func (r *DynamoGraphDeploymentReconciler) FinalizeResource(ctx context.Context, dynamoDeployment *nvidiacomv1beta1.DynamoGraphDeployment) error {
 	syncer := newDGDResourceSyncer(r.Client, r.Recorder)
 	return newDGDCheckpointsReconciler(
@@ -345,7 +371,20 @@ func (r *DynamoGraphDeploymentReconciler) controllerBuilder(mgr ctrl.Manager) (*
 			UpdateFunc:  func(de event.UpdateEvent) bool { return true },
 			GenericFunc: func(ge event.GenericEvent) bool { return true },
 		})).
+		// D-DEP-14 (SRD MDL-17): restore the L2 pool's own objects after an edit or deletion.
+		Owns(&corev1.ConfigMap{}, builder.WithPredicates(l2PoolObjectPredicate())).
+		Owns(&corev1.ServiceAccount{}, builder.WithPredicates(l2PoolObjectPredicate())).
 		WithEventFilter(deploymentEventFilter(r.Config, r.RuntimeConfig))
+
+	// D-DEP-08 (SRD MDL-12): where L2 is configured, a namespace's routing key
+	// declares or withdraws its pools.
+	if r.Config.L2.Enabled() {
+		ctrlBuilder = ctrlBuilder.Watches(
+			&corev1.Namespace{},
+			handler.EnqueueRequestsFromMapFunc(r.mapNamespaceToL2DGDRequests),
+			builder.WithPredicates(l2RoutingKeyChangedPredicate()),
+		)
+	}
 
 	// Restore owned pools after deletion or spec drift without requiring GAIE on every cluster.
 	_, poolMappingErr := mgr.GetRESTMapper().RESTMapping(epp.InferencePoolGVK.GroupKind(), epp.InferencePoolGVK.Version)

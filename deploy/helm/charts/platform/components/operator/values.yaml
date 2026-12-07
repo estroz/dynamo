@@ -55,6 +55,31 @@ lpx:
   # -- Configure the LPU model registry used by the LPX integration.
   modelRegistryURL: ""
 
+# L2 (NVIDIA's routing layer) platform settings for DynamoGraphDeployments that set spec.l2
+# (SDD 5, D-DEP-10). L2 is available to graphs only when discoverySeed or seed is set.
+l2:
+  # -- `https://host[:port]` URL of the L2 environment's Stargate replica list (DYN_L2_DISCOVERY_SEED). Mutually exclusive with seed.
+  discoverySeed: ""
+  # -- `host:port` of a single Stargate replica, dialed without the replica list (DYN_L2_SEED); for tests and single-replica setups.
+  seed: ""
+  tls:
+    # -- PEM bundle of the L2 private CA that signs Stargate's certificates. Load it from a file with helm's set-file option. Required unless insecure.
+    caBundle: ""
+    # -- TLS server name of the seed replica; valid only with seed.
+    serverName: ""
+    # -- DEVELOPMENT ONLY: skip verification of Stargate's certificate. Mutually exclusive with caBundle.
+    insecure: false
+  # -- Cluster ID shown in the pool ID the operator reports in DGD status; should match this cluster's L2 issuer registry entry.
+  clusterID: ""
+  # -- Default per-replica prefill capacity in input tokens per second (DYN_L2_INPUT_TPS_CAPACITY); empty leaves it unset.
+  defaultInputTPSCapacity: ""
+  # -- L2 optimization features pools on this cluster may declare (pool-link names, e.g. kv_aware_selection, token_input).
+  allowedFeatures: []
+  # -- Longest wait for a removed pool's frontends to leave L2 before its finalizer is released.
+  withdrawalTimeout: "2m"
+  # -- How often the operator re-reads L2 frontends' membership metrics.
+  statusInterval: "15s"
+
 # Environment variables to pass to operator Deployment.
 env: []
 

@@ -13,6 +13,7 @@ import (
 	commonController "github.com/ai-dynamo/dynamo/deploy/operator/internal/controller_common"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/dra"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/dynamo"
+	corev1 "k8s.io/api/core/v1"
 	resourcev1 "k8s.io/api/resource/v1"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -30,6 +31,10 @@ func deploymentEventFilter(
 	return predicate.NewPredicateFuncs(func(obj client.Object) bool {
 		if _, ok := obj.(*resourcev1.DeviceClass); ok {
 			return true
+		}
+		// A namespace event acts for the DGDs inside it.
+		if namespace, ok := obj.(*corev1.Namespace); ok {
+			return commonController.NamespaceAllowed(config, runtimeConfig, obj, namespace.Name)
 		}
 		return commonController.NamespaceAllowed(config, runtimeConfig, obj, obj.GetNamespace())
 	})

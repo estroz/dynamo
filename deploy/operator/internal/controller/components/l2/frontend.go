@@ -1,0 +1,232 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+package l2
+
+import (
+	"fmt"
+	"path"
+	"strconv"
+
+	"github.com/ai-dynamo/dynamo/deploy/operator/api/v1beta1"
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/utils/ptr"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+)
+
+// Finalizer is held on a DGD while its frontend carries L2 wiring. It is the
+// durable marker of D-DEP-13: the operator adds it once the pool is declared
+// and releases it only after the pool is withdrawn (or the bound expires), and
+// every workload provider renders the wiring exactly while it is present.
+const Finalizer = "l2.nvidia.com/pool"
+
+// Environment variables the frontend reads (lib/frontend/llm/src/l2/config.rs,
+// components/src/dynamo/frontend/frontend_args.py). DYN_L2_DISCOVERY_SEED is
+// the environment's replica list; DYN_L2_SEED is a single replica, for tests
+// and single-replica setups. Exactly one is set.
+const (
+	EnvDiscoverySeed    = "DYN_L2_DISCOVERY_SEED"
+	EnvSeed             = "DYN_L2_SEED"
+	EnvPoolConfig       = "DYN_L2_POOL_CONFIG"
+	EnvTokenFile        = "DYN_L2_TOKEN_FILE"
+	EnvReplicaID        = "DYN_L2_REPLICA_ID"
+	EnvTLSCAPath        = "DYN_L2_TLS_CA_PATH"
+	EnvTLSServerName    = "DYN_L2_TLS_SERVER_NAME"
+	EnvTLSInsecure      = "DYN_L2_TLS_INSECURE"
+	EnvInputTPSCapacity = "DYN_L2_INPUT_TPS_CAPACITY"
+
+	// EnvPrefix is the prefix of every operator-owned L2 variable; admission
+	// refuses owner variables with it on an L2 frontend.
+	EnvPrefix = "DYN_L2_"
+	// ArgPrefix is the prefix of every frontend L2 flag; admission refuses
+	// owner arguments with it on an L2 frontend.
+	ArgPrefix = "--l2-"
+
+	// Session affinity settings of the frontend's router
+	// (components/src/dynamo/common/configuration/groups/router_args.py).
+	envSessionAffinityMode = "DYN_ROUTER_SESSION_AFFINITY_MODE"
+	envSessionAffinityTTL  = "DYN_ROUTER_SESSION_AFFINITY_TTL_SECS"
+	sessionAffinitySoft    = "soft"
+	// DefaultSessionAffinityTTLSeconds is the session affinity idle TTL when
+	// spec.l2 sets none (D-PXY-08, Proposed 900 s).
+	DefaultSessionAffinityTTLSeconds int32 = 900
+)
+
+// Volumes and paths of the wiring.
+const (
+	declarationVolumeName = "dynamo-l2-pool"
+	declarationMountPath  = "/etc/dynamo/l2/pool"
+	platformVolumeName    = "dynamo-l2-platform"
+	platformMountPath     = "/etc/dynamo/l2/platform"
+	tokenVolumeName       = "dynamo-l2-token"
+	tokenMountPath        = "/var/run/secrets/l2.nvidia.com/serviceaccount"
+	tokenFileName         = "token"
+
+	// TokenAudience is the audience of the pool token Stargate verifies (D-SEC-03).
+	TokenAudience = "stargate"
+	// TokenExpirationSeconds is the pool token's lifetime; the kubelet
+	// refreshes it at 80 percent and the frontend re-reads it per handshake.
+	TokenExpirationSeconds int64 = 3600
+
+	// CAFileKey is the platform ConfigMap key and file name of the CA bundle.
+	CAFileKey = "ca.crt"
+)
+
+// ServiceAccountName is the pool identity `<dgd>-l2` (D-SEC-05): one per DGD,
+// stable across Pod restarts.
+func ServiceAccountName(dgdName string) string {
+	return dgdName + "-l2"
+}
+
+// DeclarationConfigMapName is the declaration ConfigMap `<dgd>-l2`.
+func DeclarationConfigMapName(dgdName string) string {
+	return dgdName + "-l2"
+}
+
+// PlatformConfigMapName is the platform settings ConfigMap `<dgd>-l2-platform`.
+func PlatformConfigMapName(dgdName string) string {
+	return dgdName + "-l2-platform"
+}
+
+// FrontendWiring is the L2 wiring of a DGD's frontend: the pool proxy role
+// (D-DEP-10). It depends only on the DGD, so every workload provider renders it
+// from the DGD alone, as Retune.
+type FrontendWiring struct {
+	// DGDName names the operator-owned objects the wiring references.
+	DGDName string
+	// SessionAffinityEnabled turns Dynamo session affinity on, in soft mode.
+	SessionAffinityEnabled bool
+	// SessionAffinityTTLSeconds is the affinity idle TTL.
+	SessionAffinityTTLSeconds int32
+}
+
+// D-DEP-10 (SRD MDL-01, MDL-13, PSA-08), D-DEP-13 (SRD MDL-16): the frontend is
+// wired while the L2 finalizer is held, not merely while spec.l2 is set, so a
+// pool whose spec.l2 was removed keeps its proxy until it has withdrawn.
+//
+// ResolveFrontendWiring returns the frontend wiring of dgd, or nil when its
+// frontend carries none: dgd does not hold the L2 finalizer. While spec.l2 is
+// absent (the pool is withdrawing) session affinity takes its defaults. dgd
+// must not be nil; it is not mutated.
+func ResolveFrontendWiring(dgd *v1beta1.DynamoGraphDeployment) *FrontendWiring {
+	if !controllerutil.ContainsFinalizer(dgd, Finalizer) {
+		return nil
+	}
+	wiring := &FrontendWiring{
+		DGDName:                   dgd.Name,
+		SessionAffinityEnabled:    true,
+		SessionAffinityTTLSeconds: DefaultSessionAffinityTTLSeconds,
+	}
+	if dgd.Spec.L2 != nil && dgd.Spec.L2.SessionAffinity != nil {
+		affinity := dgd.Spec.L2.SessionAffinity
+		wiring.SessionAffinityEnabled = ptr.Deref(affinity.Enabled, true)
+		wiring.SessionAffinityTTLSeconds = ptr.Deref(affinity.TTLSeconds, DefaultSessionAffinityTTLSeconds)
+	}
+	return wiring
+}
+
+// Apply wires an existing frontend Pod and its main container as the pool's
+// proxy: the pool ServiceAccount, the token, declaration and platform volumes,
+// and the operator-owned environment placed first. Owner entries with an
+// operator-owned name are dropped (admission refuses them; this covers stored
+// objects). component names the frontend in errors. It does not create
+// templates or containers. All pointers must be non-nil; only pod and main are
+// modified, and main must belong to pod.
+func (w *FrontendWiring) Apply(component *v1beta1.DynamoComponentDeploymentSharedSpec, pod *corev1.PodSpec, main *corev1.Container) error {
+	// D-DEP-11 (SRD MDL-14): directories without subPath, so the kubelet refreshes them.
+	volumes := []corev1.Volume{
+		{Name: declarationVolumeName, ConfigMap: &corev1.ConfigMapVolumeSource{
+			Name:     DeclarationConfigMapName(w.DGDName),
+			Optional: new(true),
+		}},
+		{Name: platformVolumeName, ConfigMap: &corev1.ConfigMapVolumeSource{
+			Name:     PlatformConfigMapName(w.DGDName),
+			Items:    []corev1.KeyToPath{{Key: CAFileKey, Path: CAFileKey}},
+			Optional: new(true),
+		}},
+		// D-SEC-03 (SRD PSA-02, PSA-06): a short-lived projected token for Stargate only.
+		{Name: tokenVolumeName, Projected: &corev1.ProjectedVolumeSource{
+			Sources: []corev1.VolumeProjection{{ServiceAccountToken: &corev1.ServiceAccountTokenProjection{
+				Audience:          TokenAudience,
+				ExpirationSeconds: new(TokenExpirationSeconds),
+				Path:              tokenFileName,
+			}}},
+		}},
+	}
+	mounts := []corev1.VolumeMount{
+		{Name: declarationVolumeName, MountPath: declarationMountPath, ReadOnly: true},
+		{Name: platformVolumeName, MountPath: platformMountPath, ReadOnly: true},
+		{Name: tokenVolumeName, MountPath: tokenMountPath, ReadOnly: true},
+	}
+
+	// Never replace or relocate an authored volume that collides with the wiring.
+	for _, volume := range volumes {
+		for _, existing := range pod.Volumes {
+			if existing.Name == volume.Name {
+				return fmt.Errorf("component %q: volume %q is reserved for the L2 pool proxy", component.ComponentName, volume.Name)
+			}
+		}
+	}
+	for _, mount := range mounts {
+		for _, existing := range main.VolumeMounts {
+			if existing.Name == mount.Name || path.Clean(existing.MountPath) == mount.MountPath {
+				return fmt.Errorf("component %q: volumeMount %q at %q collides with the L2 pool proxy mount %q", component.ComponentName, existing.Name, existing.MountPath, mount.MountPath)
+			}
+		}
+	}
+	pod.Volumes = append(pod.Volumes, volumes...)
+	main.VolumeMounts = append(main.VolumeMounts, mounts...)
+
+	// D-SEC-05 (SRD PSA-08): the frontend runs as the pool identity.
+	pod.ServiceAccountName = ServiceAccountName(w.DGDName)
+
+	// D-DEP-10 (SRD MDL-13): operator-owned environment first; owner duplicates are dropped.
+	bindings := w.environment()
+	owned := make(map[string]bool, len(bindings))
+	for _, binding := range bindings {
+		owned[binding.Name] = true
+	}
+	for _, binding := range main.Env {
+		if !owned[binding.Name] {
+			bindings = append(bindings, binding)
+		}
+	}
+	main.Env = bindings
+	return nil
+}
+
+// environment is the operator-owned frontend environment, in order.
+func (w *FrontendWiring) environment() []corev1.EnvVar {
+	// Platform settings come from the platform ConfigMap; an absent key leaves the variable unset.
+	platform := func(name string) corev1.EnvVar {
+		return corev1.EnvVar{Name: name, ValueFrom: &corev1.EnvVarSource{ConfigMapKeyRef: &corev1.ConfigMapKeySelector{
+			Name:     PlatformConfigMapName(w.DGDName),
+			Key:      name,
+			Optional: new(true),
+		}}}
+	}
+	env := []corev1.EnvVar{
+		{Name: EnvPoolConfig, Value: path.Join(declarationMountPath, DeclarationFileKey)},
+		{Name: EnvTokenFile, Value: path.Join(tokenMountPath, tokenFileName)},
+		// D-DEP-10 (SRD PSA-08): the replica ID is the Pod UID, unique per frontend
+		// process. Design note: it is bound directly from the downward API (the
+		// value POD_UID carries) so an owner POD_UID override cannot give two
+		// replicas one ID.
+		{Name: EnvReplicaID, ValueFrom: &corev1.EnvVarSource{FieldRef: &corev1.ObjectFieldSelector{FieldPath: "metadata.uid"}}},
+		platform(EnvDiscoverySeed),
+		platform(EnvSeed),
+		platform(EnvTLSCAPath),
+		platform(EnvTLSServerName),
+		platform(EnvTLSInsecure),
+		platform(EnvInputTPSCapacity),
+	}
+
+	// D-SG-32 (SRD SEL-05, SEL-06, PXY-14, UC-1): always soft, never hard
+	// pinning, which would override the pool's load-based admission; the TTL
+	// turns affinity on (the router leaves it off without one).
+	env = append(env, corev1.EnvVar{Name: envSessionAffinityMode, Value: sessionAffinitySoft})
+	if w.SessionAffinityEnabled {
+		env = append(env, corev1.EnvVar{Name: envSessionAffinityTTL, Value: strconv.Itoa(int(w.SessionAffinityTTLSeconds))})
+	}
+	return env
+}

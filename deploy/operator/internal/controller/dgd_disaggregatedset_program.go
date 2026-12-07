@@ -36,6 +36,7 @@ const disaggregatedSetEligibleConditionType = "DisaggregatedSetEligible"
 
 type disaggregatedSetProgram struct {
 	sharedResources *dgdSharedResourcesReconciler
+	l2              *dgdL2Reconciler
 	rollout         *dgdWorkerRolloutReconciler
 	workloads       *disaggregatedSetWorkloadsReconciler
 	scalingAdapters *dgdScalingAdaptersReconciler
@@ -54,6 +55,7 @@ func (r *DynamoGraphDeploymentReconciler) newDisaggregatedSetProgram() *disaggre
 			r.DockerSecretRetriever,
 			r.SSHKeyManager,
 		),
+		l2:              r.newL2Reconciler(),
 		rollout:         rollout,
 		workloads:       r.newDisaggregatedSetWorkloadsReconciler(rollout),
 		scalingAdapters: newDGDScalingAdaptersReconciler(r.Client, r.Recorder),
@@ -121,6 +123,13 @@ func (p *disaggregatedSetProgram) Reconcile(
 	if err != nil {
 		return programResult, err
 	}
+	// D-DEP-10 (SRD MDL-01, MDL-13): declare or withdraw the L2 pool before the
+	// frontend that proxies it is rendered; the finalizer it holds selects the wiring.
+	pool, err := p.l2.Reconcile(ctx, req.DGD)
+	if err != nil {
+		return programResult, fmt.Errorf("failed to reconcile the L2 pool: %w", err)
+	}
+	programResult.applyL2Status(pool)
 
 	previousRestart := programResult.Status.Restart
 	restart := p.workloads.ResolveRestart(ctx, req.DGD, &programResult.Status)

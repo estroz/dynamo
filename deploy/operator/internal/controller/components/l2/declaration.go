@@ -1,0 +1,236 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+package l2
+
+import (
+	"encoding/json"
+	"fmt"
+	"slices"
+	"strings"
+
+	configv1alpha1 "github.com/ai-dynamo/dynamo/deploy/operator/api/config/v1alpha1"
+	"github.com/ai-dynamo/dynamo/deploy/operator/api/v1beta1"
+)
+
+const (
+	// BackendKind is pool-link's backend kind of every pool this operator
+	// declares: the pool proxy is the Dynamo frontend.
+	BackendKind = "dynamo"
+
+	// RoutingKeyLabel is the namespace label the platform sets to the routing
+	// key of the namespace's pools. Owners cannot change namespace labels, and
+	// Stargate's issuer registry binds the same namespace to the same key.
+	RoutingKeyLabel = "l2.nvidia.com/routing-key"
+
+	// DeclarationFileKey is the only key of the declaration ConfigMap and the
+	// file name the frontend reads.
+	DeclarationFileKey = "pool.json"
+
+	// desiredStateActive is pool-link's `desired_state` of a serving pool.
+	desiredStateActive = "active"
+)
+
+// PoolDeclaration is the pool declaration file in pool-link's format
+// (`lib/global/pool-link/src/control/declaration.rs`, `DeclarationFile`).
+// Compatibility kept: field names, value types and rules are pool-link's, and
+// unknown fields are refused there, so nothing else may be added here.
+type PoolDeclaration struct {
+	// BackendKind is always BackendKind.
+	BackendKind string `json:"backend_kind"`
+	// Features are the declared optimization features, in pool-link's
+	// `Feature::ALL` order, each once.
+	Features []string `json:"features,omitempty"`
+	// RoutingKey is the namespace's routing key; never empty.
+	RoutingKey string `json:"routing_key"`
+	// Models are the announced models: at least one, names unique and not blank.
+	Models []DeclaredModel `json:"models"`
+	// DesiredState is always `active` in this slice (see desiredState).
+	DesiredState string `json:"desired_state"`
+	// Weight is the ramp weight in percent, 0 to 100; absent lets Stargate use 100.
+	Weight *int32 `json:"weight,omitempty"`
+	// Generation is the owning DGD's creation time in Unix milliseconds, at least 1.
+	Generation uint64 `json:"generation"`
+}
+
+// DeclaredModel is one model entry of a declaration. The operator declares no
+// model metadata.
+type DeclaredModel struct {
+	// Name is the model name the pool serves.
+	Name string `json:"name"`
+}
+
+// DroppedFeature is a feature the owner requested that the pool does not
+// declare, with why.
+type DroppedFeature struct {
+	// Feature is the requested feature.
+	Feature v1beta1.L2Feature
+	// Reason is `not supported by the dynamo backend` or `not allowed by the platform`.
+	Reason string
+}
+
+// Resolution is the outcome of resolving a DGD's spec.l2 against the cluster.
+// Exactly one of Declaration and a refusal Reason is meaningful: Declaration is
+// non-nil when the pool is accepted.
+type Resolution struct {
+	// Declaration is the declaration to render; nil when the pool is refused.
+	Declaration *PoolDeclaration
+	// Reason is the L2Accepted reason (v1beta1.DGDL2Reason*).
+	Reason string
+	// Message explains the reason for the owner.
+	Message string
+	// Dropped lists the requested features that are not declared.
+	Dropped []DroppedFeature
+}
+
+// D-DEP-15 (SRD MDL-07, UC-3, DSC-11) is out of scope for this slice: no drain
+// source exists yet. The platform drain resource, when it is designed, plugs in
+// here and returns `draining` with a deadline for the pools it selects.
+//
+// desiredState returns the declaration's desired state: always `active`.
+func desiredState() string {
+	return desiredStateActive
+}
+
+// D-DEP-03 (SRD MDL-01, SVC-06), D-PRL-02 (SRD PRL-02, DSC-07): the
+// withdrawal-fence generation. The DGD's creation time keeps rising across a
+// delete and recreate of the same name, where metadata.generation restarts at
+// 1.
+//
+// Design note: the API server stores creationTimestamp with second resolution,
+// so the stamp is a multiple of 1000. A recreated DGD is created at least one
+// second after the original (the original waits for its pool's withdrawal
+// before it is deleted), so the stamp still rises.
+//
+// Generation returns the declaration generation of dgd, or false when dgd has
+// no creation time yet. dgd must not be nil.
+func Generation(dgd *v1beta1.DynamoGraphDeployment) (uint64, bool) {
+	millis := dgd.CreationTimestamp.UnixMilli()
+	if dgd.CreationTimestamp.IsZero() || millis <= 0 {
+		return 0, false
+	}
+	return uint64(millis), true
+}
+
+// PoolID returns the pool ID Stargate derives from the frontend's identity:
+// `<cluster>/<namespace>/<dgd>-l2` (D-SEC-05), without the cluster when none
+// is configured. dgd and platform must not be nil.
+func PoolID(dgd *v1beta1.DynamoGraphDeployment, platform *configv1alpha1.L2Configuration) string {
+	id := dgd.Namespace + "/" + ServiceAccountName(dgd.Name)
+	if platform.ClusterID != "" {
+		id = platform.ClusterID + "/" + id
+	}
+	return id
+}
+
+// ResolveDeclaration resolves the declaration of dgd's spec.l2 without reading
+// the cluster: namespaceLabels are the labels of dgd's namespace (nil when it
+// has none), servedModels the graph's served model names in order (the default
+// models) and platform the operator's L2 settings. It reports why the pool is
+// refused instead of returning an error: every refusal is an L2Accepted
+// condition, not a reconcile failure. dgd, dgd.Spec.L2 and platform must not
+// be nil; nothing is mutated.
+func ResolveDeclaration(
+	dgd *v1beta1.DynamoGraphDeployment,
+	namespaceLabels map[string]string,
+	servedModels []string,
+	platform *configv1alpha1.L2Configuration,
+) Resolution {
+	spec := dgd.Spec.L2
+
+	// L2 must be available on this cluster before anything is declared.
+	if !platform.Enabled() {
+		return Resolution{Reason: v1beta1.DGDL2ReasonNotConfigured, Message: "L2 is not configured on this cluster: the operator has no l2.discoverySeed or l2.seed"}
+	}
+
+	// D-DEP-08 (SRD MDL-11): one DGD is one pool, proxied by its one frontend.
+	frontends := 0
+	for i := range dgd.Spec.Components {
+		if dgd.Spec.Components[i].ComponentType == v1beta1.ComponentTypeFrontend {
+			frontends++
+		}
+	}
+	if frontends != 1 {
+		return Resolution{Reason: v1beta1.DGDL2ReasonInvalid, Message: fmt.Sprintf("spec.l2 requires exactly one frontend component, found %d", frontends)}
+	}
+
+	// D-DEP-08 (SRD MDL-12), D-SEC-05 (SRD PSA-08, PSA-09): the routing key is the platform's, from the namespace.
+	routingKey := strings.TrimSpace(namespaceLabels[RoutingKeyLabel])
+	if routingKey == "" {
+		return Resolution{Reason: v1beta1.DGDL2ReasonNoRoutingKey, Message: fmt.Sprintf("namespace %q has no %s label; no pool is declared", dgd.Namespace, RoutingKeyLabel)}
+	}
+
+	// D-DEP-08 (SRD MDL-11): the owner's models, else the graph's served models.
+	names := spec.Models
+	if len(names) == 0 {
+		names = servedModels
+	}
+	if len(names) == 0 {
+		return Resolution{Reason: v1beta1.DGDL2ReasonNoModels, Message: "spec.l2.models is empty and no worker names a served model (--served-model-name, --model-name, --model, --model-path or modelRef.name)"}
+	}
+	models := make([]DeclaredModel, 0, len(names))
+	for _, name := range names {
+		if strings.TrimSpace(name) == "" {
+			return Resolution{Reason: v1beta1.DGDL2ReasonInvalid, Message: "model names must not be blank"}
+		}
+		if slices.Contains(models, DeclaredModel{Name: name}) {
+			continue
+		}
+		models = append(models, DeclaredModel{Name: name})
+	}
+
+	// D-PRL-02 (SRD PRL-02): every declaration carries the withdrawal-fence generation.
+	generation, ok := Generation(dgd)
+	if !ok {
+		return Resolution{Reason: v1beta1.DGDL2ReasonInvalid, Message: "the DynamoGraphDeployment has no creation time to stamp as the declaration generation"}
+	}
+
+	// D-DEP-16 (SRD BKD-05, BKD-07): supported x allowed x requested.
+	features, dropped := resolveFeatures(spec.Features, platform.AllowedFeatures)
+	declaration := &PoolDeclaration{
+		BackendKind:  BackendKind,
+		Features:     features,
+		RoutingKey:   routingKey,
+		Models:       models,
+		DesiredState: desiredState(),
+		Weight:       spec.Weight,
+		Generation:   generation,
+	}
+	return Resolution{
+		Declaration: declaration,
+		Reason:      v1beta1.DGDL2ReasonAccepted,
+		Message:     acceptedMessage(PoolID(dgd, platform), declaration, dropped),
+		Dropped:     dropped,
+	}
+}
+
+// acceptedMessage describes an accepted declaration, naming every dropped
+// feature (D-DEP-16). declaration must not be nil.
+func acceptedMessage(poolID string, declaration *PoolDeclaration, dropped []DroppedFeature) string {
+	modelNames := make([]string, 0, len(declaration.Models))
+	for _, model := range declaration.Models {
+		modelNames = append(modelNames, model.Name)
+	}
+	message := fmt.Sprintf("pool %s declared with routing key %q, models [%s], features [%s]",
+		poolID, declaration.RoutingKey, strings.Join(modelNames, ", "), strings.Join(declaration.Features, ", "))
+	if len(dropped) > 0 {
+		parts := make([]string, 0, len(dropped))
+		for _, feature := range dropped {
+			parts = append(parts, fmt.Sprintf("%s (%s)", feature.Feature, feature.Reason))
+		}
+		message += "; dropped requested features: " + strings.Join(parts, ", ")
+	}
+	return message
+}
+
+// RenderDeclarationFile encodes declaration as the `pool.json` file content.
+// The encoding is deterministic: the same declaration always yields the same
+// bytes, so an unchanged declaration never rewrites the ConfigMap. declaration
+// must not be nil.
+func RenderDeclarationFile(declaration *PoolDeclaration) (string, error) {
+	encoded, err := json.Marshal(declaration)
+	if err != nil {
+		return "", fmt.Errorf("encode L2 pool declaration: %w", err)
+	}
+	return string(encoded), nil
+}

@@ -4412,6 +4412,9 @@ func TestDynamoGraphDeploymentValidator_Validate(t *testing.T) {
 	t.Log("Validate explicit Retune ownership and type-selected frontend wiring in both APIs")
 	tests = append(tests, retuneDGDAdmissionCases(t)...)
 
+	t.Log("Refuse a second L2 frontend and owner-set operator-owned L2 settings in both APIs")
+	tests = append(tests, l2DGDAdmissionCases(t)...)
+
 	t.Log("Own one topology fixture for all DGD admission scenarios")
 	createTestClusterTopology(t, admissionEnv.ForTest(t))
 

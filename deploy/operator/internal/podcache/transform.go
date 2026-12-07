@@ -105,7 +105,22 @@ func projectContainers(in []corev1.Container) []corev1.Container {
 			Name:    in[i].Name,
 			Command: in[i].Command,
 			Args:    in[i].Args,
+			// D-DEP-12 (SRD MDL-15): the L2 membership scrape finds the frontend's
+			// named HTTP port.
+			Ports: projectContainerPorts(in[i].Ports),
 		}
+	}
+	return out
+}
+
+// projectContainerPorts keeps each port's name and number.
+func projectContainerPorts(in []corev1.ContainerPort) []corev1.ContainerPort {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]corev1.ContainerPort, len(in))
+	for i := range in {
+		out[i] = corev1.ContainerPort{Name: in[i].Name, ContainerPort: in[i].ContainerPort}
 	}
 	return out
 }
@@ -166,6 +181,9 @@ func projectStatus(in corev1.PodStatus) corev1.PodStatus {
 		// Failover, DGDR diagnostics, and Recreate drain barriers require the
 		// lifecycle phase.
 		Phase: in.Phase,
+		// D-DEP-12 (SRD MDL-15): the L2 membership scrape reads frontend metrics
+		// at the Pod IP.
+		PodIP: in.PodIP,
 		// Model endpoint classification requires Ready; Snapshot-aware GMS
 		// replacement requires the public restore outcome.
 		Conditions: projectConditions(in.Conditions),
