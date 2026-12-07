@@ -303,10 +303,17 @@ func (r *dgdL2Reconciler) reconcileDeclared(ctx context.Context, dgd *nvidiacomv
 		status.DeclaredAt = previous.DeclaredAt.DeepCopy()
 	}
 
-	// D-DEP-12 (SRD MDL-15, OBS-11): membership from the Observer, never read here.
+	// D-DEP-12 (SRD MDL-15, MDL-02, OBS-11): membership from the Observer, never
+	// read here; a refused announcement names Stargate's refusal code.
 	r.observer.Track(observerTarget(dgd))
-	accepted := l2AcceptedCondition(dgd.Generation, metav1.ConditionTrue, resolution.Reason, resolution.Message)
-	routable, coverage := r.membershipConditions(dgd)
+	message := resolution.Message
+	if snapshot, observed := r.observer.Snapshot(client.ObjectKeyFromObject(dgd)); observed {
+		if refusals := snapshot.RefusalMessage(); refusals != "" {
+			message += "; " + refusals
+		}
+	}
+	accepted := l2AcceptedCondition(dgd.Generation, metav1.ConditionTrue, resolution.Reason, message)
+	routable, coverage := r.membershipConditions(dgd, declaration.Generation)
 	return dgdL2Result{Accepted: &accepted, Routable: &routable, Coverage: &coverage, Status: status}, nil
 }
 
@@ -459,12 +466,13 @@ func (r *dgdL2Reconciler) reconcileWithdrawal(ctx context.Context, dgd *nvidiaco
 		return dgdL2Result{Accepted: withdrawing(), Status: status, RequeueAfter: min(platform.StatusInterval.Duration, deadline.Sub(now))}, removeErr
 	}
 
-	// Wait for positive evidence from one pass that started after the withdrawal.
+	// Wait for positive evidence, of the withdrawal of the last declared
+	// generation, from one pass that started after the withdrawal.
 	r.observer.Track(observerTarget(dgd))
 	snapshot, observed := r.observer.Snapshot(client.ObjectKeyFromObject(dgd))
-	withdrawn := observed && snapshot.Withdrawn(start)
+	withdrawn := observed && snapshot.Withdrawn(start, uint64(max(status.Generation, 0)))
 	if !expired && !withdrawn {
-		routable, coverage := r.membershipConditions(dgd)
+		routable, coverage := r.membershipConditions(dgd, 0)
 		return dgdL2Result{Accepted: withdrawing(), Routable: &routable, Coverage: &coverage, Status: status,
 			RequeueAfter: min(platform.StatusInterval.Duration, deadline.Sub(now))}, nil
 	}
@@ -628,11 +636,12 @@ func (r *dgdL2Reconciler) recordEvent(dgd *nvidiacomv1beta1.DynamoGraphDeploymen
 }
 
 // membershipConditions returns L2Routable and L2Coverage from the Observer's
-// latest pass for dgd, Unknown before its first pass. dgd must not be nil.
-func (r *dgdL2Reconciler) membershipConditions(dgd *nvidiacomv1beta1.DynamoGraphDeployment) (routable, coverage metav1.Condition) {
+// latest pass for dgd, a pool declared at declared (0 while it withdraws),
+// Unknown before its first pass. dgd must not be nil.
+func (r *dgdL2Reconciler) membershipConditions(dgd *nvidiacomv1beta1.DynamoGraphDeployment, declared uint64) (routable, coverage metav1.Condition) {
 	snapshot, observed := r.observer.Snapshot(client.ObjectKeyFromObject(dgd))
 	if observed {
-		return snapshot.Conditions(dgd.Generation)
+		return snapshot.Conditions(dgd.Generation, declared)
 	}
 	message := "the frontends' L2 membership has not been read yet"
 	routable = metav1.Condition{Type: nvidiacomv1beta1.DGDConditionL2Routable, Status: metav1.ConditionUnknown, ObservedGeneration: dgd.Generation,
@@ -695,7 +704,9 @@ func l2AcceptedCondition(generation int64, status metav1.ConditionStatus, reason
 //
 // applyL2Status sets status.l2 when result carries one, sets or removes the
 // three L2 conditions unless result keeps them, and asks for a requeue no
-// later than result.RequeueAfter.
+// later than result.RequeueAfter. When L2Routable enters reason
+// PoolWithdrawnByStargate it queues a Warning event of that reason, emitted
+// once the status is persisted.
 func (r *workloadProgramResult) applyL2Status(result dgdL2Result) {
 	if result.Status != nil {
 		r.Status.L2 = result.Status
@@ -705,6 +716,15 @@ func (r *workloadProgramResult) applyL2Status(result dgdL2Result) {
 	}
 	if result.KeepConditions {
 		return
+	}
+
+	// D-DEP-12 (SRD MDL-15, OBS-11), D-DEP-03 (SRD MDL-01): a pool Stargate
+	// withdrew is reported once, when L2Routable enters that reason.
+	if routable := result.Routable; routable != nil && routable.Reason == nvidiacomv1beta1.DGDL2ReasonPoolWithdrawnByStargate {
+		previous := meta.FindStatusCondition(r.Status.Conditions, nvidiacomv1beta1.DGDConditionL2Routable)
+		if previous == nil || previous.Reason != routable.Reason {
+			r.Eventf(corev1.EventTypeWarning, nvidiacomv1beta1.DGDL2ReasonPoolWithdrawnByStargate, "%s", routable.Message)
+		}
 	}
 	for conditionType, condition := range map[string]*metav1.Condition{
 		nvidiacomv1beta1.DGDConditionL2Accepted: result.Accepted,
