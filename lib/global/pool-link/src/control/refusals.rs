@@ -29,7 +29,7 @@
 //! | `stale_incarnation` | `stale incarnation` | nothing: a newer process of this replica is known (D-SG-08) |
 //! | `registration_conflict` | `pool already registers over the` (transient: the pool also uses the legacy registration stream) | the migration off the registration stream (D-SG-30) |
 //! | `invalid_announcement` | `poolHello replica_id and incarnation must match the handshake`, `unknown backend kind` | the proxy build, or the declared backend kind |
-//! | `other` | anything else: a transient refusal (`membership ended while joining`, `inference_server_id ... is already registered`), `not a member`, or the stream's end (`Stargate is going away`, `Stargate ended the control stream`, a read or write failure) | nothing, or see the proxy's log |
+//! | `other` | anything else: a transient refusal (`membership ended while joining`, `inference_server_id ... is already registered`), `not a member`, the stream's end (`Stargate is going away`, `Stargate ended the control stream`, a read or write failure), or the relay's `no pool declaration` (a stream opened before the role's first declaration) | nothing, or see the proxy's log |
 //!
 //! The registration stream's refusals (`routing_state/mod.rs`: `pool withdrawn at generation N`,
 //! `pool withdrawn without a generation`, `pool already registers over the control stream`)
@@ -108,6 +108,7 @@ pub fn refusal_code(reason: &str) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::control::NO_DECLARATION;
     use crate::control::session::{PERMANENT_HELLO_REFUSALS, POOL_WITHDRAWN};
     use crate::names::BackendKind;
 
@@ -172,6 +173,7 @@ mod tests {
             ),
             // The relay's own reasons (control/session.rs).
             (POOL_WITHDRAWN, "pool_withdrawn"),
+            (NO_DECLARATION, "other"),
             ("Stargate is going away", "other"),
             ("Stargate ended the control stream", "other"),
             (

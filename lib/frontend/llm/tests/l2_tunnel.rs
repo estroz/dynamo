@@ -1828,3 +1828,26 @@ async fn a_missing_declaration_starts_withdrawn_until_a_valid_file_appears() {
     assert_eq!(withdrawal_metrics(&frontend).await, (None, 0));
     tunnel.stop().await;
 }
+
+// D-PRL-02 (SRD PRL-02, DSC-07): without a declaration, the declaration file is the only way to
+// join; starting with neither fails, and nothing is dialed.
+#[tokio::test]
+async fn neither_a_declaration_nor_its_file_fails_the_start() {
+    let frontend = frontend();
+    let stargate = TestStargate::start();
+    let shutdown = CancellationToken::new();
+    let Err(error) = start_tunnel(
+        &frontend.service,
+        stargate.target(),
+        stargate.client_config(),
+        None::<PoolDeclaration>,
+        None,
+        options(&shutdown),
+    ) else {
+        panic!("started without a declaration or its file");
+    };
+    let error = error.to_string();
+    assert!(error.contains("needs its declaration file"), "{error}");
+    let dialed = tokio::time::timeout(Duration::from_millis(300), stargate.endpoint.accept()).await;
+    assert!(dialed.is_err(), "dialed without a declaration");
+}

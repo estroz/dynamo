@@ -1295,8 +1295,10 @@ class FrontendArgGroup(ArgGroup):
                 "with a ConfigMap mount, remove the key (deleting the whole ConfigMap "
                 "usually leaves the mounted file in place). The pool rejoins when the "
                 "file comes back with a higher generation (stamped by the automation). "
-                "A file missing at start does not fail it: the frontend starts "
-                "withdrawn, serves direct clients, and joins when a valid file appears."
+                "A file missing at start, in a directory that exists (a ConfigMap "
+                "volume without the key), does not fail it: the frontend starts "
+                "withdrawn, serves direct clients, and joins when a valid file appears. "
+                "If the file's directory does not exist either, startup fails."
             ),
             env=self.env,
         )
