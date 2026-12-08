@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/ai-dynamo/dynamo/deploy/operator/api/v1beta1"
+	commonconsts "github.com/ai-dynamo/dynamo/deploy/operator/internal/consts"
 	podcontroller "github.com/ai-dynamo/dynamo/deploy/operator/internal/controller/pods"
 	grovev1alpha1 "github.com/ai-dynamo/grove/operator/api/core/v1alpha1"
 	appsv1 "k8s.io/api/apps/v1"
@@ -327,6 +328,11 @@ func (o *Observer) Observe(ctx context.Context, graph types.NamespacedName) {
 		pod := &pods[i]
 		readings[i] = PodReading{Pod: pod.Name, UID: pod.UID, Running: pod.Status.Phase == corev1.PodRunning && pod.Status.PodIP != "",
 			Terminating: !pod.DeletionTimestamp.IsZero()}
+		for _, status := range pod.Status.ContainerStatuses {
+			if status.Name == commonconsts.MainContainerName && status.State.Running != nil {
+				readings[i].Started = status.State.Running.StartedAt.Time
+			}
+		}
 		if !readings[i].Running {
 			continue
 		}
@@ -520,8 +526,8 @@ func controlledBy(object metav1.Object, graph types.UID) bool {
 }
 
 // snapshotDigest is what a reconcile reads from a pass: per Pod, whether it
-// runs, how its membership is known, the counts, the refusal codes and the
-// withdrawal. Pass times are left out, so an unchanged pass enqueues nothing.
+// runs, is being deleted and when it started, how its membership is known,
+// the counts, the refusal codes and the withdrawal. Pass times are left out, so an unchanged pass enqueues nothing.
 func snapshotDigest(readings []PodReading) string {
 	var digest strings.Builder
 	for _, reading := range readings {
@@ -534,8 +540,8 @@ func snapshotDigest(readings []PodReading) string {
 		if membership.Withdrawal != nil {
 			withdrawal = fmt.Sprintf("%s@%d", membership.Withdrawal.Cause, membership.Withdrawal.Generation)
 		}
-		fmt.Fprintf(&digest, "%s/%s:%t,%t,%t,%t,%d,%d,%d,%d,%d,%s,", reading.Pod, reading.UID, reading.Running, reading.Scraped, reading.Reused,
-			membership.Proxy, membership.Joining, membership.Member, membership.NotMember, membership.Unresponsive, listed, withdrawal)
+		fmt.Fprintf(&digest, "%s/%s:%t,%t,%t,%t,%d,%t,%d,%d,%d,%d,%d,%s,", reading.Pod, reading.UID, reading.Running, reading.Scraped, reading.Reused,
+			reading.Terminating, reading.Started.Unix(), membership.Proxy, membership.Joining, membership.Member, membership.NotMember, membership.Unresponsive, listed, withdrawal)
 		for _, code := range slices.Sorted(maps.Keys(membership.Refusals)) {
 			fmt.Fprintf(&digest, "%s=%d,", code, membership.Refusals[code])
 		}

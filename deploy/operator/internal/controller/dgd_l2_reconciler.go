@@ -181,7 +181,8 @@ func (r *dgdL2Reconciler) Reconcile(ctx context.Context, dgd *nvidiacomv1beta1.D
 	}
 	if resolution != nil {
 		accepted := l2AcceptedCondition(dgd.Generation, metav1.ConditionFalse, resolution.Reason, resolution.Message)
-		result.Accepted = &accepted
+		routable, coverage := l2.NotAccepted(dgd.Generation)
+		result.Accepted, result.Routable, result.Coverage = &accepted, &routable, &coverage
 	}
 	return result, nil
 }
@@ -308,7 +309,8 @@ func (r *dgdL2Reconciler) reconcileDeclared(ctx context.Context, dgd *nvidiacomv
 	written, err := r.writeDeclared(ctx, dgd, declaration)
 	if conflict, ok := errors.AsType[*commoncontroller.OwnershipConflictError](err); ok {
 		accepted := l2AcceptedCondition(dgd.Generation, metav1.ConditionFalse, nvidiacomv1beta1.DGDL2ReasonObjectConflict, conflict.Error())
-		return dgdL2Result{Accepted: &accepted, RequeueAfter: r.config.L2.StatusInterval.Duration}, nil
+		routable, coverage, _ := r.membershipConditions(dgd, l2.Declared{})
+		return dgdL2Result{Accepted: &accepted, Routable: &routable, Coverage: &coverage, RequeueAfter: r.config.L2.StatusInterval.Duration}, nil
 	}
 	if err != nil {
 		return dgdL2Result{KeepConditions: true}, err
@@ -533,9 +535,13 @@ func (r *dgdL2Reconciler) reconcileWithdrawal(ctx context.Context, dgd *nvidiaco
 	}
 
 	// Remove the key; past the bound a failure no longer holds the finalizer.
+	// The membership conditions stay through a failure, so an intermittent
+	// one produces no repeated events.
 	removed, removeErr := r.removeDeclaration(ctx, dgd, deleting)
 	if removeErr != nil && !expired {
-		return dgdL2Result{Accepted: withdrawing(), Status: status, RequeueAfter: min(platform.StatusInterval.Duration, deadline.Sub(now))}, removeErr
+		routable, coverage, _ := r.membershipConditions(dgd, l2.Declared{})
+		return dgdL2Result{Accepted: withdrawing(), Routable: &routable, Coverage: &coverage, Status: status,
+			RequeueAfter: min(platform.StatusInterval.Duration, deadline.Sub(now))}, removeErr
 	}
 	if removed && current.Declared && r.recorder != nil {
 		r.recorder.Eventf(dgd, nil, corev1.EventTypeNormal, eventReasonPoolWithdrawing, "Withdraw",
@@ -556,14 +562,16 @@ func (r *dgdL2Reconciler) reconcileWithdrawal(ctx context.Context, dgd *nvidiaco
 
 	controllerutil.RemoveFinalizer(dgd, l2.Finalizer)
 	if err := r.Update(ctx, dgd); err != nil {
-		return dgdL2Result{Accepted: withdrawing(), Status: status}, fmt.Errorf("release the %s finalizer: %w", l2.Finalizer, err)
+		routable, coverage, _ := r.membershipConditions(dgd, l2.Declared{})
+		return dgdL2Result{Accepted: withdrawing(), Routable: &routable, Coverage: &coverage, Status: status}, fmt.Errorf("release the %s finalizer: %w", l2.Finalizer, err)
 	}
 	r.observer.Untrack(client.ObjectKeyFromObject(dgd))
 	r.recordReleaseEvent(dgd, withdrawn, removeErr, platform.WithdrawalTimeout.Duration)
 
-	// The pool is gone: report a remaining refusal, else nothing. In place, its
-	// objects stay while spec.l2 is set or a wired Pod uses them; on deletion
-	// garbage collection removes them.
+	// The pool is gone: report a remaining refusal (L2Accepted False, L2Routable
+	// NotAccepted, L2Coverage NotRoutable), else nothing, since spec.l2 is gone.
+	// In place, its objects stay while spec.l2 is set or a wired Pod uses them;
+	// on deletion garbage collection removes them.
 	result := dgdL2Result{Status: status}
 	if !deleting {
 		pending, err := r.retirePool(ctx, dgd)
@@ -577,7 +585,8 @@ func (r *dgdL2Reconciler) reconcileWithdrawal(ctx context.Context, dgd *nvidiaco
 	}
 	if resolution != nil {
 		accepted := l2AcceptedCondition(dgd.Generation, metav1.ConditionFalse, resolution.Reason, resolution.Message)
-		result.Accepted = &accepted
+		routable, coverage := l2.NotAccepted(dgd.Generation)
+		result.Accepted, result.Routable, result.Coverage = &accepted, &routable, &coverage
 	}
 	return result, nil
 }
@@ -708,45 +717,85 @@ func (r *dgdL2Reconciler) recordEvent(dgd *nvidiacomv1beta1.DynamoGraphDeploymen
 }
 
 // membershipConditions returns L2Routable and L2Coverage from the Observer's
-// latest pass for dgd, for its declaration declared (zero while it withdraws),
-// Unknown before its first pass. Inside a re-declaration window they follow
-// Redeclaration.Conditions, which may end the window. requeue is the status
-// interval while L2Routable is Unknown (no pass yet, Pending, or unreadable
-// metrics), since a pass that reads the same as the one before enqueues
-// nothing, and at most the end of an open window; else 0. dgd must not be
-// nil.
+// latest pass for dgd, for its declaration declared (zero while it is not
+// declared), and when to look again. While the pool is not declared they
+// are NotAccepted, whatever the frontends report. Inside a re-declaration
+// window they follow Redeclaration.Conditions, which may end the window.
+// Before the first pass they are Unknown. requeue is unknownRequeue's, 0 unless L2Routable is Unknown.
+// dgd must not be nil.
 func (r *dgdL2Reconciler) membershipConditions(dgd *nvidiacomv1beta1.DynamoGraphDeployment, declared l2.Declared) (routable, coverage metav1.Condition, requeue time.Duration) {
 	key := client.ObjectKeyFromObject(dgd)
-	interval := r.config.L2.StatusInterval.Duration
 	now := time.Now()
 	snapshot, observed := r.observer.Snapshot(key)
 
-	// D-DEP-12 (SRD MDL-15, OBS-11): right after a re-declaration, Pending.
-	if window, open := r.observer.Redeclaration(key); open && declared.Generation != 0 {
-		routable, coverage, closed := window.Conditions(snapshot, observed, dgd.Generation, declared, now)
+	// D-DEP-12 (SRD MDL-15, OBS-11): right after a re-declaration, Pending; its
+	// window ends at a set time.
+	var deadline time.Time
+	window, open := r.observer.Redeclaration(key)
+	switch {
+	case declared.Generation == 0:
+		routable, coverage = l2.NotAccepted(dgd.Generation)
+	case open:
+		var closed bool
+		routable, coverage, closed = window.Conditions(snapshot, observed, dgd.Generation, declared, now)
 		if closed {
 			r.observer.CloseRedeclaration(key)
 		} else {
-			requeue = min(interval, max(time.Until(window.At.Add(l2.RedeclarationGrace)), time.Second))
+			deadline = window.At.Add(l2.RedeclarationGrace)
 		}
-		if routable.Status == metav1.ConditionUnknown && requeue == 0 {
-			requeue = interval
-		}
-		return routable, coverage, requeue
-	}
-	if observed {
+	case observed:
 		routable, coverage = snapshot.Conditions(dgd.Generation, declared, now)
-		if routable.Status == metav1.ConditionUnknown {
-			requeue = interval
-		}
-		return routable, coverage, requeue
+	default:
+		message := "the frontends' L2 membership has not been read yet"
+		routable = metav1.Condition{Type: nvidiacomv1beta1.DGDConditionL2Routable, Status: metav1.ConditionUnknown, ObservedGeneration: dgd.Generation,
+			Reason: nvidiacomv1beta1.DGDL2ReasonMetricsUnavailable, Message: message}
+		coverage = metav1.Condition{Type: nvidiacomv1beta1.DGDConditionL2Coverage, Status: metav1.ConditionUnknown, ObservedGeneration: dgd.Generation,
+			Reason: nvidiacomv1beta1.DGDL2ReasonMetricsUnavailable, Message: message}
 	}
-	message := "the frontends' L2 membership has not been read yet"
-	routable = metav1.Condition{Type: nvidiacomv1beta1.DGDConditionL2Routable, Status: metav1.ConditionUnknown, ObservedGeneration: dgd.Generation,
-		Reason: nvidiacomv1beta1.DGDL2ReasonMetricsUnavailable, Message: message}
-	coverage = metav1.Condition{Type: nvidiacomv1beta1.DGDConditionL2Coverage, Status: metav1.ConditionUnknown, ObservedGeneration: dgd.Generation,
-		Reason: nvidiacomv1beta1.DGDL2ReasonMetricsUnavailable, Message: message}
-	return routable, coverage, interval
+
+	// Pending turns False at the end of a grace: from the declaration for a
+	// replica that has not applied it, from the later of the declaration and
+	// the earliest proxy start while no replica lists a Stargate replica.
+	if routable.Reason == nvidiacomv1beta1.DGDL2ReasonPending && deadline.IsZero() && !declared.At.IsZero() {
+		for _, end := range []time.Time{declared.At.Add(l2.DeclarationNotAppliedGrace), snapshot.ListingFrom(declared.At).Add(l2.DeclarationNotAppliedGrace)} {
+			if end.After(now) && (deadline.IsZero() || end.Before(deadline)) {
+				deadline = end
+			}
+		}
+	}
+	previous := meta.FindStatusCondition(dgd.Status.Conditions, nvidiacomv1beta1.DGDConditionL2Routable)
+	return routable, coverage, unknownRequeue(previous, routable, r.config.L2.StatusInterval.Duration, deadline, now)
+}
+
+// maxUnknownRequeueIntervals caps the requeue of an Unknown L2Routable, in
+// status intervals.
+const maxUnknownRequeueIntervals = 4
+
+// D-DEP-12 (SRD MDL-15, OBS-11): an Unknown condition changes when a pass
+// reads differently, which wakes the reconcile, or at a set time; the
+// requeue covers the set times and a first pass that reads the same.
+//
+// unknownRequeue returns when to look again at an L2Routable that is now
+// current, previous being the persisted one (nil when absent): 0 unless
+// current is Unknown; else the time it has been Unknown (since previous's
+// transition when that was Unknown too), at least interval and at most
+// maxUnknownRequeueIntervals intervals, so unreachable metrics do not rerun
+// the DGD program every interval; and never later than deadline (the end of
+// a re-declaration window or of the DeclarationNotApplied grace; zero when
+// none), at least a second ahead.
+func unknownRequeue(previous *metav1.Condition, current metav1.Condition, interval time.Duration, deadline, now time.Time) time.Duration {
+	if current.Status != metav1.ConditionUnknown {
+		return 0
+	}
+	since := now
+	if previous != nil && previous.Status == metav1.ConditionUnknown {
+		since = previous.LastTransitionTime.Time
+	}
+	requeue := min(max(interval, now.Sub(since)), maxUnknownRequeueIntervals*interval)
+	if !deadline.IsZero() {
+		requeue = min(requeue, max(deadline.Sub(now), time.Second))
+	}
+	return requeue
 }
 
 // observerTarget names dgd's frontend components for the Observer. dgd must

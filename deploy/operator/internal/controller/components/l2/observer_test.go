@@ -153,7 +153,7 @@ func TestObserverPassesOwnPodsReuseAndEvents(t *testing.T) {
 	observer.Observe(t.Context(), graph)
 	snapshot, _ = observer.Snapshot(graph)
 	require.True(t, snapshot.Pods[1].Reused)
-	routable, _ := snapshot.Conditions(1, Declared{}, clock)
+	routable, _ := snapshot.Conditions(1, Declared{Generation: 1, At: clock}, clock)
 	require.Equal(t, metav1.ConditionTrue, routable.Status)
 	require.False(t, snapshot.Withdrawn(clock.Add(-time.Hour), 1), "a reused reading never proves a withdrawal")
 
@@ -162,7 +162,7 @@ func TestObserverPassesOwnPodsReuseAndEvents(t *testing.T) {
 	observer.Observe(t.Context(), graph)
 	snapshot, _ = observer.Snapshot(graph)
 	require.False(t, snapshot.Pods[1].Known())
-	routable, coverage := snapshot.Conditions(1, Declared{}, clock)
+	routable, coverage := snapshot.Conditions(1, Declared{Generation: 1, At: clock}, clock)
 	require.Equal(t, metav1.ConditionUnknown, routable.Status)
 	require.Equal(t, v1beta1.DGDL2ReasonMetricsUnavailable, routable.Reason)
 	require.Equal(t, metav1.ConditionUnknown, coverage.Status)
@@ -389,7 +389,8 @@ func TestObserverRedeclarationWindow(t *testing.T) {
 
 // D-DEP-12 (SRD MDL-15, OBS-11): a frontend Pod being deleted is read, and
 // marked, so a replica that is shutting down is not counted as one that has
-// not applied the declaration.
+// not applied the declaration; its main container's start is read for the
+// grace of a proxy that lists no Stargate replica.
 func TestObserverMarksTerminatingPods(t *testing.T) {
 	t.Log("A graph whose one frontend Pod is being deleted")
 	scheme := runtime.NewScheme()
@@ -398,6 +399,8 @@ func TestObserverMarksTerminatingPods(t *testing.T) {
 	const graphUID = types.UID("graph-uid")
 	terminating := frontendPod("deployment-pod", "abc12", controllerRef("apps/v1", "ReplicaSet", "graph-frontend-abc12", "rs-uid"))
 	terminating.DeletionTimestamp, terminating.Finalizers = new(metav1.Now()), []string{"example.com/hold"}
+	started := metav1.NewTime(time.Date(2026, 12, 7, 9, 0, 0, 0, time.UTC))
+	terminating.Status.ContainerStatuses = []corev1.ContainerStatus{{Name: "main", State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{StartedAt: started}}}}
 	reader := fake.NewClientBuilder().WithScheme(scheme).
 		WithIndex(&corev1.Pod{}, podcontroller.ComponentIndex, podcontroller.ComponentIndexValues).
 		WithObjects(
@@ -419,4 +422,5 @@ func TestObserverMarksTerminatingPods(t *testing.T) {
 	require.Len(t, snapshot.Pods, 1)
 	require.True(t, snapshot.Pods[0].Running)
 	require.True(t, snapshot.Pods[0].Terminating)
+	require.True(t, started.Time.Equal(snapshot.Pods[0].Started), "the main container's start is read")
 }

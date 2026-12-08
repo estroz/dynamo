@@ -433,7 +433,7 @@ func TestL2PoolWithdrawalAndRedeclarationThroughDGDController(t *testing.T) {
 		secondGeneration = file.Generation
 	}, 20*time.Second, 50*time.Millisecond)
 
-	t.Log("Removing the routing-key label refuses the declaration and withdraws; the pool's objects stay while spec.l2 is set, the declaration empty")
+	t.Log("Removing the routing-key label refuses the declaration and withdraws; after the release L2Routable is NotAccepted and L2Coverage NotRoutable, never removed; the pool's objects stay while spec.l2 is set, the declaration empty")
 	l2SetRoutingKey(t, kube, env.Namespace(), "")
 	membership.set("pool-gateway-0", 0)
 	require.EventuallyWithT(t, func(c *assert.CollectT) {
@@ -444,6 +444,16 @@ func TestL2PoolWithdrawalAndRedeclarationThroughDGDController(t *testing.T) {
 		accepted := meta.FindStatusCondition(source.Status.Conditions, v1beta1.DGDConditionL2Accepted)
 		if assert.NotNil(c, accepted) {
 			assert.Equal(c, v1beta1.DGDL2ReasonNoRoutingKey, accepted.Reason)
+		}
+		routable := meta.FindStatusCondition(source.Status.Conditions, v1beta1.DGDConditionL2Routable)
+		if assert.NotNil(c, routable) {
+			assert.Equal(c, metav1.ConditionFalse, routable.Status)
+			assert.Equal(c, v1beta1.DGDL2ReasonNotAccepted, routable.Reason)
+		}
+		coverage := meta.FindStatusCondition(source.Status.Conditions, v1beta1.DGDConditionL2Coverage)
+		if assert.NotNil(c, coverage) {
+			assert.Equal(c, metav1.ConditionFalse, coverage.Status)
+			assert.Equal(c, v1beta1.DGDL2ReasonNotRoutable, coverage.Reason)
 		}
 		_, declared, err := l2DeclaredFile(t.Context(), kube, key)
 		assert.NoError(c, err)

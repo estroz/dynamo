@@ -301,9 +301,16 @@ func TestL2RemovalInvalidatesEarlierReadings(t *testing.T) {
 			observer.OpenRedeclaration(client.ObjectKeyFromObject(dgd), 1796119200000)
 
 			t.Log("Reconcile the removal: the pass begun before it no longer counts")
-			_, err := reconciler.Reconcile(t.Context(), dgd)
+			result, err := reconciler.Reconcile(t.Context(), dgd)
 			require.Equal(t, test.failAfterSave, err != nil, "reconcile error: %v", err)
 			require.True(t, controllerutil.ContainsFinalizer(dgd, l2.Finalizer))
+
+			t.Log("Also when the removal fails, L2Routable and L2Coverage stay (NotAccepted, NotRoutable), so a failure that comes and goes emits no new events")
+			require.False(t, result.KeepConditions)
+			require.NotNil(t, result.Routable)
+			require.NotNil(t, result.Coverage)
+			require.Equal(t, v1beta1.DGDL2ReasonNotAccepted, result.Routable.Reason)
+			require.Equal(t, v1beta1.DGDL2ReasonNotRoutable, result.Coverage.Reason)
 			_, found = observer.Snapshot(client.ObjectKeyFromObject(dgd))
 			require.False(t, found)
 			_, open := observer.Redeclaration(client.ObjectKeyFromObject(dgd))
@@ -499,6 +506,107 @@ func TestL2StatusLossStillRetiresThePoolObjects(t *testing.T) {
 				err := kube.Get(t.Context(), client.ObjectKey{Namespace: "ns", Name: "graph-l2"}, object)
 				require.Equal(t, test.wantDeleted || !test.objects, apierrors.IsNotFound(err), "%T: %v", object, err)
 			}
+		})
+	}
+}
+
+// D-DEP-12 (SRD MDL-15, OBS-11): an Unknown L2Routable is requeued with a
+// backoff from the time it has been Unknown, between one and four status
+// intervals, and never later than the next set time (the end of a
+// re-declaration window or of the DeclarationNotApplied grace); a known one
+// is not requeued here.
+func TestL2UnknownRequeueBacksOff(t *testing.T) {
+	now := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
+	unknown := metav1.Condition{Status: metav1.ConditionUnknown, Reason: v1beta1.DGDL2ReasonMetricsUnavailable}
+	for _, test := range []struct {
+		name     string
+		previous *metav1.Condition
+		current  metav1.Condition
+		deadline time.Time
+		want     time.Duration
+	}{
+		{name: "known: no requeue", current: metav1.Condition{Status: metav1.ConditionFalse, Reason: v1beta1.DGDL2ReasonNotMember}},
+		{name: "just turned Unknown: one interval", previous: &metav1.Condition{Status: metav1.ConditionTrue}, current: unknown, want: 15 * time.Second},
+		{name: "no earlier condition: one interval", current: unknown, want: 15 * time.Second},
+		{name: "Unknown for 40 s: 40 s", previous: &metav1.Condition{Status: metav1.ConditionUnknown, LastTransitionTime: metav1.NewTime(now.Add(-40 * time.Second))},
+			current: unknown, want: 40 * time.Second},
+		{name: "Unknown for an hour: four intervals", previous: &metav1.Condition{Status: metav1.ConditionUnknown, LastTransitionTime: metav1.NewTime(now.Add(-time.Hour))},
+			current: unknown, want: time.Minute},
+		{name: "a set time comes first", previous: &metav1.Condition{Status: metav1.ConditionUnknown, LastTransitionTime: metav1.NewTime(now.Add(-time.Hour))},
+			current: unknown, deadline: now.Add(20 * time.Second), want: 20 * time.Second},
+		{name: "a set time just passed: a second", current: unknown, deadline: now.Add(-time.Millisecond), want: time.Second},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Log("Decide the requeue")
+			require.Equal(t, test.want, unknownRequeue(test.previous, test.current, 15*time.Second, test.deadline, now))
+		})
+	}
+}
+
+// D-DEP-12 (SRD MDL-15, OBS-11): the conditions the reconciler reports from
+// the Observer. While the pool is not declared (refused, removed, during the
+// withdrawal and after) they are NotAccepted and NotRoutable whatever the
+// replicas report, with no requeue; a replica that has not applied the
+// declaration is Pending, requeued for the end of its grace, so
+// DeclarationNotApplied is reported on time even when no pass reads
+// differently.
+func TestL2MembershipConditionsFromTheObserver(t *testing.T) {
+	for _, test := range []struct {
+		name        string
+		member      bool
+		declared    l2.Declared
+		wantReason  string
+		wantCover   string
+		wantRequeue bool
+	}{
+		{name: "not declared, the replica a member: NotAccepted whatever it reports", member: true,
+			wantReason: v1beta1.DGDL2ReasonNotAccepted, wantCover: v1beta1.DGDL2ReasonNotRoutable},
+		{name: "declared, the replica has not applied it 2 min 50 s in: Pending, requeued at the grace",
+			declared:   l2.Declared{Generation: 1796119300000, At: time.Now().Add(-2*time.Minute - 50*time.Second)},
+			wantReason: v1beta1.DGDL2ReasonPending, wantCover: v1beta1.DGDL2ReasonPending, wantRequeue: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Log("A DGD with one running frontend replica, read once by the Observer")
+			scheme := runtime.NewScheme()
+			require.NoError(t, clientgoscheme.AddToScheme(scheme))
+			require.NoError(t, v1beta1.AddToScheme(scheme))
+			owner := []metav1.OwnerReference{{APIVersion: v1beta1.GroupVersion.String(), Kind: "DynamoGraphDeployment", Name: "graph", UID: "graph-uid", Controller: new(true)}}
+			dgd := &v1beta1.DynamoGraphDeployment{Name: "graph", Namespace: "ns", UID: "graph-uid", Generation: 2,
+				Spec: v1beta1.DynamoGraphDeploymentSpec{Components: []v1beta1.DynamoComponentDeploymentSharedSpec{
+					{ComponentName: "frontend", ComponentType: v1beta1.ComponentTypeFrontend}}}}
+			kube := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(dgd).
+				WithIndex(&corev1.Pod{}, podcontroller.ComponentIndex, podcontroller.ComponentIndexValues).
+				WithObjects(dgd,
+					&v1beta1.DynamoComponentDeployment{Name: "graph-frontend", Namespace: "ns", UID: "dcd-uid", OwnerReferences: owner},
+					&appsv1.Deployment{Name: "graph-frontend", Namespace: "ns", UID: "deploy-uid", OwnerReferences: []metav1.OwnerReference{{
+						APIVersion: v1beta1.GroupVersion.String(), Kind: "DynamoComponentDeployment", Name: "graph-frontend", UID: "dcd-uid", Controller: new(true)}}},
+					&corev1.Pod{Name: "graph-frontend-abc12-x", Namespace: "ns", UID: "pod-uid",
+						Labels: map[string]string{consts.KubeLabelDynamoGraphDeploymentName: "graph", consts.KubeLabelDynamoComponent: "frontend",
+							appsv1.DefaultDeploymentUniqueLabelKey: "abc12"},
+						OwnerReferences: []metav1.OwnerReference{{APIVersion: "apps/v1", Kind: "ReplicaSet", Name: "graph-frontend-abc12", UID: "rs-uid", Controller: new(true)}},
+						Status:          corev1.PodStatus{Phase: corev1.PodRunning, PodIP: "10.0.0.1"}}).Build()
+			membership := newFakeL2Membership()
+			if test.member {
+				membership.set("graph-frontend-abc12-x", 1)
+			} else {
+				membership.withdraw("graph-frontend-abc12-x", l2.WithdrawalDeleted, 1796119200000)
+			}
+			observer := l2.NewObserver(kube, membership.scrape, time.Second)
+			config := &configv1alpha1.OperatorConfiguration{L2: configv1alpha1.L2Configuration{StatusInterval: metav1.Duration{Duration: 15 * time.Second}}}
+			reconciler := newDGDL2Reconciler(kube, nil, config, observer)
+			observer.Track(observerTarget(dgd))
+			observer.Observe(t.Context(), client.ObjectKeyFromObject(dgd))
+
+			t.Log("Derive the conditions and the requeue")
+			routable, coverage, requeue := reconciler.membershipConditions(dgd, test.declared)
+			require.Equal(t, test.wantReason, routable.Reason, routable.Message)
+			require.Equal(t, test.wantCover, coverage.Reason)
+			if !test.wantRequeue {
+				require.Zero(t, requeue)
+				return
+			}
+			require.LessOrEqual(t, requeue, 10*time.Second)
+			require.GreaterOrEqual(t, requeue, time.Second)
 		})
 	}
 }
