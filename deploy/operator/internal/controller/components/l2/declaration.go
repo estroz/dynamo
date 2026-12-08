@@ -28,15 +28,19 @@ const (
 	// DeclarationFileKey is the only key of the declaration ConfigMap and the
 	// file name the frontend reads.
 	DeclarationFileKey = "pool.json"
-
-	// desiredStateActive is pool-link's `desired_state` of a serving pool.
-	desiredStateActive = "active"
 )
 
 // PoolDeclaration is the pool declaration file in pool-link's format
 // (`lib/global/pool-link/src/control/declaration.rs`, `DeclarationFile`).
 // Compatibility kept: field names, value types and rules are pool-link's, and
 // unknown fields are refused there, so nothing else may be added here.
+//
+// D-SG-23 (SRD MDL-07, DSC-11): the declaration carries no desired state.
+// Drains are managed top-down by Stargate (SDD D-SG-23), which holds the drain
+// state and enforces it whatever the pool reports. pool-link still accepts the
+// deprecated keys `desired_state`, `drain_started_unix_ms` and
+// `drain_deadline_unix_ms` and ignores them, so this operator no longer
+// writes them.
 type PoolDeclaration struct {
 	// BackendKind is always BackendKind.
 	BackendKind string `json:"backend_kind"`
@@ -47,8 +51,6 @@ type PoolDeclaration struct {
 	RoutingKey string `json:"routing_key"`
 	// Models are the announced models: at least one, names unique and not blank.
 	Models []DeclaredModel `json:"models"`
-	// DesiredState is always `active` in this slice (see desiredState).
-	DesiredState string `json:"desired_state"`
 	// Weight is the ramp weight in percent, 0 to 100; absent lets Stargate use 100.
 	Weight *int32 `json:"weight,omitempty"`
 	// Generation is the withdrawal-fence generation in Unix milliseconds: the
@@ -86,15 +88,6 @@ type Resolution struct {
 	Message string
 	// Dropped lists the requested features that are not declared.
 	Dropped []DroppedFeature
-}
-
-// The platform drain is out of scope for this slice: no drain source exists
-// yet. When it is designed, it plugs in here and returns `draining` with a
-// deadline for the pools it selects.
-//
-// desiredState returns the declaration's desired state: always `active`.
-func desiredState() string {
-	return desiredStateActive
 }
 
 // D-DEP-03 (SRD MDL-01, SVC-06), D-PRL-02 (SRD PRL-02, DSC-07): no
@@ -304,13 +297,12 @@ func ResolveDeclaration(
 	// D-DEP-16 (SRD BKD-05, BKD-07): supported x allowed x requested.
 	features, dropped := resolveFeatures(spec.Features, platform.AllowedFeatures)
 	declaration := &PoolDeclaration{
-		BackendKind:  BackendKind,
-		Features:     features,
-		RoutingKey:   routingKey,
-		Models:       models,
-		DesiredState: desiredState(),
-		Weight:       spec.Weight,
-		Generation:   generation,
+		BackendKind: BackendKind,
+		Features:    features,
+		RoutingKey:  routingKey,
+		Models:      models,
+		Weight:      spec.Weight,
+		Generation:  generation,
 	}
 	reason := v1beta1.DGDL2ReasonAccepted
 	if len(dropped) > 0 {

@@ -25,19 +25,26 @@ import (
 // parser rules (parsePoolLinkDeclaration) and proves the copy against
 // pool-link's own fixtures (the `declaration_file_*` tests there) before using
 // it on what the operator renders. Keep both in step with declaration.rs.
+//
+// D-SG-23 (SRD MDL-07, DSC-11): drains are managed top-down by Stargate, so
+// pool-link accepts the keys `desired_state`, `drain_started_unix_ms` and
+// `drain_deadline_unix_ms` only as deprecated input and drops them fully: any
+// JSON value is accepted, including null and a wrong type. The copy does no
+// type check and applies no rule to them.
 
 // poolLinkDeclarationFile mirrors pool-link's `DeclarationFile`; unknown fields
 // are refused as `#[serde(deny_unknown_fields)]` does.
 type poolLinkDeclarationFile struct {
-	BackendKind         *string                 `json:"backend_kind"`
-	Features            []string                `json:"features"`
-	RoutingKey          *string                 `json:"routing_key"`
-	Models              *[]poolLinkDeclaredItem `json:"models"`
-	DesiredState        *string                 `json:"desired_state"`
-	DrainStartedUnixMs  *uint64                 `json:"drain_started_unix_ms"`
-	DrainDeadlineUnixMs *uint64                 `json:"drain_deadline_unix_ms"`
-	Weight              *uint8                  `json:"weight"`
-	Generation          *uint64                 `json:"generation"`
+	BackendKind *string                 `json:"backend_kind"`
+	Features    []string                `json:"features"`
+	RoutingKey  *string                 `json:"routing_key"`
+	Models      *[]poolLinkDeclaredItem `json:"models"`
+	// Deprecated and ignored: already-rendered files carry desired_state.
+	DesiredState        json.RawMessage `json:"desired_state"`
+	DrainStartedUnixMs  json.RawMessage `json:"drain_started_unix_ms"`
+	DrainDeadlineUnixMs json.RawMessage `json:"drain_deadline_unix_ms"`
+	Weight              *uint8          `json:"weight"`
+	Generation          *uint64         `json:"generation"`
 }
 
 type poolLinkDeclaredItem struct {
@@ -91,24 +98,6 @@ func parsePoolLinkDeclaration(file string) error {
 		return errors.New("too many models")
 	}
 
-	// Desired state and drain fields.
-	state := "active"
-	if parsed.DesiredState != nil {
-		state = *parsed.DesiredState
-	}
-	switch state {
-	case "active":
-		if parsed.DrainStartedUnixMs != nil || parsed.DrainDeadlineUnixMs != nil {
-			return errors.New("need desired_state draining")
-		}
-	case "draining":
-		if parsed.DrainStartedUnixMs == nil && parsed.DrainDeadlineUnixMs == nil {
-			return errors.New("draining pool needs a deadline")
-		}
-	default:
-		return errors.New("unknown variant")
-	}
-
 	// Routing key, weight and generation.
 	if parsed.RoutingKey != nil && *parsed.RoutingKey == "" {
 		return errors.New("routing_key must not be empty")
@@ -122,7 +111,7 @@ func parsePoolLinkDeclaration(file string) error {
 	return nil
 }
 
-// D-PRL-06 (SRD DSC-11), D-DEP-11 (SRD MDL-15): the Go copy agrees with
+// D-SG-23 (SRD DSC-11), D-DEP-11 (SRD MDL-15): the Go copy agrees with
 // pool-link on pool-link's own fixtures.
 func TestPoolLinkRuleCopyMatchesPoolLinkFixtures(t *testing.T) {
 	t.Log("Accept the every-field fixture and the minimal fixture of declaration_file_parses_every_field")
@@ -141,6 +130,13 @@ func TestPoolLinkRuleCopyMatchesPoolLinkFixtures(t *testing.T) {
 			"generation": 1796083200000
 		}`,
 		`{"models": [{"name": "model-a"}]}`,
+		// The deprecated drain keys are accepted and ignored, alone or together.
+		`{"desired_state": "draining", "models": [{"name": "a"}]}`,
+		`{"drain_deadline_unix_ms": 5, "models": [{"name": "a"}]}`,
+		`{"desired_state": "active", "drain_started_unix_ms": 1, "models": [{"name": "a"}]}`,
+		// Odd values are dropped too: no type check on the deprecated keys.
+		`{"desired_state": 7, "drain_deadline_unix_ms": "x", "models": [{"name": "a"}]}`,
+		`{"desired_state": null, "drain_started_unix_ms": -1, "drain_deadline_unix_ms": {"a": [1]}, "models": [{"name": "a"}]}`,
 	} {
 		require.NoError(t, parsePoolLinkDeclaration(accepted), accepted)
 	}
@@ -154,8 +150,6 @@ func TestPoolLinkRuleCopyMatchesPoolLinkFixtures(t *testing.T) {
 		`{"backend_kind": "openai_http", "models": [{"name": "a"}]}`,
 		`{"backend_kind": "triton", "models": [{"name": "a"}]}`,
 		`{"routing_key": "", "models": [{"name": "a"}]}`,
-		`{"desired_state": "draining", "models": [{"name": "a"}]}`,
-		`{"drain_deadline_unix_ms": 5, "models": [{"name": "a"}]}`,
 		`{"weight": 101, "models": [{"name": "a"}]}`,
 		`{"generation": 0, "models": [{"name": "a"}]}`,
 		`{"generation": -1, "models": [{"name": "a"}]}`,

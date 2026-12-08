@@ -289,7 +289,7 @@ func TestL2PoolDeclarationThroughDGDController(t *testing.T) {
 	require.GreaterOrEqual(t, firstGeneration, uint64(source.CreationTimestamp.UnixMilli()))
 	require.Equal(t, l2.PoolDeclaration{
 		BackendKind: "dynamo", Features: []string{"kv_aware_selection"}, RoutingKey: "function-42",
-		Models: []l2.DeclaredModel{{Name: "Qwen/Qwen3-0.6B"}}, DesiredState: "active", Generation: firstGeneration,
+		Models: []l2.DeclaredModel{{Name: "Qwen/Qwen3-0.6B"}}, Generation: firstGeneration,
 	}, file)
 	require.True(t, metav1.IsControlledBy(declaration, source))
 	require.Equal(t, "dynamo-operator", declaration.Labels["app.kubernetes.io/managed-by"])
@@ -1024,7 +1024,7 @@ func TestL2TenantGenerationIsNeverAdopted(t *testing.T) {
 			if err := kube.Get(t.Context(), client.ObjectKey{Namespace: env.Namespace(), Name: "tenant-l2"}, configMap); err != nil {
 				return err
 			}
-			configMap.Data[l2.DeclarationFileKey] = `{"backend_kind":"dynamo","routing_key":"function-13","models":[{"name":"Qwen/Qwen3-0.6B"}],"desired_state":"active","generation":` + tenantGeneration + `}`
+			configMap.Data[l2.DeclarationFileKey] = `{"backend_kind":"dynamo","routing_key":"function-13","models":[{"name":"Qwen/Qwen3-0.6B"}],"generation":` + tenantGeneration + `}`
 			return kube.Update(t.Context(), configMap)
 		}))
 		require.EventuallyWithT(t, func(c *assert.CollectT) {
