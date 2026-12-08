@@ -2,14 +2,20 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! The pool declaration: what every replica of a pool announces in `poolHello` (SDD 3.6,
-//! D-PRL-01, D-PRL-06; SDD 3.4, D-SG-23).
+//! D-PRL-01; D-PRL-02 for its generation; SDD 2.1, D-DEP-01 for the one reader both proxies use).
+//! SRD PRL-01, DSC-04, MDL-10, PRL-02, DSC-07, PRC-03.
 //!
 //! Every replica of a pool reads the same declaration (the L2 pool chart's values or a field on
 //! the DGD's frontend, mounted as a file) and announces it on each control stream. The replica's
 //! own identity (replica ID, incarnation) and the connected Stargate replicas are added per stream
 //! by the relay role.
 //!
-//! # The declaration file (D-PRL-06, D-DEP-01)
+//! The declaration carries no desired state (SDD 0.62: D-PRL-06 retired). Drains are managed
+//! top-down: Stargate holds them from the L2 control plane and tells the proxy with its `drain`
+//! control frame (SDD 3.4, D-SG-23), and `poolHello` announces no desired state (its deprecated
+//! `desiredState` and `drainDeadlineUnixMs` stay unset).
+//!
+//! # The declaration file (D-PRL-01, D-DEP-01)
 //!
 //! Both pool proxies read the same file format, so its reader and parser are here, once
 //! ([`read_declaration`], [`PoolDeclaration::parse`], [`PoolDeclaration::check_announcement_size`]).
@@ -21,7 +27,6 @@
 //!   "features": ["kv_aware_selection"],
 //!   "routing_key": "team-a",
 //!   "models": [{"name": "Qwen/Qwen3-0.6B", "metadata": {"tier": "standard"}}],
-//!   "desired_state": "active",
 //!   "weight": 100,
 //!   "generation": 1796083200000
 //! }
@@ -35,10 +40,6 @@
 //! - `routing_key`: optional, not empty.
 //! - `models`: required, at least one; names unique and not blank; `metadata` an optional
 //!   string map, announced sorted by key.
-//! - `desired_state`: `active` (default) or `draining`. A draining pool needs
-//!   `drain_deadline_unix_ms`, or `drain_started_unix_ms`, from which the deadline is the start
-//!   plus [`DEFAULT_POOL_DRAIN`], so every replica announces the same deadline (D-SG-23); an
-//!   active one may have neither.
 //! - `weight`: optional, 0 to 100 (D-SG-25).
 //! - `generation`: optional, at least 1 (D-PRL-02, D-DEP-03). Set by the automation that
 //!   delivers the declaration, never written by the pool's owner (SRD MDL-13: the declaration
@@ -50,6 +51,12 @@
 //!   Stargate can refuse a sibling's late announcement of a withdrawn declaration, and a
 //!   recreated declaration (a higher generation) rejoins without a restart
 //!   ([`crate::control::RelayRole::set_declaration`]).
+//! - Deprecated, accepted and ignored: `desired_state`, `drain_started_unix_ms` and
+//!   `drain_deadline_unix_ms`. Any JSON value is accepted for each (`null`, `"bogus"`, an object)
+//!   and dropped, unchecked: files rendered before drains moved top-down (D-SG-23) carry
+//!   `"desired_state": "active"`, and such a file must keep loading through an upgrade, whatever
+//!   it says. A `draining` value drains nothing; drain a pool through the L2 control plane. Every
+//!   other unknown key is still refused.
 //!
 //! A file is read with a bound of [`MAX_DECLARATION_FILE_BYTES`] (256 KiB, the control-frame cap:
 //! a declaration must fit one `poolHello` anyway, and its JSON is no smaller than the frame's
@@ -60,20 +67,22 @@
 //!
 //! Compatibility kept: this is the format the Dynamo frontend's `l2::config::PoolConfig` read
 //! (ai-dynamo/dynamo `l2/frontend`) and Pylon's copy of it (nvcf `pylon-lib/src/l2/declaration.rs`),
-//! field for field and rule for rule; those copies move here.
+//! field for field and rule for rule; those copies move here. Since the drain keys were
+//! deprecated, every file those readers accepted still parses (their drain keys ignored), and so
+//! do files with any value for those keys. The operators' Go conformance copies of this parser
+//! follow the same rule.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use serde::Deserialize;
+use serde::de::IgnoredAny;
 
 use crate::control::RelayError;
 use crate::names::{BackendKind, Feature, parse_declared_features};
 use crate::wire::control::{
-    ControlFrame, DesiredState, MAX_CONNECTED_STARGATES, MAX_CONTROL_FRAME_BYTES,
-    MAX_METADATA_ENTRIES_PER_MODEL, MAX_MODELS_PER_FRAME, MAX_POOL_WEIGHT, ModelAnnouncement,
-    PoolHello, encode_control_frame,
+    ControlFrame, MAX_CONNECTED_STARGATES, MAX_CONTROL_FRAME_BYTES, MAX_METADATA_ENTRIES_PER_MODEL,
+    MAX_MODELS_PER_FRAME, MAX_POOL_WEIGHT, ModelAnnouncement, PoolHello, encode_control_frame,
 };
 
 /// Largest declaration file read: the control-frame cap (256 KiB, [`MAX_CONTROL_FRAME_BYTES`]).
@@ -134,8 +143,8 @@ pub struct ReadDeclaration {
     pub unknown_features: Vec<String>,
 }
 
-// D-PRL-06 (SRD DSC-11), D-DEP-01 (SRD PRC-03): one bounded, strict reader for both pool proxies,
-// at startup and for their file watchers.
+// D-PRL-01 (SRD PRL-01, DSC-04, MDL-10), D-DEP-01 (SRD PRC-03): one bounded, strict reader for
+// both pool proxies, at startup and for their file watchers.
 /// Reads the declaration file at `path` for a proxy of `backend_kind` whose replica ID is
 /// `replica_id`: at most [`MAX_DECLARATION_FILE_BYTES`] (a file that grows past the cap is
 /// refused without being read whole), strictly UTF-8, parsed ([`PoolDeclaration::parse`]) and
@@ -188,12 +197,15 @@ struct DeclarationFile {
     #[serde(default)]
     routing_key: Option<String>,
     models: Vec<DeclarationFileModel>,
-    #[serde(default)]
-    desired_state: DesiredStateName,
-    #[serde(default)]
-    drain_started_unix_ms: Option<u64>,
-    #[serde(default)]
-    drain_deadline_unix_ms: Option<u64>,
+    // D-SG-23 (SRD MDL-07, DSC-11): deprecated keys, accepted with any value and dropped, so files
+    // rendered before drains moved top-down keep loading. `IgnoredAny` reads and discards any
+    // JSON value, `null` included; `deny_unknown_fields` still refuses every other key.
+    #[serde(default, rename = "desired_state")]
+    _desired_state: Option<IgnoredAny>,
+    #[serde(default, rename = "drain_started_unix_ms")]
+    _drain_started_unix_ms: Option<IgnoredAny>,
+    #[serde(default, rename = "drain_deadline_unix_ms")]
+    _drain_deadline_unix_ms: Option<IgnoredAny>,
     #[serde(default)]
     weight: Option<u8>,
     #[serde(default)]
@@ -208,20 +220,7 @@ struct DeclarationFileModel {
     metadata: BTreeMap<String, String>,
 }
 
-#[derive(Debug, Default, Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum DesiredStateName {
-    #[default]
-    Active,
-    Draining,
-}
-
-// D-SG-23 (SRD MDL-07, UC-3): the drain deadline when the declaration names none.
-/// Drain length when a draining declaration gives no deadline: 5 minutes after the drain
-/// started, the same default as Stargate's (`PoolControlConfig::DEFAULT_DRAIN_DEADLINE`).
-pub const DEFAULT_POOL_DRAIN: Duration = Duration::from_secs(5 * 60);
-
-// D-PRL-01 (SRD PRL-01, DSC-04, MDL-10), D-PRL-06 (SRD DSC-11): the pool-level announcement.
+// D-PRL-01 (SRD PRL-01, DSC-04, MDL-10): the pool-level announcement.
 /// The pool's declaration: every field of `poolHello` that is the same on all of the pool's
 /// replicas.
 ///
@@ -240,13 +239,6 @@ pub struct PoolDeclaration {
     pub routing_key: Option<String>,
     /// Models the pool serves, with their metadata. Names must be unique and not empty.
     pub models: Vec<ModelAnnouncement>,
-    /// The pool's desired state (D-PRL-06). Never a replica's own state: a replica that shuts
-    /// down reports its models as draining instead ([`crate::control::RelayRole`]).
-    pub desired_state: DesiredState,
-    /// Drain deadline, Unix milliseconds. Required when `desired_state` is draining and absent
-    /// otherwise: computed once from the declaration ([`Self::draining`]), so every replica, and
-    /// every Stargate replica, gets the same deadline.
-    pub drain_deadline_unix_ms: Option<u64>,
     /// Ramp weight in percent, 0 to 100 (D-SG-25); `None` is unknown (Stargate reads 100).
     pub weight: Option<u8>,
     /// Generation of the declaration, at least 1 (D-PRL-02): set by the automation that
@@ -261,8 +253,8 @@ pub struct PoolDeclaration {
 }
 
 impl PoolDeclaration {
-    /// An active pool of `backend_kind` serving `models`, with no features, no routing key and
-    /// no weight.
+    /// A pool of `backend_kind` serving `models`, with no features, no routing key, no weight and
+    /// no generation.
     pub fn new<I, S>(backend_kind: BackendKind, models: I) -> Self
     where
         I: IntoIterator<Item = S>,
@@ -279,22 +271,9 @@ impl PoolDeclaration {
                     metadata: Vec::new(),
                 })
                 .collect(),
-            desired_state: DesiredState::Active,
-            drain_deadline_unix_ms: None,
             weight: None,
             generation: None,
         }
-    }
-
-    // D-SG-23 (SRD MDL-07), D-PRL-06 (SRD DSC-11): one deadline for every replica.
-    /// This declaration, draining: the deadline is `deadline_unix_ms` when the declaration names
-    /// one, else the drain's start plus [`DEFAULT_POOL_DRAIN`]. Both inputs come from the
-    /// declaration, so every replica computes the same deadline.
-    pub fn draining(mut self, started_unix_ms: u64, deadline_unix_ms: Option<u64>) -> Self {
-        let default = started_unix_ms.saturating_add(DEFAULT_POOL_DRAIN.as_millis() as u64);
-        self.desired_state = DesiredState::Draining;
-        self.drain_deadline_unix_ms = Some(deadline_unix_ms.unwrap_or(default));
-        self
     }
 
     /// Checks the rules on the fields, plus the wire limits of `poolHello` (at most
@@ -325,15 +304,6 @@ impl PoolDeclaration {
                 ));
             }
         }
-        match (self.desired_state, self.drain_deadline_unix_ms) {
-            (DesiredState::Draining, None) => {
-                return invalid("a draining declaration needs a drain deadline".to_owned());
-            }
-            (DesiredState::Active, Some(_)) => {
-                return invalid("a drain deadline needs a draining declaration".to_owned());
-            }
-            _ => {}
-        }
         if self.weight.is_some_and(|weight| weight > MAX_POOL_WEIGHT) {
             return invalid(format!("weight must be at most {MAX_POOL_WEIGHT}"));
         }
@@ -344,10 +314,11 @@ impl PoolDeclaration {
         Ok(())
     }
 
-    // D-PRL-06 (SRD DSC-11), D-DEP-01 (SRD PRC-03): one parser for both pool proxies.
+    // D-PRL-01 (SRD PRL-01, DSC-04, MDL-10), D-DEP-01 (SRD PRC-03): one parser for both pool
+    // proxies.
     /// Parses and validates a declaration in the file format (module docs) for a proxy of
-    /// `backend_kind`: the file's kind defaults to it and must equal it. Fails with a message
-    /// naming the broken rule.
+    /// `backend_kind`: the file's kind defaults to it and must equal it. The deprecated drain keys
+    /// are accepted with any value and ignored. Fails with a message naming the broken rule.
     pub fn parse(json: &str, backend_kind: BackendKind) -> Result<ParsedDeclaration, String> {
         let file: DeclarationFile =
             serde_json::from_str(json).map_err(|error| error.to_string())?;
@@ -364,34 +335,6 @@ impl PoolDeclaration {
         if file.models.iter().any(|model| model.name.trim().is_empty()) {
             return Err("model names must not be empty".to_owned());
         }
-        // D-SG-23 (SRD MDL-07), D-PRL-06 (SRD DSC-11): one deadline, computed from the file, so
-        // every replica announces the same one.
-        let (desired_state, drain_deadline_unix_ms) = match file.desired_state {
-            DesiredStateName::Active => {
-                if file.drain_started_unix_ms.is_some() || file.drain_deadline_unix_ms.is_some() {
-                    return Err(
-                        "drain_started_unix_ms and drain_deadline_unix_ms need desired_state \
-                         draining"
-                            .to_owned(),
-                    );
-                }
-                (DesiredState::Active, None)
-            }
-            DesiredStateName::Draining => {
-                let deadline = file.drain_deadline_unix_ms.or_else(|| {
-                    file.drain_started_unix_ms.map(|started| {
-                        started.saturating_add(DEFAULT_POOL_DRAIN.as_millis() as u64)
-                    })
-                });
-                let Some(deadline) = deadline else {
-                    return Err(
-                        "a draining pool needs drain_deadline_unix_ms or drain_started_unix_ms"
-                            .to_owned(),
-                    );
-                };
-                (DesiredState::Draining, Some(deadline))
-            }
-        };
         let declared = parse_declared_features(&file.features);
         let declaration = Self {
             backend_kind: declared_kind,
@@ -405,8 +348,6 @@ impl PoolDeclaration {
                     metadata: model.metadata.into_iter().collect(),
                 })
                 .collect(),
-            desired_state,
-            drain_deadline_unix_ms,
             weight: file.weight,
             generation: file.generation,
         };
@@ -449,7 +390,8 @@ impl PoolDeclaration {
     // D-PRL-01 (SRD PRL-01, DSC-04, MDL-10), D-DSC-05 (SRD DSC-05, OBS-11): the frame.
     /// The `poolHello` for one control stream: this declaration plus the stream's replica ID and
     /// incarnation (the handshake's), `revision`, and the connected Stargate IDs (at most
-    /// `MAX_CONNECTED_STARGATES`; more are left out).
+    /// `MAX_CONNECTED_STARGATES`; more are left out). The deprecated desired state and drain
+    /// deadline are left unset (D-SG-23): Stargate ignores them.
     pub(crate) fn hello(
         &self,
         replica_id: &str,
@@ -470,8 +412,9 @@ impl PoolDeclaration {
                 .collect(),
             routing_key: self.routing_key.clone(),
             models: self.models.clone(),
-            desired_state: Some(self.desired_state),
-            drain_deadline_unix_ms: self.drain_deadline_unix_ms,
+            // D-SG-23 (SRD MDL-07, DSC-11): drains come top-down; the deprecated fields stay unset.
+            desired_state: None,
+            drain_deadline_unix_ms: None,
             weight: self.weight,
             connected_stargates,
             declaration_generation: self.generation,
@@ -502,7 +445,8 @@ mod tests {
         assert_eq!(hello.features, ["kv_aware_selection", "stateful_responses"]);
         assert_eq!(hello.routing_key.as_deref(), Some("team-a"));
         assert_eq!(hello.models.len(), 2);
-        assert_eq!(hello.desired_state, Some(DesiredState::Active));
+        // D-SG-23 (SRD MDL-07, DSC-11): no desired state is announced (deprecated fields unset).
+        assert_eq!(hello.desired_state, None);
         assert_eq!(hello.drain_deadline_unix_ms, None);
         assert_eq!(hello.weight, Some(40));
         assert_eq!(hello.connected_stargates, ["us-east/sg-0"]);
@@ -519,35 +463,14 @@ mod tests {
         );
     }
 
-    // D-SG-23 (SRD MDL-07), D-PRL-06 (SRD DSC-11): the deadline is computed from the declaration.
-    #[test]
-    fn draining_declaration_always_has_a_deadline() {
-        let draining = declaration().draining(1_000, None);
-        assert_eq!(draining.desired_state, DesiredState::Draining);
-        assert_eq!(draining.drain_deadline_unix_ms, Some(1_000 + 300_000));
-        assert_eq!(
-            declaration()
-                .draining(1_000, Some(5_000))
-                .drain_deadline_unix_ms,
-            Some(5_000)
-        );
-        draining.validate().unwrap();
-    }
-
     #[test]
     fn validate_rejects_each_broken_rule() {
         type Break = fn(&mut PoolDeclaration);
-        let cases: [(&str, Break); 8] = [
+        let cases: [(&str, Break); 6] = [
             ("routing_key", |d| d.routing_key = Some(String::new())),
             ("must not be empty", |d| d.models[0].name.clear()),
             ("declared twice", |d| {
                 d.models[1].name = "model-a".to_owned()
-            }),
-            ("needs a drain deadline", |d| {
-                d.desired_state = DesiredState::Draining
-            }),
-            ("needs a draining declaration", |d| {
-                d.drain_deadline_unix_ms = Some(1)
             }),
             ("weight", |d| d.weight = Some(101)),
             ("metadata", |d| {
@@ -572,7 +495,7 @@ mod tests {
         file
     }
 
-    // D-PRL-01 (SRD PRL-01, DSC-04), D-PRL-06 (SRD DSC-11): every field of the file format.
+    // D-PRL-01 (SRD PRL-01, DSC-04), D-DEP-01 (SRD PRC-03): every field of the file format.
     #[test]
     fn declaration_file_parses_every_field() {
         let parsed = PoolDeclaration::parse(
@@ -584,8 +507,6 @@ mod tests {
                     {"name": "model-a", "metadata": {"z": "1", "a": "2"}},
                     {"name": "model-b"}
                 ],
-                "desired_state": "draining",
-                "drain_started_unix_ms": 1000,
                 "weight": 40,
                 "generation": 1796083200000
             }"#,
@@ -608,8 +529,6 @@ mod tests {
                 ("z".to_owned(), "1".to_owned())
             ]
         );
-        assert_eq!(declaration.desired_state, DesiredState::Draining);
-        assert_eq!(declaration.drain_deadline_unix_ms, Some(1000 + 300_000));
         assert_eq!(declaration.weight, Some(40));
         // D-PRL-02 (SRD PRL-02, DSC-07): a creation time in Unix milliseconds, not capped low.
         assert_eq!(declaration.generation, Some(1_796_083_200_000));
@@ -620,8 +539,6 @@ mod tests {
             "no generation stamped"
         );
         assert_eq!(minimal.declaration.backend_kind, BackendKind::Dynamo);
-        assert_eq!(minimal.declaration.desired_state, DesiredState::Active);
-        assert_eq!(minimal.declaration.drain_deadline_unix_ms, None);
         assert!(minimal.declaration.features.is_empty());
 
         // The kind defaults to the reader's.
@@ -651,14 +568,6 @@ mod tests {
                 r#"{"routing_key": "", "models": [{"name": "a"}]}"#,
                 "routing_key",
             ),
-            (
-                r#"{"desired_state": "draining", "models": [{"name": "a"}]}"#,
-                "draining pool needs",
-            ),
-            (
-                r#"{"drain_deadline_unix_ms": 5, "models": [{"name": "a"}]}"#,
-                "need desired_state draining",
-            ),
             (r#"{"weight": 101, "models": [{"name": "a"}]}"#, "weight"),
             (
                 r#"{"generation": 0, "models": [{"name": "a"}]}"#,
@@ -680,6 +589,45 @@ mod tests {
             let error = PoolDeclaration::parse(json, BackendKind::Dynamo).unwrap_err();
             assert!(error.contains(expected), "{json}: {error}");
         }
+    }
+
+    // D-SG-23 (SRD MDL-07, DSC-11), D-DEP-01 (SRD PRC-03): the deprecated drain keys are accepted
+    // with any value, `null` and wrong types included, and change nothing; files rendered before
+    // drains moved top-down keep loading. Any other unknown key is still refused.
+    #[test]
+    fn deprecated_drain_keys_are_accepted_and_ignored() {
+        let plain = PoolDeclaration::parse(MINIMAL, BackendKind::Dynamo)
+            .unwrap()
+            .declaration;
+        for keys in [
+            r#""desired_state": "active""#,
+            r#""desired_state": "draining""#,
+            r#""desired_state": "draining", "drain_started_unix_ms": 1000"#,
+            r#""desired_state": "draining", "drain_deadline_unix_ms": 5"#,
+            r#""drain_deadline_unix_ms": 5"#,
+            r#""desired_state": "bogus""#,
+            r#""desired_state": null, "drain_started_unix_ms": null, "drain_deadline_unix_ms": null"#,
+            r#""desired_state": 7, "drain_started_unix_ms": "soon", "drain_deadline_unix_ms": -1"#,
+            r#""desired_state": {"state": "draining"}, "drain_deadline_unix_ms": [1, 2]"#,
+            r#""drain_started_unix_ms": 1.5, "drain_deadline_unix_ms": true"#,
+        ] {
+            let json = format!(r#"{{"models": [{{"name": "model-a"}}], {keys}}}"#);
+            let parsed = PoolDeclaration::parse(&json, BackendKind::Dynamo)
+                .unwrap_or_else(|error| panic!("{json}: {error}"));
+            assert_eq!(parsed.declaration, plain, "{json}");
+            let hello = parsed.declaration.hello("pod-1", 1, 1, Vec::new());
+            assert_eq!(
+                (hello.desired_state, hello.drain_deadline_unix_ms),
+                (None, None),
+                "{json}"
+            );
+        }
+        let error = PoolDeclaration::parse(
+            r#"{"models": [{"name": "a"}], "desired_states": "active"}"#,
+            BackendKind::Dynamo,
+        )
+        .unwrap_err();
+        assert!(error.contains("unknown field"), "{error}");
     }
 
     #[test]

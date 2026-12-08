@@ -137,7 +137,8 @@ pub enum RolePhase {
     /// Announcing the pool and publishing state.
     Serving,
     /// This replica is shutting down: every model is reported as draining
-    /// ([`RelayRole::report_replica_draining`]). The pool's desired state is unchanged.
+    /// ([`RelayRole::report_replica_draining`]). The pool itself is not drained: that is
+    /// Stargate's, top-down ([`RelayRole::pool_drain`]).
     ReplicaDraining,
     /// The pool's declaration was deleted, and nothing more is announced until a declaration
     /// with a generation above `generation` arrives. Either this replica read the deletion and
@@ -626,7 +627,7 @@ impl RelayRoleBuilder {
             self.declaration.validate()?;
         }
         self.timing.validate()?;
-        // D-PRL-02 (SRD PRL-02, DSC-07), D-PRL-06 (SRD DSC-11): without a declaration there is
+        // D-PRL-02 (SRD PRL-02, DSC-07), D-PRL-01 (SRD PRL-01, DSC-04): without a declaration there is
         // nothing to announce: the role starts withdrawn.
         let phase = if self.undeclared {
             RolePhase::Withdrawn {
@@ -681,7 +682,7 @@ impl RelayRole {
         }
     }
 
-    // D-PRL-02 (SRD PRL-02, DSC-07), D-PRL-06 (SRD DSC-11): a proxy whose declaration file does
+    // D-PRL-02 (SRD PRL-02, DSC-07), D-PRL-01 (SRD PRL-01, DSC-04): a proxy whose declaration file does
     // not exist yet.
     /// A builder for the role of a replica of a `backend_kind` pool whose declaration does not
     /// exist yet (for example a declaration file not mounted yet). The role starts
@@ -720,7 +721,8 @@ impl RelayRole {
         self.shared.declaration.borrow().clone()
     }
 
-    // D-PRL-06 (SRD DSC-11): the declaration changed; announced again on every stream.
+    // D-PRL-01 (SRD PRL-01, DSC-04, MDL-10): the declaration changed; announced again on every
+    // stream.
     // D-PRL-02 (SRD PRL-02, DSC-07): a higher generation ends a withdrawal.
     /// Replaces the declaration (for example when the mounted declaration file changed). Every
     /// control stream sends `poolHello` again if anything differs, then the state of models it
@@ -984,8 +986,8 @@ impl RelayRole {
     // D-PRL-02 (SRD PRL-02, DSC-07), D-PXY-06 (SRD PXY-09, MDL-09): a replica's own shutdown.
     /// Starts this replica's shutdown: every control stream sends a `stateUpdate` reporting
     /// every declared model as `draining`, and keeps reporting them so. Stargate then sends this
-    /// replica no new requests; the pool's other replicas take them. Neither `withdraw` nor a
-    /// draining desired state is sent: both act on the whole pool.
+    /// replica no new requests; the pool's other replicas take them. `withdraw` is not sent: it
+    /// acts on the whole pool.
     ///
     /// Waits, up to `timeout`, until Stargate answered that update on every open control stream;
     /// returns whether it did. Then cancel the tunnel client's shutdown token: its tunnels refuse

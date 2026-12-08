@@ -11,13 +11,14 @@
 //!
 //! Implements:
 //! - SDD 3.6, D-PRL-01 (SRD PRL-01, DSC-04, MDL-10): `poolHello` with the declaration
-//!   ([`PoolDeclaration`]: backend kind, features, routing key, models, desired state with
-//!   deadline, weight), the handshake's replica ID and incarnation, and a fresh revision; sent
-//!   first on each stream and again whenever an announced field changes.
+//!   ([`PoolDeclaration`]: backend kind, features, routing key, models, weight, generation), the
+//!   handshake's replica ID and incarnation, and a fresh revision; sent first on each stream and
+//!   again whenever an announced field changes. No desired state is announced (D-PRL-06 retired,
+//!   SDD 0.62): the deprecated `desiredState` and `drainDeadlineUnixMs` stay unset.
 //! - SDD 3.6, D-PRL-02 (SRD PRL-02, DSC-07): the stream is the lease renewal; `withdraw` only
 //!   when the declaration is deleted ([`RelayRole::withdraw`]); a replica's own shutdown reports
 //!   its models as draining and finishes the stream after the in-flight work
-//!   ([`RelayRole::report_replica_draining`]), never `withdraw` or a draining desired state. A
+//!   ([`RelayRole::report_replica_draining`]), never `withdraw`. A
 //!   restarted process presents a new incarnation (the client's handshake). Withdrawal is fenced
 //!   by declaration generation: the declaration's `generation` (an opaque rising number set by
 //!   the automation, D-DEP-03; see [`PoolDeclaration::generation`]) is sent in every `poolHello`
@@ -87,7 +88,8 @@
 //!   drain goes when the stream ends. The start, a change and the end of the pool drain are
 //!   logged at `info` with the drain entries' names and the deadline, and `drain` frames are
 //!   counted ([`RelayStats::drains_received`]). A `drain` takes no slot of the ack window and is
-//!   not answered.
+//!   not answered. The pool declaration carries no desired state any more, and `poolHello`
+//!   announces none (D-PRL-06 retired, SDD 0.62).
 //! - SDD 3.5, D-PXY-13 (SRD PXY-12, PRC-03): building a role starts nothing; each stream runs in
 //!   the task the client starts for it, and no other task is spawned. No `dynamo` feature is
 //!   needed, so Pylon links it (PXY-12).
@@ -214,9 +216,8 @@ mod session;
 pub(crate) mod tests;
 
 pub use declaration::{
-    ANNOUNCEMENT_STARGATE_ID_BYTES, DEFAULT_POOL_DRAIN, DeclarationFileError,
-    MAX_DECLARATION_FILE_BYTES, ParsedDeclaration, PoolDeclaration, ReadDeclaration,
-    read_declaration,
+    ANNOUNCEMENT_STARGATE_ID_BYTES, DeclarationFileError, MAX_DECLARATION_FILE_BYTES,
+    ParsedDeclaration, PoolDeclaration, ReadDeclaration, read_declaration,
 };
 pub use refusals::{
     REFUSAL_CODES, REFUSAL_INVALID_ANNOUNCEMENT, REFUSAL_NOT_AUTHORIZED, REFUSAL_OTHER,

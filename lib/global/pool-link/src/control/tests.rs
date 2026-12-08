@@ -52,7 +52,7 @@ use crate::client::{
 use crate::names::{BackendKind, Feature};
 use crate::state::PoolShare;
 use crate::wire::control::{
-    Admission, ControlFrame, DesiredState, Drain, GoAway, ModelState, ModelStats, ModelStatus,
+    Admission, ControlFrame, Drain, GoAway, ModelState, ModelStats, ModelStatus,
     read_control_frame, write_control_frame,
 };
 use crate::wire::{HandshakeAck, HandshakeRequest};
@@ -618,7 +618,8 @@ async fn hello_then_full_state() {
     assert_eq!(hello.routing_key.as_deref(), Some("team-a"));
     let names: Vec<_> = hello.models.iter().map(|m| m.name.as_str()).collect();
     assert_eq!(names, [MODEL_A, MODEL_B]);
-    assert_eq!(hello.desired_state, Some(DesiredState::Active));
+    // D-SG-23 (SRD MDL-07, DSC-11): no desired state is announced.
+    assert_eq!(hello.desired_state, None);
     assert_eq!(hello.drain_deadline_unix_ms, None);
     assert_eq!(hello.weight, Some(50));
     assert_eq!(hello.connected_stargates, [STARGATE_ID]);
@@ -1872,7 +1873,7 @@ fn stream_drains_merge_into_the_pool_drain() {
 }
 
 // D-PRL-02 (SRD PRL-02, DSC-07), D-PXY-06 (SRD PXY-09, MDL-09): a replica's shutdown reports every
-// model as draining (never withdraw, never a draining desired state), refuses new streams,
+// model as draining (never withdraw), refuses new streams,
 // finishes the in-flight request, then finishes the control stream.
 #[tokio::test]
 async fn replica_shutdown_reports_draining_then_finishes_the_stream() {
@@ -1984,8 +1985,9 @@ async fn connected_stargate_changes_are_announced() {
     within(serving).await.unwrap();
 }
 
-// D-PRL-06 (SRD DSC-11), D-PRL-01 (SRD PRL-01): a declaration change is announced on every stream,
-// then the state of models not published yet; an invalid declaration is refused.
+// D-PRL-01 (SRD PRL-01, DSC-04, MDL-10): a declaration change (weight, features, a model) is
+// announced on every stream, then the state of models not published yet; an invalid declaration
+// is refused.
 #[tokio::test]
 async fn declaration_changes_are_announced() {
     let harness = harness();
@@ -1993,7 +1995,9 @@ async fn declaration_changes_are_announced() {
     opening(&mut acceptor).await;
     harness.load.set("model-c", 4, 4);
 
-    let mut changed = declaration().draining(now_unix_ms(), None);
+    let mut changed = declaration();
+    changed.weight = Some(80);
+    changed.features.push(Feature::StatefulResponses);
     changed
         .models
         .push(crate::wire::control::ModelAnnouncement {
@@ -2003,14 +2007,15 @@ async fn declaration_changes_are_announced() {
     harness.role.set_declaration(changed.clone()).unwrap();
     let announced = acceptor.frame().await;
     let hello = hello(&announced);
-    assert_eq!(hello.desired_state, Some(DesiredState::Draining));
-    assert_eq!(hello.drain_deadline_unix_ms, changed.drain_deadline_unix_ms);
+    assert_eq!(hello.weight, Some(80));
+    assert_eq!(hello.features, ["kv_aware_selection", "stateful_responses"]);
     assert_eq!(hello.models.len(), 3);
+    assert_eq!(hello.desired_state, None);
     let state = acceptor.frame().await;
     assert_eq!(models(&state), ["model-c"], "only the newly declared model");
 
     let mut invalid = changed.clone();
-    invalid.drain_deadline_unix_ms = None;
+    invalid.weight = Some(101);
     assert!(harness.role.set_declaration(invalid).is_err());
     harness.role.set_declaration(changed).unwrap();
     assert!(
@@ -2804,7 +2809,7 @@ fn undeclared_harness() -> Harness<Echo> {
     }
 }
 
-// D-PRL-02 (SRD PRL-02, DSC-07), D-PRL-06 (SRD DSC-11): a role without a declaration starts
+// D-PRL-02 (SRD PRL-02, DSC-07), D-PRL-01 (SRD PRL-01, DSC-04): a role without a declaration starts
 // withdrawn and announces nothing, also on a stream opened meanwhile; its first declaration, with
 // or without a generation, joins on that stream; after that the usual rules apply.
 #[tokio::test]

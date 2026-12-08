@@ -717,7 +717,7 @@ impl Session {
                 .unwrap_or_else(|| PoolShare::unknown(model.clone()));
             if draining {
                 // D-PRL-02 (SRD PRL-02), D-PXY-06 (SRD PXY-09): the replica's own drain is its
-                // models' status, never the pool's desired state.
+                // models' status, never a pool-wide frame.
                 share.status = Some(ModelStatus::Draining);
                 share.state_observed_at_unix_ms = Some(now_ms);
             } else if pool_draining && share.status == Some(ModelStatus::Active) {
