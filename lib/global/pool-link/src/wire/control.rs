@@ -26,7 +26,8 @@
 //! - every list has an element limit ([`MAX_MODELS_PER_FRAME`], [`MAX_FEATURES`],
 //!   [`MAX_CONNECTED_STARGATES`], [`MAX_METADATA_ENTRIES_PER_MODEL`], [`MAX_PRIORITIES`],
 //!   [`MAX_STATS_LABELS`], [`MAX_DRAIN_NAMES`]), checked from the list pointer before any element
-//!   is read.
+//!   is read; drain names, which proxies log, also have a length limit
+//!   ([`MAX_DRAIN_NAME_BYTES`]), checked before any is copied.
 //!
 //! The byte cap alone does not bound decoded memory: a list of zero-sized structs costs no bytes
 //! and one traversal word per element, so a 56-byte frame can declare 32,000 models. With the
@@ -113,6 +114,12 @@ pub const MAX_STATS_LABELS: usize = 64;
 /// Most drain entry names in one [`Drain`] (64). The names are for logs only; a writer with more
 /// matching entries sends the first 64 in sorted order ([`Drain::in_force`] does).
 pub const MAX_DRAIN_NAMES: usize = 64;
+// D-SG-17 (SRD SEC-L2-08), D-SG-23 (SRD MDL-07, DSC-11): drain names stay small enough to log.
+/// Longest drain entry name in one [`Drain`], in bytes of UTF-8 (253): the longest Kubernetes
+/// ConfigMap key. A drain's name is its key in the drain ConfigMap without `.yaml` (D-SG-23), so a
+/// real name is shorter. Checked on write and on read, so a proxy logs at most
+/// [`MAX_DRAIN_NAMES`] x 253 bytes of names per drain change.
+pub const MAX_DRAIN_NAME_BYTES: usize = 253;
 
 const CAPNP_BYTES_PER_WORD: usize = 8;
 
@@ -415,9 +422,11 @@ pub struct GoAway {
 /// continuing turns until the deadline (D-SG-23). The proxy reports its models as draining to
 /// that Stargate replica and keeps admitting what reaches it (D-PXY-06).
 ///
-/// Invariants, checked on write and on read: a drain that is not in force carries no deadline;
-/// a deadline is never 0 (0 on the wire means none); at most [`MAX_DRAIN_NAMES`] names. Build one
-/// with [`Self::in_force`], or [`Default`] for no drain.
+/// Invariants: a drain that is not in force carries no deadline; a deadline is never 0 (0 on the
+/// wire means none); at most [`MAX_DRAIN_NAMES`] names of at most [`MAX_DRAIN_NAME_BYTES`] each.
+/// The writer refuses a frame that breaks any of them. The reader rejects too many or too long
+/// names, but reads a deadline on a drain that is not in force as none (see
+/// [`ControlFrame::from_reader`]). Build one with [`Self::in_force`], or [`Default`] for no drain.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Drain {
     /// Whether the pool drains. `false`: no drain applies (one ended, or none ever did).
@@ -427,21 +436,35 @@ pub struct Drain {
     /// sent none.
     pub deadline_unix_ms: Option<u64>,
     /// Names of the drain entries that select the pool, for logs. Free-form; at most
-    /// [`MAX_DRAIN_NAMES`].
+    /// [`MAX_DRAIN_NAMES`], each at most [`MAX_DRAIN_NAME_BYTES`].
     pub names: Vec<String>,
 }
 
 impl Drain {
     /// A drain in force until `deadline_unix_ms` (Unix milliseconds; a deadline of 0, long past
     /// like any deadline before now, is sent as 1, since 0 on the wire means none), naming
-    /// `names`: sorted, without duplicates, and only the first [`MAX_DRAIN_NAMES`] kept, so the
-    /// frame always fits its limits.
+    /// `names`: each cut to [`MAX_DRAIN_NAME_BYTES`] on a character boundary, then sorted,
+    /// without duplicates, and only the first [`MAX_DRAIN_NAMES`] kept, so the frame always fits
+    /// its limits.
     pub fn in_force<I, S>(deadline_unix_ms: u64, names: I) -> Self
     where
         I: IntoIterator<Item = S>,
         S: Into<String>,
     {
-        let names: BTreeSet<String> = names.into_iter().map(Into::into).collect();
+        let names: BTreeSet<String> = names
+            .into_iter()
+            .map(|name| {
+                let mut name: String = name.into();
+                if name.len() > MAX_DRAIN_NAME_BYTES {
+                    let end = (0..=MAX_DRAIN_NAME_BYTES)
+                        .rev()
+                        .find(|end| name.is_char_boundary(*end))
+                        .unwrap_or(0);
+                    name.truncate(end);
+                }
+                name
+            })
+            .collect();
         Self {
             draining: true,
             deadline_unix_ms: Some(deadline_unix_ms.max(1)),
@@ -449,8 +472,8 @@ impl Drain {
         }
     }
 
-    /// Checks the invariants of the type docs; the writer and the reader both apply it.
-    fn check(draining: bool, deadline_unix_ms: Option<u64>) -> Result<(), ProtocolError> {
+    /// The writer's check of the deadline invariants of the type docs.
+    fn check_deadline(draining: bool, deadline_unix_ms: Option<u64>) -> Result<(), ProtocolError> {
         match (draining, deadline_unix_ms) {
             (_, Some(0)) => Err(violation(
                 "drain deadline 0: 0 means none, a deadline is at least 1",
@@ -458,6 +481,21 @@ impl Drain {
             (false, Some(_)) => Err(violation("drain deadline without a drain in force")),
             _ => Ok(()),
         }
+    }
+}
+
+// D-SG-17 (SRD SEC-L2-08): a per-element byte limit, for lists whose elements are logged.
+/// Checks that every value is at most `max_bytes` long.
+fn check_text_lengths(
+    values: impl IntoIterator<Item = usize>,
+    max_bytes: usize,
+    label: &str,
+) -> Result<(), ProtocolError> {
+    match values.into_iter().find(|len| *len > max_bytes) {
+        Some(len) => Err(violation(format!(
+            "{label} too long in control frame: {len} bytes, limit {max_bytes}"
+        ))),
+        None => Ok(()),
     }
 }
 
@@ -551,9 +589,15 @@ impl ControlFrame {
                 out.set_reason(&go_away.reason);
                 out.set_drain_deadline_unix_ms(go_away.drain_deadline_unix_ms.unwrap_or(0));
             }
-            // D-SG-23 (SRD MDL-07, DSC-11): the pool's drain, checked before it is written.
+            // D-SG-23 (SRD MDL-07, DSC-11): the pool's drain, checked before it is written: the
+            // writer is strict, so no reader has to forgive it.
             Self::Drain(drain) => {
-                Drain::check(drain.draining, drain.deadline_unix_ms)?;
+                Drain::check_deadline(drain.draining, drain.deadline_unix_ms)?;
+                check_text_lengths(
+                    drain.names.iter().map(String::len),
+                    MAX_DRAIN_NAME_BYTES,
+                    "drain name",
+                )?;
                 let mut out = root.init_drain();
                 out.set_draining(drain.draining);
                 out.set_deadline_unix_ms(drain.deadline_unix_ms.unwrap_or(0));
@@ -569,7 +613,9 @@ impl ControlFrame {
     }
 
     /// Decodes a frame. Unknown union members and enumerants (from a newer writer that broke
-    /// rule 3 of the module docs) are protocol violations, as is non-UTF-8 text.
+    /// rule 3 of the module docs) are protocol violations, as is non-UTF-8 text. One harmless
+    /// inconsistency is forgiven rather than ending the stream: a deadline on a [`Drain`] that is
+    /// not in force is read as none.
     pub fn from_reader<S: capnp::message::ReaderSegments>(
         reader: TypedReader<S, schema::control_frame::Owned>,
     ) -> Result<Self, ProtocolError> {
@@ -608,16 +654,32 @@ impl ControlFrame {
                     drain_deadline_unix_ms: nonzero(go_away.get_drain_deadline_unix_ms()),
                 })
             }
-            // D-SG-23 (SRD MDL-07, DSC-11): a deadline only with a drain in force; the names are
-            // bounded before any is read.
+            // D-SG-23 (SRD MDL-07, DSC-11): the names are bounded, in count and in length, before
+            // any is copied. A deadline on a drain that is not in force is ignored, not refused:
+            // the field is harmless there, and a protocol violation ends the control stream and
+            // drains the tunnel, so a Stargate that kept sending it (a writer bug) would make the
+            // tunnel flap on every redial. The writer stays strict.
             Which::Drain(drain) => {
                 let drain = drain?;
-                let deadline_unix_ms = nonzero(drain.get_deadline_unix_ms());
-                Drain::check(drain.get_draining(), deadline_unix_ms)?;
+                let draining = drain.get_draining();
+                let names = drain.get_names()?;
+                list_len(names.len() as usize, MAX_DRAIN_NAMES, "drain names")?;
+                check_text_lengths(
+                    names
+                        .iter()
+                        .map(|name| name.map(|name| name.len()))
+                        .collect::<Result<Vec<_>, _>>()?,
+                    MAX_DRAIN_NAME_BYTES,
+                    "drain name",
+                )?;
                 Self::Drain(Drain {
-                    draining: drain.get_draining(),
-                    deadline_unix_ms,
-                    names: text_list(drain.get_names()?, MAX_DRAIN_NAMES, "drain names")?,
+                    draining,
+                    deadline_unix_ms: if draining {
+                        nonzero(drain.get_deadline_unix_ms())
+                    } else {
+                        None
+                    },
+                    names: text_list(names, MAX_DRAIN_NAMES, "drain names")?,
                 })
             }
         })
@@ -1687,9 +1749,10 @@ mod tests {
         assert_eq!(ControlFrame::Drain(Drain::default()).to_string(), "Drain");
     }
 
-    // D-SG-23 (SRD MDL-07, DSC-11), D-SG-17 (SRD SEC-L2-08): a deadline only with a drain in
-    // force and never 0; the names are bounded, on write and on read. `Drain::in_force` always
-    // builds a frame that fits.
+    // D-SG-23 (SRD MDL-07, DSC-11), D-SG-17 (SRD SEC-L2-08): the writer sends a deadline only
+    // with a drain in force and never 0, and the reader ignores one without a drain; the names
+    // are bounded in count and length, on write and on read. `Drain::in_force` always builds a
+    // frame that fits.
     #[test]
     fn drain_invariants_are_enforced_both_ways() {
         let frame = |draining, deadline_unix_ms, names: Vec<String>| {
@@ -1729,9 +1792,11 @@ mod tests {
             }
             capnp::serialize::write_message_to_words(builder.borrow_inner())
         };
-        assert_violation(
-            decode_control_frame(&raw(false, 5, 0)),
-            "drain deadline without a drain in force",
+        // D-SG-23 (SRD DSC-11): lenient on a harmless field: the deadline of a drain that is
+        // not in force is ignored, so the stream (and the tunnel) stays up.
+        assert_eq!(
+            decode_control_frame(&raw(false, 5, 0)).unwrap(),
+            ControlFrame::Drain(Drain::default())
         );
         assert_violation(
             decode_control_frame(&raw(true, 5, (MAX_DRAIN_NAMES + 1) as u32)),
@@ -1743,6 +1808,30 @@ mod tests {
             "a drain without a deadline decodes as one"
         );
 
+        // Each name is at most MAX_DRAIN_NAME_BYTES, on write and on read.
+        let long = "n".repeat(MAX_DRAIN_NAME_BYTES + 1);
+        assert_violation(
+            encode_control_frame(&frame(true, Some(5), vec![long.clone()])),
+            "drain name too long in control frame: 254 bytes, limit 253",
+        );
+        let longest = frame(true, Some(5), vec!["n".repeat(MAX_DRAIN_NAME_BYTES)]);
+        assert_eq!(
+            decode_control_frame(&encode_control_frame(&longest).unwrap()).unwrap(),
+            longest
+        );
+        let mut builder = typed_builder::<schema::control_frame::Owned>();
+        {
+            let mut drain = builder.get_root().unwrap().init_drain();
+            drain.set_draining(true);
+            drain.init_names(1).set(0, &long);
+        }
+        assert_violation(
+            decode_control_frame(&capnp::serialize::write_message_to_words(
+                builder.borrow_inner(),
+            )),
+            "drain name too long",
+        );
+
         // `in_force`: sorted, without duplicates, the first MAX_DRAIN_NAMES; deadline 0 is 1.
         let built = Drain::in_force(0, ["b", "a", "b"]);
         assert_eq!(built.names, ["a", "b"]);
@@ -1751,6 +1840,18 @@ mod tests {
         assert_eq!(many.names.len(), MAX_DRAIN_NAMES);
         assert_eq!(many.names[0], "drain-000");
         encode_control_frame(&ControlFrame::Drain(many)).unwrap();
+        // A long name is cut to the limit on a character boundary (a 2-byte character straddles
+        // it here), and still fits.
+        let straddling = format!("{}\u{e9}", "n".repeat(MAX_DRAIN_NAME_BYTES - 1));
+        let cut = Drain::in_force(7, [straddling, long]);
+        assert_eq!(
+            cut.names,
+            [
+                "n".repeat(MAX_DRAIN_NAME_BYTES - 1),
+                "n".repeat(MAX_DRAIN_NAME_BYTES)
+            ]
+        );
+        encode_control_frame(&ControlFrame::Drain(cut)).unwrap();
     }
 
     #[test]

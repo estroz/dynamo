@@ -12,7 +12,9 @@
 //!   applied when newer (or empty with the current revision), and only for announced models;
 //! - `withdraw` ends the membership;
 //! - after `goAway` it reads and answers nothing more and finishes its side of the stream;
-//! - it sends `drain` when a test says so (`Acceptor::drain`), between answers, never as one.
+//! - it sends `drain` when a test says so (`Acceptor::drain`), between answers, never as one;
+//! - it ends its side of the stream when a test says so (`Acceptor::end_stream`), as Stargate
+//!   ending a control stream does.
 //!
 //! It differs from the real acceptor, which the tests here do not cover:
 //! - it does not check the `publish` right or verify tokens: a test chooses the refusals
@@ -167,6 +169,8 @@ enum Command {
     GoAway(GoAway),
     /// Send the pool's drain (D-SG-23), between two answers.
     Drain(Drain),
+    /// Finish Stargate's side of the control stream and answer nothing more.
+    EndStream,
 }
 
 /// What the in-process Stargate enforces beyond the frame rules.
@@ -321,6 +325,10 @@ impl Acceptor {
                             }
                             return;
                         }
+                        Some(Command::EndStream) => {
+                            let _ = send.finish();
+                            return;
+                        }
                         // D-SG-23 (SRD MDL-07, DSC-11): the pool's drain; not an answer.
                         Some(Command::Drain(drain)) => {
                             if write_control_frame(&mut send, &ControlFrame::Drain(drain))
@@ -422,6 +430,12 @@ impl Acceptor {
     /// Sends the pool's drain, as Stargate does when the pool's drain changes (D-SG-23).
     pub(crate) fn drain(&self, drain: Drain) {
         let _ = self.commands.send(Command::Drain(drain));
+    }
+
+    /// Ends Stargate's side of the control stream, as Stargate does when it drops a member's
+    /// stream; the relay then sees the stream end.
+    fn end_stream(&self) {
+        let _ = self.commands.send(Command::EndStream);
     }
 }
 
@@ -1789,6 +1803,61 @@ async fn the_pool_drain_merges_live_streams_and_forgets_ended_ones() {
 
     west_shutdown.cancel();
     within(west_serving).await.unwrap();
+}
+
+// D-SG-23 (SRD MDL-07, DSC-11): a stream that ends abruptly forgets its drain, as an orderly end
+// does (the entry goes in `Registration::drop`): Stargate ending the control stream, then a
+// connection closing under its stream.
+#[tokio::test]
+async fn an_abruptly_ended_stream_forgets_its_drain() {
+    const WEST: &str = "stargate-us-west-0";
+    let harness = harness();
+    let (mut east, _east_shutdown, east_serving) = open(&harness, ack_with_heartbeat(60_000)).await;
+    opening(&mut east).await;
+    let west_ack = HandshakeAck {
+        stargate_id: Some(WEST.to_owned()),
+        ..ack_with_heartbeat(60_000)
+    };
+    let (mut west, _west_shutdown, west_serving) = open(&harness, west_ack).await;
+    opening(&mut west).await;
+    east.drain(Drain::in_force(2_000_000, ["east"]));
+    west.drain(Drain::in_force(1_000_000, ["west"]));
+    let role = harness.role.clone();
+    wait_until("both drains recorded", move || {
+        role.pool_drain()
+            .is_some_and(|drain| drain.stargates.len() == 2)
+    })
+    .await;
+
+    // Stargate ends east's control stream: the relay drains that tunnel and forgets its drain.
+    east.end_stream();
+    let role = harness.role.clone();
+    wait_until("east's drain forgotten", move || {
+        role.pool_drain()
+            == Some(PoolDrain {
+                deadline_unix_ms: Some(1_000_000),
+                names: BTreeSet::from(["west".to_owned()]),
+                stargates: BTreeSet::from([WEST.to_owned()]),
+            })
+    })
+    .await;
+    assert!(
+        matches!(
+            within(east_serving).await.unwrap(),
+            ConnectionEnd::Drained(_)
+        ),
+        "the tunnel drains when Stargate ends its control stream"
+    );
+
+    // West's connection closes under its stream.
+    west.peer.connection.close(0_u32.into(), b"gone");
+    let role = harness.role.clone();
+    wait_until("west's drain forgotten", move || {
+        role.pool_drain().is_none()
+    })
+    .await;
+    within(west_serving).await.unwrap();
+    assert_eq!(harness.role.stats().drains_received, 2);
 }
 
 // D-SG-23 (SRD DSC-11), D-PRL-03 (SRD PRL-03, PRL-06): a drain is not an answer. It arrives while

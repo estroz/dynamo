@@ -275,7 +275,8 @@ struct Drain {
     # False: the pool is not draining (a drain ended, or none applies).
     deadlineUnixMs @1 :UInt64;
     # When continuing turns stop reaching the pool, Unix milliseconds; at or before now means at
-    # once. 0 when not draining.
+    # once. 0 when not draining (writers send 0; readers ignore a deadline when not draining).
     names          @2 :List(Text);
-    # Names of the drain entries that select the pool, for logs; at most 64 (MAX_DRAIN_NAMES).
+    # Names of the drain entries that select the pool, for logs; at most 64 (MAX_DRAIN_NAMES),
+    # each at most 253 bytes (MAX_DRAIN_NAME_BYTES, the longest ConfigMap key).
 }
