@@ -2,17 +2,19 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! [`RelayRole`]: the relay role's handle, its inputs and its lifecycle calls (SDD 3.6, D-PRL-01
-//! to D-PRL-06; SDD 4.7, D-SEC-03; SDD 3.7, D-DSC-05).
+//! to D-PRL-05; SDD 4.7, D-SEC-03; SDD 3.7, D-DSC-05; SDD 3.4, D-SG-23 and SDD 3.5, D-PXY-06 for
+//! the pool's drain).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use tokio::sync::watch;
+use tracing::info;
 
 use crate::auth::TokenProvider;
 use crate::client::{ConnectedStargates, ControlContext, ControlStreamHook};
@@ -20,6 +22,7 @@ use crate::control::session::run_session;
 use crate::control::{PoolDeclaration, RelayError};
 use crate::names::BackendKind;
 use crate::state::PoolShare;
+use crate::wire::control::Drain;
 
 // D-PRL-05 (SRD PRL-07, PRL-09): the proxy's own accounting is the load every kind reports.
 /// Where the relay role reads this replica's load: its own accounting (D-PXY-04), plus engine
@@ -236,6 +239,9 @@ pub struct RelayStats {
     pub unresponsive: u64,
     /// `goAway` frames received.
     pub go_aways: u64,
+    /// `drain` frames received (D-SG-23), on any control stream, whether they changed anything
+    /// or not.
+    pub drains_received: u64,
 }
 
 #[derive(Debug, Default)]
@@ -251,6 +257,7 @@ pub(crate) struct Counters {
     pub(crate) hello_retries: AtomicU64,
     pub(crate) unresponsive: AtomicU64,
     pub(crate) go_aways: AtomicU64,
+    pub(crate) drains_received: AtomicU64,
 }
 
 impl Counters {
@@ -272,6 +279,7 @@ impl Counters {
             hello_retries: read(&self.hello_retries),
             unresponsive: read(&self.unresponsive),
             go_aways: read(&self.go_aways),
+            drains_received: read(&self.drains_received),
         }
     }
 }
@@ -306,6 +314,56 @@ pub(crate) struct Shared {
     pub(crate) status: watch::Sender<BTreeMap<String, (u64, MemberState)>>,
     next_session: AtomicU64,
     pub(crate) counters: Counters,
+    /// The latest `drain` of each live control stream, by session ID (D-SG-23). An entry goes
+    /// when its stream ends ([`Self::forget_drain`]), so the role keeps no drain beyond what live
+    /// Stargate streams said. Changed only together with `pool_drain`, under this lock.
+    drains: Mutex<BTreeMap<u64, StreamDrain>>,
+    /// The pool's drain merged from `drains` ([`merge_drains`]).
+    pool_drain: watch::Sender<Option<PoolDrain>>,
+}
+
+/// The latest `drain` one control stream received, and from which Stargate replica.
+#[derive(Debug, Clone)]
+pub(crate) struct StreamDrain {
+    /// The stream's key in [`RelayRole::status`].
+    pub(crate) stargate: String,
+    pub(crate) drain: Drain,
+}
+
+// D-SG-23 (SRD MDL-07, DSC-11, UC-3), D-PXY-06 (SRD PXY-09, MDL-09): the pool's drain, as live
+// Stargate replicas say.
+/// The pool's drain as the live control streams report it ([`RelayRole::pool_drain`]): every
+/// Stargate replica that says the pool drains, the earliest deadline among them and the drain
+/// entries they name.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PoolDrain {
+    /// The earliest deadline among the streams that say the pool drains, Unix milliseconds;
+    /// `None` when none of them sent one.
+    pub deadline_unix_ms: Option<u64>,
+    /// The drain entries those streams name, for logs.
+    pub names: BTreeSet<String>,
+    /// The Stargate replicas (keys of [`RelayRole::status`]) whose stream says the pool drains.
+    /// Stargate replicas of one region read the same drain set, so a drain that only some
+    /// replicas enforce is usually regional, a break-glass drain written in one region.
+    pub stargates: BTreeSet<String>,
+}
+
+// D-SG-23 (SRD MDL-07, DSC-11): draining if any live stream says so, with the earliest deadline.
+/// Merges the streams' drains: `None` when no stream says the pool drains.
+pub(crate) fn merge_drains<'a>(
+    drains: impl IntoIterator<Item = &'a StreamDrain>,
+) -> Option<PoolDrain> {
+    let mut merged: Option<PoolDrain> = None;
+    for stream in drains.into_iter().filter(|stream| stream.drain.draining) {
+        let pool = merged.get_or_insert_with(PoolDrain::default);
+        pool.deadline_unix_ms = match (pool.deadline_unix_ms, stream.drain.deadline_unix_ms) {
+            (Some(earliest), Some(deadline)) => Some(earliest.min(deadline)),
+            (earliest, deadline) => earliest.or(deadline),
+        };
+        pool.names.extend(stream.drain.names.iter().cloned());
+        pool.stargates.insert(stream.stargate.clone());
+    }
+    merged
 }
 
 // D-PRL-02 (SRD PRL-02, DSC-07): the order of declaration generations, as Stargate's fence has it.
@@ -325,6 +383,49 @@ impl Shared {
     /// goes with that phase.
     pub(crate) fn is_undeclared(&self) -> bool {
         self.undeclared.load(Ordering::Relaxed)
+    }
+
+    // D-SG-23 (SRD MDL-07, DSC-11), D-PXY-06 (SRD PXY-09): the latest drain of one stream.
+    /// Records `drain`, the latest `drain` session `id` (to `stargate`) received, replacing its
+    /// earlier one, and updates the pool's drain.
+    pub(crate) fn record_drain(&self, id: u64, stargate: &str, drain: Drain) {
+        self.update_drains(|drains| {
+            drains.insert(
+                id,
+                StreamDrain {
+                    stargate: stargate.to_owned(),
+                    drain,
+                },
+            );
+        });
+    }
+
+    // D-SG-23 (SRD MDL-07, DSC-11): no drain state beyond what live Stargate streams said.
+    /// Drops session `id`'s drain: its stream ended.
+    pub(crate) fn forget_drain(&self, id: u64) {
+        self.update_drains(|drains| {
+            drains.remove(&id);
+        });
+    }
+
+    /// Applies `update` to the streams' drains and publishes the merged pool drain, logging when
+    /// the pool drain starts, changes or ends.
+    fn update_drains(&self, update: impl FnOnce(&mut BTreeMap<u64, StreamDrain>)) {
+        // A poisoned lock only means a panic elsewhere; the map itself stays consistent.
+        let mut drains = self
+            .drains
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        update(&mut drains);
+        let merged = merge_drains(drains.values());
+        self.pool_drain.send_if_modified(|current| {
+            if *current == merged {
+                return false;
+            }
+            log_pool_drain(current.as_ref(), merged.as_ref());
+            *current = merged;
+            true
+        });
     }
 
     // D-PRL-02 (SRD PRL-02, DSC-07): a Stargate replica holds the pool's tombstone.
@@ -553,6 +654,8 @@ impl RelayRoleBuilder {
                 status: watch::Sender::new(BTreeMap::new()),
                 next_session: AtomicU64::new(0),
                 counters: Counters::default(),
+                drains: Mutex::new(BTreeMap::new()),
+                pool_drain: watch::Sender::new(None),
             }),
         })
     }
@@ -854,6 +957,30 @@ impl RelayRole {
         }
     }
 
+    // D-SG-23 (SRD MDL-07, DSC-11, UC-3), D-PXY-06 (SRD PXY-09, MDL-09): the pool's drain.
+    /// The pool's drain as the live control streams report it: `Some` while at least one Stargate
+    /// replica's latest `drain` says the pool drains, with the earliest deadline among those
+    /// replicas and the drain entries they name; `None` otherwise, also before any `drain` came
+    /// (a Stargate of protocol version 2 never sends one). A stream's drain goes when the stream
+    /// ends, so a proxy keeps no drain beyond what live Stargate streams said; Stargate sends the
+    /// drain again when a new stream opens.
+    ///
+    /// For logs, metrics and status: the role itself acts on each stream's own drain (each
+    /// stream reports its models as draining only while its Stargate replica says the pool
+    /// drains; see the `control` module docs), and admission is unchanged: Stargate enforces
+    /// the drain, placing no new conversations, and this replica serves whatever reaches it.
+    pub fn pool_drain(&self) -> Option<PoolDrain> {
+        self.shared.pool_drain.borrow().clone()
+    }
+
+    /// Notifications of changes to [`Self::pool_drain`]: a drain that starts, ends, or changes
+    /// its deadline, names or Stargate replicas.
+    pub fn pool_drain_watch(&self) -> PoolDrainWatch {
+        PoolDrainWatch {
+            receiver: self.shared.pool_drain.subscribe(),
+        }
+    }
+
     // D-PRL-02 (SRD PRL-02, DSC-07), D-PXY-06 (SRD PXY-09, MDL-09): a replica's own shutdown.
     /// Starts this replica's shutdown: every control stream sends a `stateUpdate` reporting
     /// every declared model as `draining`, and keeps reporting them so. Stargate then sends this
@@ -1013,6 +1140,50 @@ impl RelayStatusWatch {
             std::future::pending::<()>().await;
         }
         status_view(&self.receiver.borrow_and_update())
+    }
+}
+
+/// Notifications of changes to [`RelayRole::pool_drain`].
+#[derive(Debug)]
+pub struct PoolDrainWatch {
+    receiver: watch::Receiver<Option<PoolDrain>>,
+}
+
+impl PoolDrainWatch {
+    /// Waits until the pool's drain changed since the last call (or since subscribing), then
+    /// returns it.
+    pub async fn changed(&mut self) -> Option<PoolDrain> {
+        if self.receiver.changed().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+        self.receiver.borrow_and_update().clone()
+    }
+}
+
+// D-SG-23 (SRD MDL-07, DSC-11): the pool drain's start, changes and end, by name, for audit.
+/// Logs a change of the pool's drain at `info`, with the drain entries' names, the deadline and
+/// the Stargate replicas that say so.
+fn log_pool_drain(before: Option<&PoolDrain>, after: Option<&PoolDrain>) {
+    match (before, after) {
+        (None, Some(drain)) => info!(
+            names = ?drain.names,
+            deadline_unix_ms = ?drain.deadline_unix_ms,
+            stargate_ids = ?drain.stargates,
+            "L2 pool drain started: Stargate places no new conversations on this pool and sends \
+             its continuing turns until the deadline"
+        ),
+        (Some(_), Some(drain)) => info!(
+            names = ?drain.names,
+            deadline_unix_ms = ?drain.deadline_unix_ms,
+            stargate_ids = ?drain.stargates,
+            "L2 pool drain changed"
+        ),
+        (Some(drain), None) => info!(
+            names = ?drain.names,
+            deadline_unix_ms = ?drain.deadline_unix_ms,
+            "L2 pool drain ended: no live control stream says this pool drains"
+        ),
+        (None, None) => {}
     }
 }
 
