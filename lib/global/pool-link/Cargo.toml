@@ -15,8 +15,16 @@ description = "L2 pool link: tunnel wire format and client, control stream, pool
 # identity of the L2 wire contract, and its release matrix folds that version into the contract
 # digest, so a wire change bumps this crate alone instead of every crate of the Dynamo workspace.
 # 1.8.1: tunnel protocol version 3, the `drain` control frame (D-SG-23, D-API-05). Keep the
-# `dynamo-pool-link` pin in the root Cargo.toml `[workspace.dependencies]` in step; the release
-# scripts leave an independent version alone (.github/scripts/apply_dev_version.py).
+# `dynamo-pool-link` pin in the root Cargo.toml `[workspace.dependencies]` in step.
+#
+# What the release scripts do with it (.github/scripts):
+# - apply_dev_version.py (nightly dev suffix, and `--set-version` at a release cut) rewrites only
+#   the workspace version and the pins that carry it, so it leaves this version and its pin alone.
+# - stage_crates.py (release.yml crate staging) does NOT support it: `--stage-version` rewrites
+#   only the workspace version, then the `--expect-version` gate finds this crate at 1.8.1 and
+#   aborts before publishing anything (also for any crate subset that includes dynamo-llm, whose
+#   `l2` feature depends on this crate). Release crate staging fails until the L2 POC settles
+#   how this crate is versioned (open decision).
 version = "1.8.1"
 edition.workspace = true
 authors.workspace = true
