@@ -347,18 +347,18 @@ func (r *dgdL2Reconciler) reconcileDeclared(ctx context.Context, dgd *nvidiacomv
 	}
 
 	// D-DEP-12 (SRD MDL-15, OBS-11): a new generation's frontends are judged
-	// only by readings begun after it was declared, and a pool declared again
-	// is Pending, not unroutable, until a read shows a member; a tuning change
-	// (same generation) does neither. Decided from status, not from this
-	// reconcile's write, so a declaration written by a reconcile that failed
-	// afterwards still counts.
+	// only by readings begun after it was declared, and a pool declared with a
+	// new generation, the first time or again, is Pending, not unroutable,
+	// until a read shows a member; a tuning change (same generation) does
+	// neither. Decided from status, not from this reconcile's write, so a
+	// declaration written by a reconcile that failed afterwards still counts.
 	key := client.ObjectKeyFromObject(dgd)
 	r.observer.Track(observerTarget(dgd))
 	var transitions []workloadProgramEvent
 	if newGeneration {
 		r.observer.Invalidate(key, fmt.Sprintf("generation %d", status.Generation))
+		r.observer.OpenRedeclaration(key, declaration.Generation)
 		if previous != nil && previous.Generation > 0 {
-			r.observer.OpenRedeclaration(key, declaration.Generation)
 			transitions = append(transitions, workloadProgramEvent{Type: corev1.EventTypeNormal, Reason: eventReasonPoolRedeclared, Message: fmt.Sprintf(
 				"Declared the pool again in ConfigMap %q with generation %d, raised after the in-place withdrawal so that Stargate admits it at once",
 				l2.DeclarationConfigMapName(dgd.Name), declaration.Generation)})

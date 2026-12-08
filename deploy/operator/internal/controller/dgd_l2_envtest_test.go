@@ -254,7 +254,7 @@ func TestL2PoolDeclarationThroughDGDController(t *testing.T) {
 	}, 20*time.Second, 50*time.Millisecond)
 	assert.True(t, apierrors.IsNotFound(kube.Get(t.Context(), declarationKey, &corev1.ConfigMap{})))
 
-	t.Log("The platform labels the namespace; the namespace watch declares the pool, stamped with the current time")
+	t.Log("The platform labels the namespace; the namespace watch declares the pool, stamped with the current time, Pending (no Warning) while no frontend runs yet")
 	l2SetRoutingKey(t, kube, env.Namespace(), "function-42")
 	labelled := time.Now()
 	require.EventuallyWithT(t, func(c *assert.CollectT) {
@@ -268,9 +268,12 @@ func TestL2PoolDeclarationThroughDGDController(t *testing.T) {
 			assert.Contains(c, accepted.Message, "pool k3d-a/"+env.Namespace()+"/pool-l2 declared")
 			assert.Contains(c, accepted.Message, "dropped requested features: token_input (not allowed by the platform)")
 		}
-		routable := meta.FindStatusCondition(source.Status.Conditions, v1beta1.DGDConditionL2Routable)
-		if assert.NotNil(c, routable) {
-			assert.Equal(c, v1beta1.DGDL2ReasonNoReplicas, routable.Reason)
+		for _, conditionType := range []string{v1beta1.DGDConditionL2Routable, v1beta1.DGDConditionL2Coverage} {
+			condition := meta.FindStatusCondition(source.Status.Conditions, conditionType)
+			if assert.NotNil(c, condition, conditionType) {
+				assert.Equal(c, metav1.ConditionUnknown, condition.Status, conditionType)
+				assert.Equal(c, v1beta1.DGDL2ReasonPending, condition.Reason, conditionType)
+			}
 		}
 		if assert.NotNil(c, source.Status.L2) {
 			assert.GreaterOrEqual(c, source.Status.L2.Generation, labelled.Add(-time.Second).UnixMilli())
@@ -330,6 +333,11 @@ func TestL2PoolDeclarationThroughDGDController(t *testing.T) {
 			assert.Equal(c, metav1.ConditionTrue, coverage.Status)
 		}
 	}, 20*time.Second, 50*time.Millisecond)
+	recorded := &eventsv1.EventList{}
+	require.NoError(t, kube.List(t.Context(), recorded, client.InNamespace(env.Namespace())))
+	for _, item := range recorded.Items {
+		require.NotEqual(t, v1beta1.DGDL2ReasonNoReplicas, item.Reason, "the first declaration's window raises no Warning while the first frontend starts")
+	}
 
 	t.Log("Metrics that stay unreadable past the reuse window make the conditions Unknown, never False")
 	membership.fail("pool-gateway-0")

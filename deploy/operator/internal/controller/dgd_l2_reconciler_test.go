@@ -360,25 +360,28 @@ func saveDeclarationThenFail(ctx context.Context, kube client.WithWatch, object 
 // after an in-place withdrawal is Unknown with reason Pending, never a stale
 // False, until a read shows a member or the grace passes; a declaration
 // change at the same generation (weight, models, features) keeps the
-// readings and opens no window, and a first declaration opens none either.
+// readings and opens no window. A first declaration opens the same window,
+// so a new DGD raises no Warning while its first frontends start, but it is
+// no re-declaration: no PoolRedeclared.
 func TestL2NewGenerationInvalidatesReadings(t *testing.T) {
 	for _, test := range []struct {
-		name          string
-		status        *v1beta1.L2Status
-		poolJSON      string
-		wantGenerated bool
-		wantKept      bool
-		wantReason    string
+		name           string
+		status         *v1beta1.L2Status
+		poolJSON       string
+		wantGenerated  bool
+		wantKept       bool
+		wantReason     string
+		wantRedeclared bool
 	}{
-		{name: "declared again after an in-place withdrawal: Pending", wantGenerated: true, wantReason: v1beta1.DGDL2ReasonPending,
+		{name: "declared again after an in-place withdrawal: Pending", wantGenerated: true, wantReason: v1beta1.DGDL2ReasonPending, wantRedeclared: true,
 			status: &v1beta1.L2Status{Generation: 1796119200000, WithdrawnAt: new(metav1.NewTime(time.Now().Add(-time.Minute)))}},
-		{name: "declared again by a reconcile whose status was not persisted: still a re-declaration", wantGenerated: true, wantReason: v1beta1.DGDL2ReasonPending,
+		{name: "declared again by a reconcile whose status was not persisted: still a re-declaration", wantGenerated: true, wantReason: v1beta1.DGDL2ReasonPending, wantRedeclared: true,
 			status:   &v1beta1.L2Status{Generation: 1796119200000, WithdrawnAt: new(metav1.NewTime(time.Now().Add(-time.Minute)))},
 			poolJSON: `{"backend_kind":"dynamo","routing_key":"k","models":[{"name":"m"}],"desired_state":"active","weight":50,"generation":1796119200005}`},
 		{name: "the weight changes at the same generation: no window", wantKept: true, wantReason: v1beta1.DGDL2ReasonNoReplicas,
 			status:   &v1beta1.L2Status{Generation: 1796119200000, DeclaredAt: new(metav1.NewTime(time.Now().Add(-time.Hour)))},
 			poolJSON: `{"backend_kind":"dynamo","routing_key":"k","models":[{"name":"m"}],"desired_state":"active","generation":1796119200000}`},
-		{name: "a first declaration: no window", wantGenerated: true, wantReason: v1beta1.DGDL2ReasonMetricsUnavailable},
+		{name: "a first declaration: the same window, Pending, without PoolRedeclared", wantGenerated: true, wantReason: v1beta1.DGDL2ReasonPending},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			t.Log("A declared DGD with weight 50, its declaration ConfigMap and a pass of its frontend Pods")
@@ -433,7 +436,7 @@ func TestL2NewGenerationInvalidatesReadings(t *testing.T) {
 					redeclared++
 				}
 			}
-			require.Equal(t, test.wantReason == v1beta1.DGDL2ReasonPending, redeclared == 1, "PoolRedeclared is queued once for a re-declaration")
+			require.Equal(t, test.wantRedeclared, redeclared == 1, "PoolRedeclared is queued once for a re-declaration only")
 			if test.wantKept {
 				t.Log("A tuning change keeps declaredAt, so it never restarts the DeclarationNotApplied clock")
 				require.True(t, result.Status.DeclaredAt.Time.Equal(test.status.DeclaredAt.Truncate(time.Second)), "%v", result.Status.DeclaredAt)

@@ -180,7 +180,9 @@ const (
 	DGDL2ReasonWithdrawing = "Withdrawing"
 	// DGDL2ReasonObjectConflict: an object the pool needs exists and is not controlled by this DGD.
 	DGDL2ReasonObjectConflict = "ObjectConflict"
-	// DGDL2ReasonProxyNotRunning: running frontend replicas expose no L2 metrics (starting, or an image without the L2 pool proxy).
+	// DGDL2ReasonProxyNotRunning: running frontend replicas expose no L2 metrics (not wired, or an image without
+	// the L2 pool proxy). This operator's equivalent of the Pylon Operator's WaitingForUpstream: the pool proxy
+	// has not started, which is never reported as a connectivity failure.
 	DGDL2ReasonProxyNotRunning = "ProxyNotRunning"
 	// DGDL2ReasonNotRoutable: L2Coverage cannot hold while L2Routable is False.
 	DGDL2ReasonNotRoutable = "NotRoutable"
