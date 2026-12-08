@@ -11,21 +11,17 @@
 [package]
 name = "dynamo-pool-link"
 description = "L2 pool link: tunnel wire format and client, control stream, pool state, refusal and header policy, conversation key"
-# Its own version, not `version.workspace = true`: nvcf pins this crate exactly (`=1.8.x`) as the
-# identity of the L2 wire contract, and its release matrix folds that version into the contract
-# digest, so a wire change bumps this crate alone instead of every crate of the Dynamo workspace.
-# 1.8.1: tunnel protocol version 3, the `drain` control frame (D-SG-23, D-API-05). Keep the
-# `dynamo-pool-link` pin in the root Cargo.toml `[workspace.dependencies]` in step.
+# The workspace version, as every published Dynamo crate: the release scripts stage, check and
+# promote all of them at one version (.github/scripts/stage_crates.py, apply_dev_version.py).
 #
-# What the release scripts do with it (.github/scripts):
-# - apply_dev_version.py (nightly dev suffix, and `--set-version` at a release cut) rewrites only
-#   the workspace version and the pins that carry it, so it leaves this version and its pin alone.
-# - stage_crates.py (release.yml crate staging) does NOT support it: `--stage-version` rewrites
-#   only the workspace version, then the `--expect-version` gate finds this crate at 1.8.1 and
-#   aborts before publishing anything (also for any crate subset that includes dynamo-llm, whose
-#   `l2` feature depends on this crate). Release crate staging fails until the L2 POC settles
-#   how this crate is versioned (open decision).
-version = "1.8.1"
+# The crate version is not the identity of the L2 wire contract (D-API-04, D-API-05). That is
+# `wire::PROTOCOL_VERSION` plus the schema (`schema/pool_link.capnp`) and the tunnel strings
+# (`src/wire/tunnel_contract.rs`): a wire change follows the schema's rules and bumps
+# PROTOCOL_VERSION when readers must act on it; it never needs a crate version bump. nvcf's
+# release-matrix digest (`scripts/select_matrix_releases.py`; from L2 POC slice B2 on) hashes the
+# schema, `tunnel_contract.rs` and PROTOCOL_VERSION from this crate's source rather than relying on
+# a crate version bump, so it sees a wire change at any crate version.
+version.workspace = true
 edition.workspace = true
 authors.workspace = true
 license.workspace = true
