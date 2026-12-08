@@ -41,8 +41,10 @@
 //     declared generation as withdrawn sets L2Routable False with reason
 //     PoolWithdrawnByStargate and one Warning event. After a new generation
 //     is declared the Observer's readings are discarded (Observer.Invalidate).
-//     A pool declared again after an in-place withdrawal opens the Pylon
-//     Operator's re-declaration window (Redeclaration, RedeclarationGrace):
+//     A declaration of a new generation, after an in-place withdrawal and
+//     also the first one, opens the Pylon Operator's re-declaration window
+//     (Redeclaration, RedeclarationGrace), so a new DGD raises no Warning
+//     while its first frontends start:
 //     L2Routable and L2Coverage are Unknown with reason Pending, with no
 //     event, until a read shows a member, PoolWithdrawnByStargate or a
 //     configuration refusal code, at most one minute. A replica whose gauges
@@ -55,12 +57,18 @@
 //     replica list covers nothing (its one tracked entry may be the list
 //     seed's refusal), and with no listed replica L2Coverage is Unknown with
 //     reason Pending; so is L2Routable while the replicas whose pool proxy
-//     runs report no Stargate replica, for 3 minutes from the later of
+//     runs report no Stargate replica, or every replica they track is still
+//     joining, for 3 minutes from the later of
 //     status.l2.declaredAt and the earliest start among those running Pods
 //     (a routine restart is a fresh start), then False with reason NotMember
 //     naming the seed and ingress to check (Pending is always Unknown). A
 //     replica without L2 metrics is reported from readiness (ProxyNotRunning,
-//     NoReplicas), never as NotMember, and without that bound. The Pod cache
+//     this operator's equivalent of the Pylon Operator's WaitingForUpstream,
+//     or NoReplicas), never as NotMember, and without that bound. The
+//     NotAccepted message is neutral (the pool is not declared, or is being
+//     withdrawn). The frontend's metrics count Stargate replicas without
+//     naming them, so the Partial message gives the best count and says the
+//     missing replicas cannot be named. The Pod cache
 //     keeps the containers' start for it. While the declaration is refused or
 //     removed, during the withdrawal and, with spec.l2 still set, after its
 //     release, L2Routable is False with reason NotAccepted, ranked first

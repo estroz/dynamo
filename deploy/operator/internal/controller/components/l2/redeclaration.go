@@ -11,9 +11,10 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
-// RedeclarationGrace bounds how long after a re-declaration L2Routable and
-// L2Coverage stay Unknown with reason Pending while no read shows a frontend
-// replica a member again (the Pylon Operator's grace). Past it the
+// RedeclarationGrace bounds how long after a declaration of a new generation
+// (the first, or one after an in-place withdrawal) L2Routable and L2Coverage
+// stay Unknown with reason Pending while no read shows a frontend replica a
+// member (the Pylon Operator's grace). Past it the
 // conditions report what the frontends show.
 const RedeclarationGrace = time.Minute
 
@@ -21,8 +22,10 @@ const RedeclarationGrace = time.Minute
 // unroutable from readings taken before, or right after, it was declared
 // again.
 //
-// Redeclaration is a pool's latest declaration after an in-place withdrawal,
-// kept by the Observer for RedeclarationGrace (Observer.OpenRedeclaration).
+// Redeclaration is a pool's latest declaration of a new generation, kept by
+// the Observer for RedeclarationGrace (Observer.OpenRedeclaration): a
+// declaration after an in-place withdrawal, and also the first declaration,
+// so a new DGD raises no Warning while its first frontends start.
 // While it lasts, L2Routable and L2Coverage are Unknown with reason Pending,
 // which emits no event, until a read shows a frontend replica a member,
 // Stargate refuses the declared generation as withdrawn or refuses the pool
@@ -60,11 +63,11 @@ func (r Redeclaration) Conditions(snapshot Snapshot, observed bool, generation i
 		case routable.Status == metav1.ConditionUnknown:
 			return routable, coverage, false
 		}
-		why = fmt.Sprintf("the frontend replicas have not rejoined in the latest read (%s: %s)", routable.Reason, routable.Message)
+		why = fmt.Sprintf("no frontend replica is a member in the latest read (%s: %s)", routable.Reason, routable.Message)
 	}
 	routable = metav1.Condition{Type: v1beta1.DGDConditionL2Routable, Status: metav1.ConditionUnknown, ObservedGeneration: generation,
 		Reason: v1beta1.DGDL2ReasonPending, Message: fmt.Sprintf(
-			"the pool was declared again at generation %d at %s; %s. L2Routable reports what the frontends show once a read shows a member, at the latest at %s",
+			"the pool was declared at generation %d at %s; %s. L2Routable reports what the frontends show once a read shows a member, at the latest at %s",
 			r.Generation, r.At.UTC().Format(time.RFC3339), why, r.At.Add(RedeclarationGrace).UTC().Format(time.RFC3339))}
 	coverage = metav1.Condition{Type: v1beta1.DGDConditionL2Coverage, Status: metav1.ConditionUnknown, ObservedGeneration: generation,
 		Reason: v1beta1.DGDL2ReasonPending, Message: "L2Routable is Unknown with reason " + v1beta1.DGDL2ReasonPending}

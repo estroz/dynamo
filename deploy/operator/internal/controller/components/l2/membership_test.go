@@ -186,14 +186,15 @@ func TestSnapshotConditions(t *testing.T) {
 		withdrawing bool
 		// writtenAgo is how long before now the declaration was written; with
 		// unknownWrite its write time is unknown.
-		writtenAgo    time.Duration
-		unknownWrite  bool
-		pods          []PodReading
-		wantRoutable  metav1.ConditionStatus
-		wantReason    string
-		wantMessage   string
-		wantCoverage  metav1.ConditionStatus
-		wantCovReason string
+		writtenAgo     time.Duration
+		unknownWrite   bool
+		pods           []PodReading
+		wantRoutable   metav1.ConditionStatus
+		wantReason     string
+		wantMessage    string
+		wantCoverage   metav1.ConditionStatus
+		wantCovReason  string
+		wantCovMessage string
 	}{
 		{name: "no running replica",
 			wantRoutable: metav1.ConditionFalse, wantReason: v1beta1.DGDL2ReasonNoReplicas, wantCoverage: metav1.ConditionFalse, wantCovReason: v1beta1.DGDL2ReasonNotRoutable},
@@ -293,13 +294,14 @@ func TestSnapshotConditions(t *testing.T) {
 			{Pod: "f-0", Running: true}},
 			wantRoutable: metav1.ConditionFalse, wantReason: v1beta1.DGDL2ReasonNotAccepted,
 			wantCoverage: metav1.ConditionFalse, wantCovReason: v1beta1.DGDL2ReasonNotRoutable},
-		{name: "a refused declaration ranks first: NotAccepted beside a member", withdrawing: true, pods: []PodReading{
+		{name: "a refused declaration ranks first: NotAccepted beside a member, which the neutral message counts", withdrawing: true, pods: []PodReading{
 			{Pod: "f-0", Running: true, Scraped: true, Membership: member}},
 			wantRoutable: metav1.ConditionFalse, wantReason: v1beta1.DGDL2ReasonNotAccepted,
+			wantMessage:  "the pool is not declared, or is being withdrawn; 1 of 1 running frontend replicas are still members of a Stargate replica",
 			wantCoverage: metav1.ConditionFalse, wantCovReason: v1beta1.DGDL2ReasonNotRoutable},
 		{name: "no replica reports a Stargate replica yet: Pending, not NotMember", writtenAgo: 2 * time.Minute, pods: []PodReading{
 			{Pod: "f-0", Running: true, Scraped: true, Membership: ReplicaMembership{Proxy: true, Withdrawal: &ReplicaWithdrawal{}}}},
-			wantRoutable: metav1.ConditionUnknown, wantReason: v1beta1.DGDL2ReasonPending, wantMessage: "no frontend replica reports a Stargate replica yet",
+			wantRoutable: metav1.ConditionUnknown, wantReason: v1beta1.DGDL2ReasonPending, wantMessage: "no frontend replica whose pool proxy runs reports a Stargate replica; the pool proxy is starting or dialing",
 			wantCoverage: metav1.ConditionUnknown, wantCovReason: v1beta1.DGDL2ReasonPending},
 		{name: "no replica reports a Stargate replica three minutes after the declaration and its start: NotMember, naming the seed and ingress", writtenAgo: 3 * time.Minute, pods: []PodReading{
 			{Pod: "f-0", Running: true, Scraped: true, Started: time.Date(2026, 12, 7, 11, 50, 0, 0, time.UTC), Membership: ReplicaMembership{Proxy: true, Withdrawal: &ReplicaWithdrawal{}}}},
@@ -307,12 +309,26 @@ func TestSnapshotConditions(t *testing.T) {
 			wantCoverage: metav1.ConditionFalse, wantCovReason: v1beta1.DGDL2ReasonNotRoutable},
 		{name: "a proxy that restarted a minute ago and lists no Stargate replica yet: a fresh start, Pending", writtenAgo: time.Hour, pods: []PodReading{
 			{Pod: "f-0", Running: true, Scraped: true, Started: time.Date(2026, 12, 7, 11, 59, 0, 0, time.UTC), Membership: ReplicaMembership{Proxy: true, Withdrawal: &ReplicaWithdrawal{}}}},
-			wantRoutable: metav1.ConditionUnknown, wantReason: v1beta1.DGDL2ReasonPending, wantMessage: "if none does by 2026-12-07T12:02:00Z",
+			wantRoutable: metav1.ConditionUnknown, wantReason: v1beta1.DGDL2ReasonPending, wantMessage: "if no replica is a member by 2026-12-07T12:02:00Z",
 			wantCoverage: metav1.ConditionUnknown, wantCovReason: v1beta1.DGDL2ReasonPending},
 		{name: "the earliest proxy start counts, not a later restart of a sibling", writtenAgo: time.Hour, pods: []PodReading{
 			{Pod: "f-0", Running: true, Scraped: true, Started: time.Date(2026, 12, 7, 11, 0, 0, 0, time.UTC), Membership: ReplicaMembership{Proxy: true, Withdrawal: &ReplicaWithdrawal{}}},
 			{Pod: "f-1", Running: true, Scraped: true, Started: time.Date(2026, 12, 7, 11, 59, 0, 0, time.UTC), Membership: ReplicaMembership{Proxy: true, Withdrawal: &ReplicaWithdrawal{}}}},
 			wantRoutable: metav1.ConditionFalse, wantReason: v1beta1.DGDL2ReasonNotMember,
+			wantCoverage: metav1.ConditionFalse, wantCovReason: v1beta1.DGDL2ReasonNotRoutable},
+		{name: "every tracked Stargate replica still joining: Pending within the grace", writtenAgo: 2 * time.Minute, pods: []PodReading{
+			{Pod: "f-0", Running: true, Scraped: true, Membership: ReplicaMembership{Proxy: true, Joining: 2, Withdrawal: &ReplicaWithdrawal{}}},
+			{Pod: "f-1", Running: true, Scraped: true, Membership: ReplicaMembership{Proxy: true, Withdrawal: &ReplicaWithdrawal{}}}},
+			wantRoutable: metav1.ConditionUnknown, wantReason: v1beta1.DGDL2ReasonPending, wantMessage: "the Stargate replicas the frontends track (2) are all still joining",
+			wantCoverage: metav1.ConditionUnknown, wantCovReason: v1beta1.DGDL2ReasonPending},
+		{name: "every tracked Stargate replica still joining after the grace: NotMember, naming the seed and ingress", writtenAgo: 3 * time.Minute, pods: []PodReading{
+			{Pod: "f-0", Running: true, Scraped: true, Membership: ReplicaMembership{Proxy: true, Joining: 2, Withdrawal: &ReplicaWithdrawal{}}}},
+			wantRoutable: metav1.ConditionFalse, wantReason: v1beta1.DGDL2ReasonNotMember, wantMessage: "are all still joining: their poolHello is not answered 3m0s after",
+			wantCoverage: metav1.ConditionFalse, wantCovReason: v1beta1.DGDL2ReasonNotRoutable},
+		{name: "a joining replica beside one that ended is not dialing: NotMember at once", writtenAgo: time.Minute, pods: []PodReading{
+			{Pod: "f-0", Running: true, Scraped: true, Membership: ReplicaMembership{Proxy: true, Joining: 1, NotMember: 1, Refusals: map[string]int64{RefusalOther: 1},
+				Withdrawal: &ReplicaWithdrawal{}}}},
+			wantRoutable: metav1.ConditionFalse, wantReason: v1beta1.DGDL2ReasonNotMember, wantMessage: "other (1)",
 			wantCoverage: metav1.ConditionFalse, wantCovReason: v1beta1.DGDL2ReasonNotRoutable},
 		{name: "a frontend without L2 metrics long after the declaration is reported from readiness, never NotMember", writtenAgo: time.Hour, pods: []PodReading{
 			{Pod: "f-0", Running: true, Scraped: true, Started: time.Date(2026, 12, 7, 11, 0, 0, 0, time.UTC)}},
@@ -321,7 +337,8 @@ func TestSnapshotConditions(t *testing.T) {
 		{name: "members of some Stargate replicas only", pods: []PodReading{
 			{Pod: "f-0", Running: true, Scraped: true, Membership: ReplicaMembership{Proxy: true, Member: 1, Unresponsive: 1}},
 			{Pod: "f-1", Running: true, Scraped: true, Membership: ReplicaMembership{Proxy: true, Member: 2, Listed: new(int64(3))}}},
-			wantRoutable: metav1.ConditionTrue, wantReason: v1beta1.DGDL2ReasonMember, wantCoverage: metav1.ConditionFalse, wantCovReason: v1beta1.DGDL2ReasonPartial},
+			wantRoutable: metav1.ConditionTrue, wantReason: v1beta1.DGDL2ReasonMember, wantCoverage: metav1.ConditionFalse, wantCovReason: v1beta1.DGDL2ReasonPartial,
+			wantCovMessage: "best: 2 of 3. The frontend's metrics count Stargate replicas without naming them, so the missing ones cannot be named here"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			t.Log("Derive both conditions at the DGD generation")
@@ -348,6 +365,7 @@ func TestSnapshotConditions(t *testing.T) {
 			require.NotContains(t, routable.Message, "frontend log")
 			require.Equal(t, test.wantCoverage, coverage.Status, coverage.Message)
 			require.Equal(t, test.wantCovReason, coverage.Reason)
+			require.Contains(t, coverage.Message, test.wantCovMessage)
 		})
 	}
 }
@@ -519,7 +537,7 @@ func TestRedeclarationConditions(t *testing.T) {
 			if test.wantReason == v1beta1.DGDL2ReasonPending {
 				require.Equal(t, metav1.ConditionUnknown, coverage.Status)
 				require.Equal(t, v1beta1.DGDL2ReasonPending, coverage.Reason)
-				require.Contains(t, routable.Message, "declared again at generation 1796119300000")
+				require.Contains(t, routable.Message, "declared at generation 1796119300000")
 			}
 		})
 	}
