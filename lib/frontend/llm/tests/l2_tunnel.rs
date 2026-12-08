@@ -37,7 +37,8 @@ use dynamo_pool_link::client::{ReplicaStatus, TunnelClient};
 use dynamo_pool_link::control::PoolDeclaration;
 use dynamo_pool_link::names::BackendKind;
 use dynamo_pool_link::refusal::RefusalScope;
-use dynamo_pool_link::wire::control::ControlFrame;
+use dynamo_pool_link::state::ModelStatus;
+use dynamo_pool_link::wire::control::{ControlFrame, Drain};
 use dynamo_pool_link::wire::{self, RecvBodyFrame};
 use l2_frontend::{
     DEADLINE_MODEL, ECHO_MODEL, Frontend, NOT_FOUND_MODEL, OVERLOADED_MODEL, SILENT_MODEL, Seen,
@@ -980,8 +981,79 @@ async fn shutdown_reports_draining_before_closing() {
         .unwrap();
 }
 
-// D-PRL-06 (SRD DSC-11), D-PRL-02 (SRD PRL-02, DSC-07): a changed declaration file is announced
-// again and replaces the declared models; a deleted one withdraws the pool and closes the tunnel.
+/// The status `model` was last reported with on `control`, `None` before any report.
+fn last_status(control: &ControlPeer, model: &str) -> Option<ModelStatus> {
+    control
+        .updates()
+        .iter()
+        .flat_map(|update| update.models.iter())
+        .rfind(|state| state.model == model)
+        .and_then(|state| state.status)
+}
+
+// D-SG-23 (SRD MDL-07, DSC-11, UC-3), D-PXY-06 (SRD PXY-09, MDL-09): a pool drain from Stargate
+// reaches the frontend's state reports: the served model is reported draining to that Stargate
+// and the declared model it does not serve stays inactive; tunnel requests are still served
+// (Stargate enforces, admission is unchanged) and `/health` stays ready; the end of the drain
+// reports the model active again. The role shows the pool drain, and the metrics count it.
+#[tokio::test]
+async fn a_pool_drain_reaches_the_state_reports() {
+    let frontend = frontend();
+    let stargate = TestStargate::start();
+    let shutdown = CancellationToken::new();
+    let (tunnel, connection, control) = connect(&frontend, &stargate, &shutdown).await;
+    control
+        .wait_for("the opening state", |_| {
+            last_status(&control, ECHO_MODEL) == Some(ModelStatus::Active)
+        })
+        .await;
+
+    let deadline_unix_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+        + 600_000;
+    control.send(ControlFrame::Drain(Drain::in_force(
+        deadline_unix_ms,
+        ["driver-upgrade-cluster-a"],
+    )));
+    control
+        .wait_for("the echo model reported draining", |_| {
+            last_status(&control, ECHO_MODEL) == Some(ModelStatus::Draining)
+        })
+        .await;
+    assert_eq!(
+        last_status(&control, DECLARED_MISSING_MODEL),
+        Some(ModelStatus::Inactive)
+    );
+    let drain = tunnel.role().pool_drain().expect("the pool drains");
+    assert_eq!(drain.deadline_unix_ms, Some(deadline_unix_ms));
+    assert!(drain.names.contains("driver-upgrade-cluster-a"));
+    assert_eq!(tunnel.role().stats().drains_received, 1);
+
+    let response = chat(&connection, "req-drained", ECHO_MODEL, &[], false).await;
+    assert_eq!(response.status, 200, "a drain refuses nothing at the proxy");
+    let (status, _) = get(&frontend, "/health").await;
+    assert_eq!(status, 200, "a pool drain leaves readiness alone");
+    let (_, metrics) = get(&frontend, "/metrics").await;
+    assert!(
+        metrics.contains("dynamo_frontend_l2_relay_events_total{event=\"drain\"} 1"),
+        "{metrics}"
+    );
+
+    control.send(ControlFrame::Drain(Drain::default()));
+    control
+        .wait_for("the echo model reported active again", |_| {
+            last_status(&control, ECHO_MODEL) == Some(ModelStatus::Active)
+        })
+        .await;
+    assert_eq!(tunnel.role().pool_drain(), None);
+    tunnel.stop().await;
+}
+
+// D-PRL-01 (SRD PRL-01, DSC-04), D-PRL-02 (SRD PRL-02, DSC-07): a changed declaration file is
+// announced again and replaces the declared models; a deleted one withdraws the pool and closes the
+// tunnel.
 #[tokio::test]
 async fn declaration_file_changes_are_announced_and_deletion_withdraws() {
     let frontend = frontend();
@@ -1125,8 +1197,8 @@ async fn a_stargate_outage_after_joining_keeps_the_frontend_ready() {
     tunnel.stop().await;
 }
 
-// D-PRL-06 (SRD DSC-11), D-PXY-06 (SRD PXY-09): a declaration read that hangs (a FIFO stands in for
-// a stuck network mount) delays neither the shutdown nor the draining report.
+// D-PRL-01 (SRD PRL-01, DSC-04), D-PXY-06 (SRD PXY-09): a declaration read that hangs (a FIFO
+// stands in for a stuck network mount) delays neither the shutdown nor the draining report.
 #[cfg(unix)]
 #[tokio::test]
 async fn a_hung_declaration_read_never_delays_the_shutdown() {
@@ -1736,11 +1808,11 @@ async fn a_generationless_withdrawal_waits_for_a_generation() {
     env.tunnel.stop().await;
 }
 
-// D-PRL-02 (SRD PRL-02, DSC-07), D-PRL-06 (SRD DSC-11), D-PXY-05 (SRD PXY-08): a declaration file
-// that does not exist at start does not fail it: the frontend starts withdrawn, dials and announces
-// nothing, and is ready for direct clients, as after a withdraw. An invalid file then changes
-// nothing; the first valid one (here without a generation) is dialed, announced in full and
-// joins.
+// D-PRL-02 (SRD PRL-02, DSC-07), D-PRL-01 (SRD PRL-01, DSC-04), D-PXY-05 (SRD PXY-08): a
+// declaration file that does not exist at start does not fail it: the frontend starts withdrawn,
+// dials and announces nothing, and is ready for direct clients, as after a withdraw. An invalid
+// file then changes nothing; the first valid one (here without a generation) is dialed, announced
+// in full and joins.
 #[tokio::test]
 async fn a_missing_declaration_starts_withdrawn_until_a_valid_file_appears() {
     let frontend = frontend();

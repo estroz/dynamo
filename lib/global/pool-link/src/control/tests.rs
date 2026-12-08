@@ -11,7 +11,10 @@
 //! - `stateUpdate` is rejected with `not a member: send poolHello first` from a non-member,
 //!   applied when newer (or empty with the current revision), and only for announced models;
 //! - `withdraw` ends the membership;
-//! - after `goAway` it reads and answers nothing more and finishes its side of the stream.
+//! - after `goAway` it reads and answers nothing more and finishes its side of the stream;
+//! - it sends `drain` when a test says so (`Acceptor::drain`), between answers, never as one;
+//! - it ends its side of the stream when a test says so (`Acceptor::end_stream`), as Stargate
+//!   ending a control stream does.
 //!
 //! It differs from the real acceptor, which the tests here do not cover:
 //! - it does not check the `publish` right or verify tokens: a test chooses the refusals
@@ -51,7 +54,7 @@ use crate::client::{
 use crate::names::{BackendKind, Feature};
 use crate::state::PoolShare;
 use crate::wire::control::{
-    Admission, ControlFrame, DesiredState, GoAway, ModelState, ModelStats, ModelStatus,
+    Admission, ControlFrame, Drain, GoAway, ModelState, ModelStats, ModelStatus,
     read_control_frame, write_control_frame,
 };
 use crate::wire::{HandshakeAck, HandshakeRequest};
@@ -95,6 +98,11 @@ impl TestLoad {
             .lock()
             .unwrap()
             .insert(model.to_owned(), share(model, queue, running));
+    }
+
+    /// Sets the status of `model`'s share (it must have one).
+    fn set_status(&self, model: &str, status: ModelStatus) {
+        self.shares.lock().unwrap().get_mut(model).unwrap().status = Some(status);
     }
 }
 
@@ -159,6 +167,10 @@ struct Received {
 
 enum Command {
     GoAway(GoAway),
+    /// Send the pool's drain (D-SG-23), between two answers.
+    Drain(Drain),
+    /// Finish Stargate's side of the control stream and answer nothing more.
+    EndStream,
 }
 
 /// What the in-process Stargate enforces beyond the frame rules.
@@ -243,8 +255,8 @@ impl AcceptorState {
                 self.tokens_applied += 1;
                 None
             }
-            ControlFrame::Ack(_) | ControlFrame::GoAway(_) => {
-                Some("ack and goAway are sent by Stargate only".to_owned())
+            ControlFrame::Ack(_) | ControlFrame::GoAway(_) | ControlFrame::Drain(_) => {
+                Some("ack, goAway and drain are sent by Stargate only".to_owned())
             }
         }
     }
@@ -312,6 +324,19 @@ impl Acceptor {
                                 }
                             }
                             return;
+                        }
+                        Some(Command::EndStream) => {
+                            let _ = send.finish();
+                            return;
+                        }
+                        // D-SG-23 (SRD MDL-07, DSC-11): the pool's drain; not an answer.
+                        Some(Command::Drain(drain)) => {
+                            if write_control_frame(&mut send, &ControlFrame::Drain(drain))
+                                .await
+                                .is_err()
+                            {
+                                return;
+                            }
                         }
                         None => return,
                     },
@@ -400,6 +425,17 @@ impl Acceptor {
             reason: "stargate shutting down".to_owned(),
             drain_deadline_unix_ms: Some(deadline_unix_ms),
         }));
+    }
+
+    /// Sends the pool's drain, as Stargate does when the pool's drain changes (D-SG-23).
+    pub(crate) fn drain(&self, drain: Drain) {
+        let _ = self.commands.send(Command::Drain(drain));
+    }
+
+    /// Ends Stargate's side of the control stream, as Stargate does when it drops a member's
+    /// stream; the relay then sees the stream end.
+    fn end_stream(&self) {
+        let _ = self.commands.send(Command::EndStream);
     }
 }
 
@@ -596,7 +632,8 @@ async fn hello_then_full_state() {
     assert_eq!(hello.routing_key.as_deref(), Some("team-a"));
     let names: Vec<_> = hello.models.iter().map(|m| m.name.as_str()).collect();
     assert_eq!(names, [MODEL_A, MODEL_B]);
-    assert_eq!(hello.desired_state, Some(DesiredState::Active));
+    // D-SG-23 (SRD MDL-07, DSC-11): no desired state is announced.
+    assert_eq!(hello.desired_state, None);
     assert_eq!(hello.drain_deadline_unix_ms, None);
     assert_eq!(hello.weight, Some(50));
     assert_eq!(hello.connected_stargates, [STARGATE_ID]);
@@ -1608,8 +1645,304 @@ async fn go_away_drains_the_tunnel() {
     .await;
 }
 
+/// The state of `model` in the next `stateUpdate` that reports it, skipping every other frame
+/// (a hello after a change of the connected Stargate replicas, heartbeats, updates of other
+/// models).
+async fn next_report_of(acceptor: &mut Acceptor, model: &str) -> ModelState {
+    loop {
+        let received = acceptor.frame().await;
+        if let ControlFrame::StateUpdate(update) = &received.frame
+            && let Some(state) = update.models.iter().find(|state| state.model == model)
+        {
+            return state.clone();
+        }
+    }
+}
+
+// D-SG-23 (SRD MDL-07, DSC-11, UC-3), D-PXY-06 (SRD PXY-09, MDL-09): a drain from Stargate is
+// reported as `draining` for every active model, to that Stargate, until a drain that is not in
+// force ends it; an inactive model stays inactive and admission is unchanged. The pool drain
+// shows it, with the deadline and names, and each `drain` frame is counted.
+#[tokio::test]
+async fn a_pool_drain_is_reported_until_it_ends() {
+    let harness = harness();
+    harness.load.set_status(MODEL_B, ModelStatus::Inactive);
+    let (mut acceptor, shutdown, serving) = open(&harness, ack_with_heartbeat(60_000)).await;
+    opening(&mut acceptor).await;
+    let mut drains = harness.role.pool_drain_watch();
+    assert_eq!(harness.role.pool_drain(), None);
+
+    let deadline = now_unix_ms() + 60_000;
+    acceptor.drain(Drain::in_force(deadline, ["driver-upgrade", "INC-1234"]));
+    let draining = next_with_models(&mut acceptor).await;
+    assert_eq!(
+        models(&draining),
+        [MODEL_A],
+        "only the model whose status changed"
+    );
+    let state = &update(&draining).models[0];
+    assert_eq!(state.status, Some(ModelStatus::Draining));
+    assert_eq!(
+        state.admission,
+        Some(Admission::Open),
+        "admission is unchanged"
+    );
+    let expected = PoolDrain {
+        deadline_unix_ms: Some(deadline),
+        names: BTreeSet::from(["INC-1234".to_owned(), "driver-upgrade".to_owned()]),
+        stargates: BTreeSet::from([STARGATE_ID.to_owned()]),
+    };
+    assert_eq!(within(drains.changed()).await, Some(expected.clone()));
+    assert_eq!(harness.role.pool_drain(), Some(expected));
+    assert_eq!(harness.role.stats().drains_received, 1);
+
+    // The load source keeps saying active; the stream keeps reporting draining.
+    harness.load.set(MODEL_A, 9, 9);
+    harness.role.load_changed();
+    let later = next_report_of(&mut acceptor, MODEL_A).await;
+    assert_eq!(later.status, Some(ModelStatus::Draining));
+    assert_eq!(later.stats.unwrap().queue_size, Some(9));
+
+    // A new deadline changes the pool drain, and no model's status.
+    acceptor.drain(Drain::in_force(deadline - 30_000, ["driver-upgrade"]));
+    let changed = within(drains.changed()).await.unwrap();
+    assert_eq!(changed.deadline_unix_ms, Some(deadline - 30_000));
+    assert_eq!(changed.names, BTreeSet::from(["driver-upgrade".to_owned()]));
+    assert!(
+        acceptor
+            .collect_for(Duration::from_millis(200))
+            .await
+            .is_empty(),
+        "nothing to report"
+    );
+
+    // The drain ends: active again.
+    acceptor.drain(Drain::default());
+    let ended = next_report_of(&mut acceptor, MODEL_A).await;
+    assert_eq!(ended.status, Some(ModelStatus::Active));
+    assert_eq!(within(drains.changed()).await, None);
+    assert_eq!(harness.role.pool_drain(), None);
+    let stats = harness.role.stats();
+    assert_eq!((stats.drains_received, stats.rejections), (3, 0));
+    assert_eq!(
+        acceptor.state().shares[MODEL_B].status,
+        Some(ModelStatus::Inactive)
+    );
+
+    shutdown.cancel();
+    within(serving).await.unwrap();
+}
+
+// D-SG-23 (SRD MDL-07, DSC-11), D-PXY-06 (SRD PXY-09): the pool drain is draining while any live
+// stream says so, with the earliest deadline and every name; each stream reports draining only
+// to its own Stargate replica; a stream's drain goes when the stream ends.
+#[tokio::test]
+async fn the_pool_drain_merges_live_streams_and_forgets_ended_ones() {
+    const WEST: &str = "stargate-us-west-0";
+    let harness = harness();
+    let (mut east, east_shutdown, east_serving) = open(&harness, ack_with_heartbeat(60_000)).await;
+    opening(&mut east).await;
+    let west_ack = HandshakeAck {
+        stargate_id: Some(WEST.to_owned()),
+        ..ack_with_heartbeat(60_000)
+    };
+    let (mut west, west_shutdown, west_serving) = open(&harness, west_ack).await;
+    opening(&mut west).await;
+
+    east.drain(Drain::in_force(2_000_000, ["regional"]));
+    assert_eq!(
+        next_report_of(&mut east, MODEL_A).await.status,
+        Some(ModelStatus::Draining)
+    );
+    harness.load.set(MODEL_A, 5, 5);
+    harness.role.load_changed();
+    assert_eq!(
+        next_report_of(&mut west, MODEL_A).await.status,
+        Some(ModelStatus::Active),
+        "west does not drain the pool: it reads active"
+    );
+
+    west.drain(Drain::in_force(1_000_000, ["global"]));
+    assert_eq!(
+        next_report_of(&mut west, MODEL_A).await.status,
+        Some(ModelStatus::Draining)
+    );
+    let role = harness.role.clone();
+    wait_until("both drains merged", move || {
+        role.pool_drain()
+            == Some(PoolDrain {
+                deadline_unix_ms: Some(1_000_000),
+                names: BTreeSet::from(["global".to_owned(), "regional".to_owned()]),
+                stargates: BTreeSet::from([STARGATE_ID.to_owned(), WEST.to_owned()]),
+            })
+    })
+    .await;
+
+    west.drain(Drain::default());
+    assert_eq!(
+        next_report_of(&mut west, MODEL_A).await.status,
+        Some(ModelStatus::Active)
+    );
+    let role = harness.role.clone();
+    wait_until("west's drain ended", move || {
+        role.pool_drain()
+            == Some(PoolDrain {
+                deadline_unix_ms: Some(2_000_000),
+                names: BTreeSet::from(["regional".to_owned()]),
+                stargates: BTreeSet::from([STARGATE_ID.to_owned()]),
+            })
+    })
+    .await;
+
+    // East's stream ends: no live stream says the pool drains.
+    let mut drains = harness.role.pool_drain_watch();
+    east_shutdown.cancel();
+    within(east_serving).await.unwrap();
+    assert_eq!(within(drains.changed()).await, None);
+    assert_eq!(harness.role.pool_drain(), None);
+
+    west_shutdown.cancel();
+    within(west_serving).await.unwrap();
+}
+
+// D-SG-23 (SRD MDL-07, DSC-11): a stream that ends abruptly forgets its drain, as an orderly end
+// does (the entry goes in `Registration::drop`): Stargate ending the control stream, then a
+// connection closing under its stream.
+#[tokio::test]
+async fn an_abruptly_ended_stream_forgets_its_drain() {
+    const WEST: &str = "stargate-us-west-0";
+    let harness = harness();
+    let (mut east, _east_shutdown, east_serving) = open(&harness, ack_with_heartbeat(60_000)).await;
+    opening(&mut east).await;
+    let west_ack = HandshakeAck {
+        stargate_id: Some(WEST.to_owned()),
+        ..ack_with_heartbeat(60_000)
+    };
+    let (mut west, _west_shutdown, west_serving) = open(&harness, west_ack).await;
+    opening(&mut west).await;
+    east.drain(Drain::in_force(2_000_000, ["east"]));
+    west.drain(Drain::in_force(1_000_000, ["west"]));
+    let role = harness.role.clone();
+    wait_until("both drains recorded", move || {
+        role.pool_drain()
+            .is_some_and(|drain| drain.stargates.len() == 2)
+    })
+    .await;
+
+    // Stargate ends east's control stream: the relay drains that tunnel and forgets its drain.
+    east.end_stream();
+    let role = harness.role.clone();
+    wait_until("east's drain forgotten", move || {
+        role.pool_drain()
+            == Some(PoolDrain {
+                deadline_unix_ms: Some(1_000_000),
+                names: BTreeSet::from(["west".to_owned()]),
+                stargates: BTreeSet::from([WEST.to_owned()]),
+            })
+    })
+    .await;
+    assert!(
+        matches!(
+            within(east_serving).await.unwrap(),
+            ConnectionEnd::Drained(_)
+        ),
+        "the tunnel drains when Stargate ends its control stream"
+    );
+
+    // West's connection closes under its stream.
+    west.peer.connection.close(0_u32.into(), b"gone");
+    let role = harness.role.clone();
+    wait_until("west's drain forgotten", move || {
+        role.pool_drain().is_none()
+    })
+    .await;
+    within(west_serving).await.unwrap();
+    assert_eq!(harness.role.stats().drains_received, 2);
+}
+
+// D-SG-23 (SRD DSC-11), D-PRL-03 (SRD PRL-03, PRL-06): a drain is not an answer. It arrives while
+// frames wait for their acks, takes no slot of the window and consumes no ack: every later ack
+// still matches its frame (an ack without a frame would be counted as a rejection).
+#[tokio::test]
+async fn a_drain_leaves_the_ack_window_alone() {
+    let harness = harness();
+    let (mut acceptor, shutdown, serving) = open(&harness, ack_with_heartbeat(60_000)).await;
+    opening(&mut acceptor).await;
+
+    acceptor.stall(Duration::from_millis(500));
+    for queue in 10..20 {
+        harness.load.set(MODEL_A, queue, 1);
+        harness.role.load_changed();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    acceptor.drain(Drain::in_force(now_unix_ms() + 60_000, ["d"]));
+    let frames = acceptor.collect_for(Duration::from_millis(1_500)).await;
+    assert!(
+        frames.iter().all(|received| received.rejected.is_none()),
+        "{frames:?}"
+    );
+    let last = frames
+        .iter()
+        .rev()
+        .find_map(|received| match &received.frame {
+            ControlFrame::StateUpdate(update) => {
+                update.models.iter().find(|state| state.model == MODEL_A)
+            }
+            _ => None,
+        })
+        .expect("model-a reported");
+    assert_eq!(last.status, Some(ModelStatus::Draining));
+    assert_eq!(last.stats.as_ref().unwrap().queue_size, Some(19));
+    assert!(acceptor.state().max_unanswered <= MAX_UNANSWERED_FRAMES);
+    let stats = harness.role.stats();
+    assert_eq!((stats.drains_received, stats.rejections), (1, 0));
+    assert_eq!(
+        harness.role.status(),
+        member_of(STARGATE_ID, MemberState::Member)
+    );
+
+    shutdown.cancel();
+    within(serving).await.unwrap();
+}
+
+// D-SG-23 (SRD MDL-07, DSC-11): the merge: draining if any stream says so; the earliest deadline
+// among those that sent one; every name; only the draining streams' Stargate replicas.
+#[test]
+fn stream_drains_merge_into_the_pool_drain() {
+    use super::role::{StreamDrain, merge_drains};
+    let stream = |stargate: &str, drain: Drain| StreamDrain {
+        stargate: stargate.to_owned(),
+        drain,
+    };
+    let no_deadline = Drain {
+        draining: true,
+        deadline_unix_ms: None,
+        names: vec!["y".to_owned()],
+    };
+    assert_eq!(merge_drains(&[] as &[StreamDrain]), None);
+    assert_eq!(merge_drains(&[stream("a", Drain::default())]), None);
+    let merged = merge_drains(&[
+        stream("a", Drain::in_force(5_000, ["x"])),
+        stream("b", no_deadline.clone()),
+        stream("c", Drain::in_force(3_000, ["x", "z"])),
+        stream("d", Drain::default()),
+    ])
+    .unwrap();
+    assert_eq!(merged.deadline_unix_ms, Some(3_000));
+    assert_eq!(
+        merged.names,
+        BTreeSet::from(["x", "y", "z"].map(str::to_owned))
+    );
+    assert_eq!(
+        merged.stargates,
+        BTreeSet::from(["a", "b", "c"].map(str::to_owned))
+    );
+    let merged = merge_drains(&[stream("b", no_deadline)]).unwrap();
+    assert_eq!(merged.deadline_unix_ms, None);
+}
+
 // D-PRL-02 (SRD PRL-02, DSC-07), D-PXY-06 (SRD PXY-09, MDL-09): a replica's shutdown reports every
-// model as draining (never withdraw, never a draining desired state), refuses new streams,
+// model as draining (never withdraw), refuses new streams,
 // finishes the in-flight request, then finishes the control stream.
 #[tokio::test]
 async fn replica_shutdown_reports_draining_then_finishes_the_stream() {
@@ -1721,8 +2054,9 @@ async fn connected_stargate_changes_are_announced() {
     within(serving).await.unwrap();
 }
 
-// D-PRL-06 (SRD DSC-11), D-PRL-01 (SRD PRL-01): a declaration change is announced on every stream,
-// then the state of models not published yet; an invalid declaration is refused.
+// D-PRL-01 (SRD PRL-01, DSC-04, MDL-10): a declaration change (weight, features, a model) is
+// announced on every stream, then the state of models not published yet; an invalid declaration
+// is refused.
 #[tokio::test]
 async fn declaration_changes_are_announced() {
     let harness = harness();
@@ -1730,7 +2064,9 @@ async fn declaration_changes_are_announced() {
     opening(&mut acceptor).await;
     harness.load.set("model-c", 4, 4);
 
-    let mut changed = declaration().draining(now_unix_ms(), None);
+    let mut changed = declaration();
+    changed.weight = Some(80);
+    changed.features.push(Feature::StatefulResponses);
     changed
         .models
         .push(crate::wire::control::ModelAnnouncement {
@@ -1740,14 +2076,15 @@ async fn declaration_changes_are_announced() {
     harness.role.set_declaration(changed.clone()).unwrap();
     let announced = acceptor.frame().await;
     let hello = hello(&announced);
-    assert_eq!(hello.desired_state, Some(DesiredState::Draining));
-    assert_eq!(hello.drain_deadline_unix_ms, changed.drain_deadline_unix_ms);
+    assert_eq!(hello.weight, Some(80));
+    assert_eq!(hello.features, ["kv_aware_selection", "stateful_responses"]);
     assert_eq!(hello.models.len(), 3);
+    assert_eq!(hello.desired_state, None);
     let state = acceptor.frame().await;
     assert_eq!(models(&state), ["model-c"], "only the newly declared model");
 
     let mut invalid = changed.clone();
-    invalid.drain_deadline_unix_ms = None;
+    invalid.weight = Some(101);
     assert!(harness.role.set_declaration(invalid).is_err());
     harness.role.set_declaration(changed).unwrap();
     assert!(
@@ -2541,7 +2878,7 @@ fn undeclared_harness() -> Harness<Echo> {
     }
 }
 
-// D-PRL-02 (SRD PRL-02, DSC-07), D-PRL-06 (SRD DSC-11): a role without a declaration starts
+// D-PRL-02 (SRD PRL-02, DSC-07), D-PRL-01 (SRD PRL-01, DSC-04): a role without a declaration starts
 // withdrawn and announces nothing, also on a stream opened meanwhile; its first declaration, with
 // or without a generation, joins on that stream; after that the usual rules apply.
 #[tokio::test]

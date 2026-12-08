@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Starting and stopping the frontend's L2 tunnels and their relay role (SDD 3.5, D-PXY-01,
-//! D-PXY-05, D-PXY-06, D-PXY-13; SDD 3.6, D-PRL-01, D-PRL-02, D-PRL-03, D-PRL-05, D-PRL-06; SDD
-//! 3.7, D-DSC-02, D-DSC-03, D-DSC-05).
+//! D-PXY-05, D-PXY-06, D-PXY-13; SDD 3.6, D-PRL-01, D-PRL-02, D-PRL-03, D-PRL-05; SDD 3.7,
+//! D-DSC-02, D-DSC-03, D-DSC-05; SDD 3.4, D-SG-23).
 //!
 //! The HTTP entrypoint (`entrypoint::input::http`) resolves the settings first
 //! ([`super::config::L2Settings::resolve_off_runtime`], before it builds anything, so a bad
@@ -36,7 +36,7 @@
 //!   Every control stream reads the refreshed shares, so one snapshot of the accounting serves
 //!   all of them, and an idle frontend wakes no stream. The role sends only the models whose
 //!   state changed, coalesced to 10 ms.
-//! - SDD 3.6, D-PRL-06 (SRD DSC-11) and D-PRL-02 (SRD PRL-02, DSC-07): the declaration file is
+//! - SDD 3.6, D-PRL-01 (SRD PRL-01) and D-PRL-02 (SRD PRL-02, DSC-07): the declaration file is
 //!   read every [`L2StartOptions::declaration_poll`] (5 s), on the blocking pool and outside the
 //!   task's loop, so a read that hangs (a stuck network mount) never delays the shutdown. A
 //!   changed, valid file is announced (`RelayRole::set_declaration`) and replaces the declared
@@ -95,6 +95,19 @@
 //!   also hold the HTTP listener's drain, through its inflight tracking. An idle frontend's
 //!   listener drains at once and the entrypoint then calls [`L2Tunnel::stop`], which waits for
 //!   that same sequence and never cuts the report short.
+//! - SDD 3.4, D-SG-23 (SRD MDL-07, DSC-11, UC-3) and SDD 3.5, D-PXY-06 (SRD PXY-09, MDL-09): pool
+//!   drains come top-down. A Stargate replica of protocol version 3 sends the pool's drain on
+//!   its control stream when the stream opens and whenever the drain changes; pool-link's relay
+//!   role then reports every active declared model as `draining` to that replica in its next
+//!   `stateUpdate` (over what [`FrontendLoadSource`] says, as for the replica's own drain), and as
+//!   active again when the drain ends. The frontend refuses nothing for a pool drain: Stargate
+//!   places no new conversations on the pool and sends its continuing turns until the deadline,
+//!   so admission and `/health` are unchanged and direct clients are served as before. The role
+//!   logs the pool drain's start, changes and end at `info` with the drain entries' names, the
+//!   deadline and the Stargate replicas (target `dynamo_pool_link::control::role`), so the
+//!   frontend adds no log of its own; `RelayRole::pool_drain` ([`L2Tunnel::role`]) gives the
+//!   current one, and each `drain` frame counts as the `drain` event of
+//!   `dynamo_frontend_l2_relay_events_total` (`super::metrics`).
 //! - SDD 5, D-DEP-12 (SRD MDL-16, OBS-11): every refusal in the relay role's status (a refused
 //!   announcement, a refused tunnel handshake such as `authentication failed` for a pool token
 //!   Stargate does not accept, or a discovery seed that refuses the token) is logged when it
@@ -733,8 +746,8 @@ fn start_links(
     // D-PRL-01..03 (SRD PRL-01, PRL-03), D-DSC-05 (SRD DSC-05): the relay role, sharing the
     // token provider and the connected-Stargates registry with the client.
     let connected = ConnectedStargates::new();
-    // D-PRL-02 (SRD PRL-02, DSC-07), D-PRL-06 (SRD DSC-11): without a declaration the role starts
-    // withdrawn, and its first declaration joins.
+    // D-PRL-02 (SRD PRL-02, DSC-07), D-PRL-01 (SRD PRL-01, DSC-04): without a declaration the role
+    // starts withdrawn, and its first declaration joins.
     let builder = match declaration {
         Some(declaration) => RelayRole::builder(declaration, load.clone(), connected.clone()),
         None => RelayRole::builder_undeclared(BackendKind::Dynamo, load.clone(), connected.clone()),
@@ -856,7 +869,8 @@ enum DeclarationEvent {
     Deleted,
 }
 
-// D-PRL-06 (SRD DSC-11), D-PRL-02 (SRD PRL-02): the mounted declaration, watched by polling.
+// D-PRL-01 (SRD PRL-01, DSC-04), D-PRL-02 (SRD PRL-02): the mounted declaration, watched by
+// polling.
 /// Polls the declaration file with pool-link's bounded reader (`read_declaration`, which also
 /// checks that the declaration fits one `poolHello`): no inotify handle. Each read runs on the
 /// blocking pool ([`Self::start_read`]), and the tunnel's task applies its result when it is done
@@ -1076,9 +1090,9 @@ fn apply_while_withdrawn(
     rejoined
 }
 
-// D-PXY-06 (SRD PXY-09, MDL-09), D-PRL-02 (SRD PRL-02), D-PRL-03 (SRD PRL-03), D-PRL-06 (SRD
-// DSC-11), D-PXY-05 (SRD PXY-08): the tunnels, the role's triggers, the declaration watch and the
-// membership gate, in one task.
+// D-PXY-06 (SRD PXY-09, MDL-09), D-PRL-02 (SRD PRL-02), D-PRL-03 (SRD PRL-03), D-PRL-01 (SRD
+// PRL-01, DSC-04), D-PXY-05 (SRD PXY-08): the tunnels, the role's triggers, the declaration watch
+// and the membership gate, in one task.
 /// Runs the tunnels until the frontend shuts down or [`L2Tunnel::stop`] is called (then: the
 /// draining report, then `tunnel_shutdown` and the drain), or until the [`L2Tunnel`] is dropped
 /// (`tunnel_shutdown` at once); holds the graceful guard until the tunnels have drained. Before
@@ -1136,8 +1150,8 @@ async fn run_tunnel(task: TunnelTask) {
     let mut reading: Option<JoinHandle<DeclarationRead>> = None;
     // A rejoin dials the seed's fresh replica list, not the one from before the withdraw.
     let mut fresh_list = false;
-    // D-PRL-02 (SRD PRL-02, DSC-07), D-PRL-06 (SRD DSC-11): a declaration file that did not exist
-    // at start leaves the role without a declaration, withdrawn: no tunnel is dialed until a
+    // D-PRL-02 (SRD PRL-02, DSC-07), D-PRL-01 (SRD PRL-01, DSC-04): a declaration file that did not
+    // exist at start leaves the role without a declaration, withdrawn: no tunnel is dialed until a
     // valid declaration appears (the rejoin loop below reads the file).
     let mut serving = !matches!(role.phase(), RolePhase::Withdrawn { .. });
     if !serving {
@@ -1235,8 +1249,8 @@ async fn run_tunnel(task: TunnelTask) {
                     _ = declaration_poll.tick(), if watcher.is_some() && reading.is_none() => {
                         reading = watcher.as_ref().map(DeclarationWatcher::start_read);
                     }
-                    // D-PRL-06 (SRD DSC-11): applied when the read is done, never awaited in the
-                    // loop.
+                    // D-PRL-01 (SRD PRL-01, DSC-04): applied when the read is done, never awaited
+                    // in the loop.
                     read = read_done(&mut reading) => {
                         reading = None;
                         let Some(watcher) = watcher.as_mut() else { continue };

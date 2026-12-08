@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! One control stream of the relay role: announce, publish, refresh, answer (SDD 3.6, D-PRL-01
-//! to D-PRL-03; SDD 3.8, D-API-05; SDD 4.7, D-SEC-03).
+//! to D-PRL-03; SDD 3.8, D-API-05; SDD 4.7, D-SEC-03), and follow the pool's drain as this
+//! stream's Stargate replica sends it (SDD 3.4, D-SG-23; SDD 3.5, D-PXY-06).
 //!
 //! The rules of the Stargate side this follows are in nvcf
 //! `src/libraries/rust/stargate/docs/pool-control-stream.md` ("What a Pool Proxy Must Send") and
@@ -34,7 +35,7 @@ use crate::control::role::{
 use crate::state::PoolShare;
 use crate::wire::ProtocolError;
 use crate::wire::control::{
-    ControlFrame, ModelState, ModelStatus, PoolHello, StateUpdate, TokenRefresh, Withdraw,
+    ControlFrame, Drain, ModelState, ModelStatus, PoolHello, StateUpdate, TokenRefresh, Withdraw,
     read_control_frame, write_control_frame,
 };
 
@@ -314,6 +315,8 @@ impl Drop for Registration {
     fn drop(&mut self) {
         self.shared
             .end_status(self.id, &self.stargate, self.kept.take());
+        // D-SG-23 (SRD MDL-07, DSC-11): the stream's drain ends with it.
+        self.shared.forget_drain(self.id);
         self.shared.unregister_session(self.id);
     }
 }
@@ -372,6 +375,9 @@ struct Session {
     withdrawn: bool,
     /// Stargate sent `goAway`.
     went_away: bool,
+    /// The latest `drain` this stream's Stargate replica sent (D-SG-23); not draining until one
+    /// says so.
+    drain: Drain,
 }
 
 impl Session {
@@ -420,6 +426,7 @@ impl Session {
             quiet: false,
             withdrawn: false,
             went_away: false,
+            drain: Drain::default(),
         }
     }
 
@@ -697,6 +704,7 @@ impl Session {
             RolePhase::ReplicaDraining => true,
             RolePhase::Serving => false,
         };
+        let pool_draining = self.drain.draining;
         let now_ms = unix_ms(SystemTime::now());
         let mut shares: BTreeMap<String, PoolShare> = BTreeMap::new();
         for share in self.shared.load.shares() {
@@ -709,7 +717,14 @@ impl Session {
                 .unwrap_or_else(|| PoolShare::unknown(model.clone()));
             if draining {
                 // D-PRL-02 (SRD PRL-02), D-PXY-06 (SRD PXY-09): the replica's own drain is its
-                // models' status, never the pool's desired state.
+                // models' status, never a pool-wide frame.
+                share.status = Some(ModelStatus::Draining);
+                share.state_observed_at_unix_ms = Some(now_ms);
+            } else if pool_draining && share.status == Some(ModelStatus::Active) {
+                // D-SG-23 (SRD MDL-07, DSC-11), D-PXY-06 (SRD PXY-09, MDL-09): this stream's
+                // Stargate drains the pool: an active model is reported draining to it. An
+                // inactive or unknown one stays so (Stargate routes continuing turns to a
+                // draining model during a pool drain). Admission is unchanged.
                 share.status = Some(ModelStatus::Draining);
                 share.state_observed_at_unix_ms = Some(now_ms);
             }
@@ -831,6 +846,7 @@ impl Session {
     fn on_frame(&mut self, frame: ControlFrame) {
         match frame {
             ControlFrame::Ack(ack) => self.on_ack(ack.rejected_reason),
+            ControlFrame::Drain(drain) => self.on_drain(drain),
             // D-SG-21 (SRD RES-08, DSC-03, SVC-03): Stargate drains; so does this tunnel.
             ControlFrame::GoAway(go_away) => {
                 Counters::bump(&self.shared.counters.go_aways);
@@ -862,6 +878,30 @@ impl Session {
             other => {
                 self.note_rejection(None, &format!("unexpected {other} frame from Stargate"));
             }
+        }
+    }
+
+    // D-SG-23 (SRD MDL-07, DSC-11, UC-3), D-PXY-06 (SRD PXY-09, MDL-09): the pool's drain, top
+    // down.
+    /// Stargate sent the pool's drain. It replaces this stream's earlier one, in the role's
+    /// shared state too ([`crate::control::RelayRole::pool_drain`]), and when it starts or ends a
+    /// drain, the models' status follows on this stream with the next update. Not an answer to
+    /// anything: the ack window (`awaiting`) is untouched, and nothing is sent back.
+    fn on_drain(&mut self, drain: Drain) {
+        Counters::bump(&self.shared.counters.drains_received);
+        debug!(
+            stargate_id = %self.stargate,
+            draining = drain.draining,
+            deadline_unix_ms = ?drain.deadline_unix_ms,
+            names = ?drain.names,
+            "drain received"
+        );
+        let changed = drain.draining != self.drain.draining;
+        self.shared
+            .record_drain(self.id, &self.stargate, drain.clone());
+        self.drain = drain;
+        if changed {
+            want(&mut self.wants.state, Publish::Changes);
         }
     }
 

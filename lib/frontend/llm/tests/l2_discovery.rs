@@ -713,11 +713,11 @@ async fn a_rejoin_dials_the_fresh_replica_list() {
     tunnel.stop().await;
 }
 
-// D-PRL-02 (SRD PRL-02, DSC-07), D-PRL-06 (SRD DSC-11), D-PXY-05 (SRD PXY-08), D-DEP-12 (SRD
-// MDL-16, OBS-11): with a discovery seed, a frontend whose declaration file does not exist at
+// D-PRL-02 (SRD PRL-02, DSC-07), D-PRL-01 (SRD PRL-01, DSC-04), D-PXY-05 (SRD PXY-08), D-DEP-12
+// (SRD MDL-16, OBS-11): with a discovery seed, a frontend whose declaration file does not exist at
 // start reads no seed and dials no listed replica, is ready for direct clients, and reports itself
-// withdrawn as `undeclared`; the first valid declaration dials every listed replica, which
-// announce it, and the frontend is no longer withdrawn.
+// withdrawn as `undeclared`; the first valid declaration dials every listed replica, which announce
+// it, and the frontend is no longer withdrawn.
 #[tokio::test]
 async fn a_missing_declaration_dials_no_listed_replica_until_one_appears() {
     const GENERATION: u64 = 1_796_083_200_000;

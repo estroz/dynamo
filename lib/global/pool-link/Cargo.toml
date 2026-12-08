@@ -11,6 +11,16 @@
 [package]
 name = "dynamo-pool-link"
 description = "L2 pool link: tunnel wire format and client, control stream, pool state, refusal and header policy, conversation key"
+# The workspace version, as every published Dynamo crate: the release scripts stage, check and
+# promote all of them at one version (.github/scripts/stage_crates.py, apply_dev_version.py).
+#
+# The crate version is not the identity of the L2 wire contract (D-API-04, D-API-05). That is
+# `wire::PROTOCOL_VERSION` plus the schema (`schema/pool_link.capnp`) and the tunnel strings
+# (`src/wire/tunnel_contract.rs`): a wire change follows the schema's rules and bumps
+# PROTOCOL_VERSION when readers must act on it; it never needs a crate version bump. nvcf's
+# release-matrix digest (`scripts/select_matrix_releases.py`; from L2 POC slice B2 on) hashes the
+# schema, `tunnel_contract.rs` and PROTOCOL_VERSION from this crate's source rather than relying on
+# a crate version bump, so it sees a wire change at any crate version.
 version.workspace = true
 edition.workspace = true
 authors.workspace = true

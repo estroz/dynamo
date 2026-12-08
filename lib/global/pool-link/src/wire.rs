@@ -45,12 +45,24 @@
 //!
 //! # Versions (SVC-04, DSC-13)
 //!
-//! [`PROTOCOL_VERSION`] is 2. The handshake carries it both ways ([`HandshakeRequest`],
+//! [`PROTOCOL_VERSION`] is 3. The handshake carries it both ways ([`HandshakeRequest`],
 //! [`HandshakeAck`]); a peer that sends 0 (field absent) or 1 is a legacy v1 peer: request streams
-//! only, no control stream, membership through the gRPC registration path. A v2 Stargate answers
-//! with the lower of the two versions ([`negotiate_protocol_version`]), so each side knows
-//! whether the control stream exists. The control stream is versioned by the handshake; its
-//! frames carry no version of their own.
+//! only, no control stream, membership through the gRPC registration path. A v2 or later
+//! Stargate answers with the lower of the two versions ([`negotiate_protocol_version`]), so each
+//! side knows whether the control stream exists and which frames it may carry. The control stream
+//! is versioned by the handshake; its frames carry no version of their own.
+//!
+//! | Version | Adds |
+//! |---|---|
+//! | 1 | Request streams (released v0.19.x) |
+//! | 2 | Handshake v2 fields and the control stream (D-API-04, D-API-05) |
+//! | 3 | The `drain` control frame, Stargate to proxy (D-SG-23, D-API-05); `PoolHello.desiredState` and `drainDeadlineUnixMs` deprecated |
+//!
+//! A version 3 proxy and a version 2 Stargate negotiate 2: the proxy gets no `drain` (that
+//! Stargate does not send one), and announces no desired state either, which such a Stargate
+//! reads as "unknown" and keeps its last value for. A version 2 proxy and a version 3 Stargate
+//! negotiate 2 too, so Stargate does not send `drain` to a reader that cannot decode it
+//! ([`DRAIN_PROTOCOL_VERSION`]).
 //!
 //! # Incarnation (D-SG-08)
 //!
@@ -137,18 +149,26 @@ pub use webtransport_http::{
 // D-API-04 (SRD SVC-04); D-DSC-06 (SRD DSC-13, SVC-04): the tunnel protocol version this build
 // speaks.
 /// Tunnel protocol version written by this build: 2 adds the handshake v2 fields and the control
-/// stream (D-API-04, D-API-05).
+/// stream (D-API-04, D-API-05); 3 adds the `drain` control frame (D-SG-23, D-API-05).
 ///
 /// Bump only under the rules in the module docs. Readers accept every version from
 /// [`MIN_SUPPORTED_PROTOCOL_VERSION`] to this one.
-pub const PROTOCOL_VERSION: u16 = 2;
+pub const PROTOCOL_VERSION: u16 = 3;
+
+// D-API-05 (SRD DSC-11), D-SG-23 (SRD MDL-07, DSC-11): the writer gate of the `drain` frame.
+/// The first protocol version whose readers decode [`control::ControlFrame::Drain`]: Stargate
+/// sends `drain` only on a tunnel whose negotiated version ([`negotiate_protocol_version`]) is at
+/// least this (rule 3 of the module docs). Below it a proxy would read the new union member as an
+/// unknown discriminant and fail its control stream.
+pub const DRAIN_PROTOCOL_VERSION: u16 = 3;
 
 /// The released Stargate/Pylon tunnel protocol: request streams only, no control stream. A
 /// handshake whose `protocolVersion` is 0 (absent) is also version 1.
 pub const LEGACY_PROTOCOL_VERSION: u16 = 1;
 
 /// Oldest protocol version this build still accepts: SVC-04 asks for the current and the two
-/// previous versions, and version 1 is the only earlier one.
+/// previous versions, 1 to 3 with version 3. A later bump that moves this has the acceptor
+/// reject released v1 peers, so it is a fleet decision, not a side effect of the next version.
 pub const MIN_SUPPORTED_PROTOCOL_VERSION: u16 = LEGACY_PROTOCOL_VERSION;
 
 // D-API-04 (SRD SVC-04): legacy detection shared by both ends of the handshake.
@@ -161,7 +181,8 @@ pub fn is_legacy_protocol_version(version: u16) -> bool {
 // D-API-04 (SRD SVC-04): version selection on the accepting side.
 /// The version an accepting Stargate selects for a client that offered `offered`: the lower of
 /// the two, with 0 (absent) read as 1. The result is what the ack carries; both sides then open
-/// a control stream only when it is at least 2. `None` when the offer is older than
+/// a control stream only when it is at least 2, and Stargate sends `drain` only when it is at
+/// least [`DRAIN_PROTOCOL_VERSION`]. `None` when the offer is older than
 /// [`MIN_SUPPORTED_PROTOCOL_VERSION`]: the acceptor rejects the handshake.
 pub fn negotiate_protocol_version(offered: u16) -> Option<u16> {
     let offered = offered.max(LEGACY_PROTOCOL_VERSION);

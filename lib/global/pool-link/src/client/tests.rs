@@ -463,7 +463,7 @@ async fn handshake_v2_sends_version_token_replica_and_incarnation() {
     request.validate().unwrap();
 
     let session = connection.session();
-    assert_eq!(session.protocol_version, 2);
+    assert_eq!(session.protocol_version, PROTOCOL_VERSION);
     assert!(session.control_stream_negotiated());
     assert_eq!(session.stargate_id.as_deref(), Some("stargate-us-east-0"));
     assert_eq!(session.lease, Some(Duration::from_secs(30)));
@@ -948,7 +948,10 @@ async fn control_hook_runs_on_v2_sessions_and_can_drain() {
     within(recv.read_exact(&mut hello)).await.unwrap();
     assert_eq!(&hello, b"hello");
     assert_eq!(hook.sessions.lock().unwrap().len(), 1);
-    assert_eq!(hook.sessions.lock().unwrap()[0].protocol_version, 2);
+    assert_eq!(
+        hook.sessions.lock().unwrap()[0].protocol_version,
+        PROTOCOL_VERSION
+    );
     assert_eq!(request(&peer.connection, "/ok", &["a"]).await.status, 201);
 
     send.write_all(b"goaway").await.unwrap();

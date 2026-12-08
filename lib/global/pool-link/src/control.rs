@@ -7,17 +7,18 @@
 //! There are no separate relay replicas: the role runs inside every pool proxy replica (Pylon and
 //! the Dynamo frontend), and each replica reports only its own share (D-PRL-04). [`RelayRole`] is
 //! the tunnel client's [`crate::client::ControlStreamHook`]: on every connection that negotiated
-//! protocol version 2 it opens the control stream and runs it until the connection ends.
+//! protocol version 2 or later it opens the control stream and runs it until the connection ends.
 //!
 //! Implements:
 //! - SDD 3.6, D-PRL-01 (SRD PRL-01, DSC-04, MDL-10): `poolHello` with the declaration
-//!   ([`PoolDeclaration`]: backend kind, features, routing key, models, desired state with
-//!   deadline, weight), the handshake's replica ID and incarnation, and a fresh revision; sent
-//!   first on each stream and again whenever an announced field changes.
+//!   ([`PoolDeclaration`]: backend kind, features, routing key, models, weight, generation), the
+//!   handshake's replica ID and incarnation, and a fresh revision; sent first on each stream and
+//!   again whenever an announced field changes. No desired state is announced (D-PRL-06 retired,
+//!   SDD 0.62): the deprecated `desiredState` and `drainDeadlineUnixMs` stay unset.
 //! - SDD 3.6, D-PRL-02 (SRD PRL-02, DSC-07): the stream is the lease renewal; `withdraw` only
 //!   when the declaration is deleted ([`RelayRole::withdraw`]); a replica's own shutdown reports
 //!   its models as draining and finishes the stream after the in-flight work
-//!   ([`RelayRole::report_replica_draining`]), never `withdraw` or a draining desired state. A
+//!   ([`RelayRole::report_replica_draining`]), never `withdraw`. A
 //!   restarted process presents a new incarnation (the client's handshake). Withdrawal is fenced
 //!   by declaration generation: the declaration's `generation` (an opaque rising number set by
 //!   the automation, D-DEP-03; see [`PoolDeclaration::generation`]) is sent in every `poolHello`
@@ -45,9 +46,6 @@
 //!   stream ends and its tunnel drains, and the replica redials with its jittered backoff.
 //! - SDD 3.6, D-PRL-04 (SRD PRL-04): each replica reports only its own share.
 //! - SDD 3.6, D-PRL-05 (SRD PRL-07, PRL-09): the load comes from the proxy's [`LoadSource`].
-//! - SDD 3.6, D-PRL-06 (SRD DSC-11): the desired state comes from the declaration
-//!   ([`RelayRole::set_declaration`] on change); a draining declaration always carries its
-//!   deadline ([`PoolDeclaration::draining`]).
 //! - SDD 3.6, D-PRL-08 (SRD PRL-03, PRL-07, SEL-04, BKD-04): state is [`crate::state::PoolShare`],
 //!   mapped field for field onto the wire; unknown stays unknown.
 //! - SDD 4.7, D-SEC-03 (SRD PSA-02, PSA-06): `tokenRefresh` with the rotated token, scheduled from
@@ -80,6 +78,18 @@
 //! - SDD 3.3, D-SG-21 (SRD RES-08, DSC-03, SVC-03): on `goAway` the tunnel drains (the client's
 //!   drain: new streams refused, in-flight ones finish), the stream sends nothing more, and the
 //!   connection's `go_away` signal tells a replica tunnel that follows the list not to redial.
+//! - SDD 3.4, D-SG-23 (SRD MDL-07, DSC-11, UC-3) and SDD 3.5, D-PXY-06 (SRD PXY-09, MDL-09): the
+//!   pool's drain comes top-down, in Stargate's `drain` frame (protocol version 3), when a
+//!   stream opens and whenever the pool's drain changes. Each stream keeps the latest one of its
+//!   Stargate replica, and reports every announced model that is active as `draining` to that
+//!   replica while it says the pool drains (the replica's own drain still reports every model
+//!   draining). [`RelayRole::pool_drain`] merges the live streams' drains, draining if any says
+//!   so, with the earliest deadline ([`PoolDrain`], [`RelayRole::pool_drain_watch`]); a stream's
+//!   drain goes when the stream ends. The start, a change and the end of the pool drain are
+//!   logged at `info` with the drain entries' names and the deadline, and `drain` frames are
+//!   counted ([`RelayStats::drains_received`]). A `drain` takes no slot of the ack window and is
+//!   not answered. The pool declaration carries no desired state any more, and `poolHello`
+//!   announces none (D-PRL-06 retired, SDD 0.62).
 //! - SDD 3.5, D-PXY-13 (SRD PXY-12, PRC-03): building a role starts nothing; each stream runs in
 //!   the task the client starts for it, and no other task is spawned. No `dynamo` feature is
 //!   needed, so Pylon links it (PXY-12).
@@ -179,6 +189,23 @@
 //!   and the status stays `Member`; the refusal is logged at `warn` and counted.
 //! - Design note (D-DSC-03): a tunnel drained by `goAway` does not reset the reconnect backoff,
 //!   so the replica does not redial the departing Stargate replica at once.
+//! - Design note (D-PXY-06, D-SG-23): a pool drain does not refuse anything at the proxy. D-PXY-06
+//!   says the proxy "accepts no new conversations", but a proxy cannot tell a new conversation
+//!   from a continuing turn (the conversation key is Stargate's), and Stargate enforces the
+//!   drain itself: it places no new conversations on a draining pool and sends its continuing
+//!   turns until the deadline. So admission is unchanged, and whatever reaches the replica is
+//!   served, direct clients included.
+//! - Design note (D-PXY-06, D-SG-23): each stream reports its models as draining only while its
+//!   own Stargate replica says the pool drains, not while any replica does (the merged
+//!   [`RelayRole::pool_drain`]). Stargate offers a replica that reports `draining` only while its
+//!   own drain set drains the pool (nvcf `tunnel/reverse/control/share.rs`, `routable_stats`), so
+//!   a merged report would make every other Stargate replica stop routing to the pool at once,
+//!   continuing turns included: a break-glass drain, written in one region, would become an
+//!   immediate removal in every region, and a Stargate of protocol version 2, which never hears
+//!   of the drain, would drop the pool. Per stream, the status each Stargate replica reads agrees
+//!   with its own drain. For the same reason only an active model becomes `draining`: Stargate
+//!   routes continuing turns to a draining model during a pool drain, and an inactive one is not
+//!   served here.
 
 mod declaration;
 mod refusals;
@@ -189,9 +216,8 @@ mod session;
 pub(crate) mod tests;
 
 pub use declaration::{
-    ANNOUNCEMENT_STARGATE_ID_BYTES, DEFAULT_POOL_DRAIN, DeclarationFileError,
-    MAX_DECLARATION_FILE_BYTES, ParsedDeclaration, PoolDeclaration, ReadDeclaration,
-    read_declaration,
+    ANNOUNCEMENT_STARGATE_ID_BYTES, DeclarationFileError, MAX_DECLARATION_FILE_BYTES,
+    ParsedDeclaration, PoolDeclaration, ReadDeclaration, read_declaration,
 };
 pub use refusals::{
     REFUSAL_CODES, REFUSAL_INVALID_ANNOUNCEMENT, REFUSAL_NOT_AUTHORIZED, REFUSAL_OTHER,
@@ -201,9 +227,9 @@ pub use refusals::{
 #[cfg(feature = "discovery")]
 pub(crate) use refusals::{SEED_IDENTITY_MAY_NOT_READ, SEED_TOKEN_NOT_ACCEPTED};
 pub use role::{
-    LoadSource, MemberState, NO_DECLARATION, RelayRole, RelayRoleBuilder, RelayStats,
-    RelayStatusWatch, RelayTiming, RolePhase, RolePhaseWatch, SystemClock, WallClock, Withdrawal,
-    WithdrawalCause, WithdrawnWait,
+    LoadSource, MemberState, NO_DECLARATION, PoolDrain, PoolDrainWatch, RelayRole,
+    RelayRoleBuilder, RelayStats, RelayStatusWatch, RelayTiming, RolePhase, RolePhaseWatch,
+    SystemClock, WallClock, Withdrawal, WithdrawalCause, WithdrawnWait,
 };
 pub use session::MAX_UNANSWERED_FRAMES;
 

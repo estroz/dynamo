@@ -7,7 +7,7 @@
 //!
 //! Registered into the HTTP service's registry when the L2 tunnels start, so a frontend without
 //! L2 exposes none of them (D-PXY-13); the discovery series only with a discovery seed. Labels
-//! are bounded: `event` takes the eleven `RelayStats` fields, the `state` of
+//! are bounded: `event` takes the twelve `RelayStats` fields, the `state` of
 //! `l2_stargate_replicas` the four `MemberState` kinds and its `refusal` pool-link's seven
 //! refusal codes (with `state="not_member"` only; empty otherwise), the `state` of `l2_tunnels`
 //! the ten tunnel states, `status` the six `DiscoveryStatus` kinds; no series carries a Stargate
@@ -68,8 +68,9 @@ use prometheus::{IntCounterVec, IntGauge, IntGaugeVec, Opts, Registry};
 
 use super::start::L2Links;
 
-/// The `event` label values, one per `RelayStats` field.
-pub const RELAY_EVENTS: [&str; 11] = [
+/// The `event` label values, one per `RelayStats` field, in its order. `drain` counts Stargate's
+/// `drain` frames (`RelayStats::drains_received`, D-SG-23).
+pub const RELAY_EVENTS: [&str; 12] = [
     "session",
     "hello",
     "state_update",
@@ -81,6 +82,7 @@ pub const RELAY_EVENTS: [&str; 11] = [
     "hello_retry",
     "unresponsive",
     "go_away",
+    "drain",
 ];
 
 /// The `state` label values, one per `MemberState` kind.
@@ -164,6 +166,7 @@ fn event_counts(stats: &RelayStats) -> [u64; RELAY_EVENTS.len()] {
         stats.hello_retries,
         stats.unresponsive,
         stats.go_aways,
+        stats.drains_received,
     ]
 }
 

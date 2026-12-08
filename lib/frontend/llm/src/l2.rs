@@ -13,14 +13,15 @@
 //!
 //! | Module | SDD items | Purpose |
 //! |---|---|---|
-//! | [`config`] | 3.5 D-PXY-13; 3.6 D-PRL-01, D-PRL-06; 3.7 D-DSC-02; 4.7 D-SEC-02, D-SEC-03 | `--l2-*` settings (explicit, or `DYN_L2_*`) and the pool declaration file |
+//! | [`config`] | 3.5 D-PXY-13; 3.6 D-PRL-01, D-PRL-02; 2.1 D-DEP-01; 3.7 D-DSC-02; 4.7 D-SEC-02, D-SEC-03 | `--l2-*` settings (explicit, or `DYN_L2_*`) and the pool declaration file |
 //! | [`crate::http::service::l2_tunnel`] | 3.5 D-PXY-02, D-PXY-03, D-PXY-06, D-PXY-07, D-PXY-08, D-PXY-12; 3.1 D-API-10 | The tunnel handler: the frontend's router as a tower service, header policy, refusals |
 //! | [`load`] | 3.6 D-PRL-01, D-PRL-05, D-PRL-08; 3.5 D-PXY-04, D-PXY-05 | The relay load source: one `PoolShare` per declared model from `frontend_load` |
-//! | [`start`] | 3.5 D-PXY-01, D-PXY-05, D-PXY-06, D-PXY-13; 3.6 D-PRL-01..03, D-PRL-06; 3.7 D-DSC-03, D-DSC-05 | The replica-list follower, the tunnels and their relay role: start, the first-membership readiness gate, load triggers, declaration watch, draining report and drain |
+//! | [`start`] | 3.5 D-PXY-01, D-PXY-05, D-PXY-06, D-PXY-13; 3.6 D-PRL-01..03; 3.7 D-DSC-03, D-DSC-05; 3.4 D-SG-23 | The replica-list follower, the tunnels and their relay role: start, the first-membership readiness gate, load triggers, declaration watch, draining report and drain, and the pool's drain from Stargate |
 //! | [`metrics`] | 4.6; 3.6 D-PRL-01..03; 3.7 D-DSC-03, D-DSC-04 | The relay role's counters and membership, the tunnels and the follower as Prometheus metrics |
 //!
 //! SRD requirements: PXY-01 to PXY-05, PXY-07 to PXY-09, PXY-12, PXY-14, PRL-01 to PRL-03,
-//! PRL-05, PRL-07, PRL-09, DSC-02, DSC-05, DSC-09, DSC-11, BKD-01 to BKD-03, BKD-08, PRC-03.
+//! PRL-05, PRL-07, PRL-09, DSC-02, DSC-05, DSC-09, DSC-11, BKD-01 to BKD-03, BKD-08, PRC-03, and
+//! MDL-07 (the pool's drain from Stargate, reported in the state the role publishes).
 //!
 //! # Inert outside L2 (SDD 3.5, D-PXY-13; SRD PXY-12, PRC-03)
 //!
