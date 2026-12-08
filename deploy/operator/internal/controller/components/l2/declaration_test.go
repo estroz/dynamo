@@ -58,7 +58,7 @@ func TestResolveDeclaration(t *testing.T) {
 		{
 			name: "defaults declare the served model with the namespace key and the creation-time generation",
 			dgd:  poolGraph(nil), labels: labels, served: served, platform: platform,
-			want:        &PoolDeclaration{BackendKind: "dynamo", RoutingKey: "function-42", Models: []DeclaredModel{{Name: "Qwen/Qwen3-0.6B"}}, DesiredState: "active", Generation: creationMillis},
+			want:        &PoolDeclaration{BackendKind: "dynamo", RoutingKey: "function-42", Models: []DeclaredModel{{Name: "Qwen/Qwen3-0.6B"}}, Generation: creationMillis},
 			wantReason:  v1beta1.DGDL2ReasonAccepted,
 			wantMessage: `pool k3d-a/team-a/llama-l2 declared with routing key "function-42", models [Qwen/Qwen3-0.6B], features []`,
 		},
@@ -71,7 +71,7 @@ func TestResolveDeclaration(t *testing.T) {
 			}),
 			labels: labels, served: served, platform: platform,
 			want: &PoolDeclaration{BackendKind: "dynamo", Features: []string{"kv_aware_selection"}, RoutingKey: "function-42",
-				Models: []DeclaredModel{{Name: "b"}, {Name: "a"}}, DesiredState: "active", Weight: new(int32(40)), Generation: creationMillis},
+				Models: []DeclaredModel{{Name: "b"}, {Name: "a"}}, Weight: new(int32(40)), Generation: creationMillis},
 			wantReason: v1beta1.DGDL2ReasonFeaturesDropped,
 			wantMessage: `pool k3d-a/team-a/llama-l2 declared with routing key "function-42", models [b, a], features [kv_aware_selection]; ` +
 				`dropped requested features: token_input (not allowed by the platform), stateful_responses (not supported by the dynamo backend)`,
@@ -83,7 +83,7 @@ func TestResolveDeclaration(t *testing.T) {
 		{
 			name: "served models are deduplicated and a pool ID without cluster omits it",
 			dgd:  poolGraph(nil), labels: labels, served: []string{"m", "m"}, platform: &configv1alpha1.L2Configuration{DiscoverySeed: "https://seed"},
-			want:        &PoolDeclaration{BackendKind: "dynamo", RoutingKey: "function-42", Models: []DeclaredModel{{Name: "m"}}, DesiredState: "active", Generation: creationMillis},
+			want:        &PoolDeclaration{BackendKind: "dynamo", RoutingKey: "function-42", Models: []DeclaredModel{{Name: "m"}}, Generation: creationMillis},
 			wantReason:  v1beta1.DGDL2ReasonAccepted,
 			wantMessage: `pool team-a/llama-l2 declared with routing key "function-42", models [m], features []`,
 		},
@@ -229,8 +229,10 @@ func TestNextGeneration(t *testing.T) {
 	}
 
 	t.Log("Only a rendered file with a generation counts as declared")
-	require.Equal(t, new(uint64(1796119200000)), DeclaredGeneration(`{"backend_kind":"dynamo","routing_key":"k","models":[{"name":"m"}],"desired_state":"active","generation":1796119200000}`))
+	require.Equal(t, new(uint64(1796119200000)), DeclaredGeneration(`{"backend_kind":"dynamo","routing_key":"k","models":[{"name":"m"}],"generation":1796119200000}`))
 	require.Equal(t, new(uint64(math.MaxUint64)), DeclaredGeneration(`{"generation":18446744073709551615}`))
+	t.Log("A file rendered before drains moved to Stargate still carries the deprecated desired_state key; its generation is read")
+	require.Equal(t, new(uint64(1796119200000)), DeclaredGeneration(`{"backend_kind":"dynamo","routing_key":"k","models":[{"name":"m"}],"desired_state":"active","generation":1796119200000}`))
 	require.Nil(t, DeclaredGeneration(`{"models":[{"name":"m"}]}`))
 	require.Nil(t, DeclaredGeneration(`not json`))
 }
@@ -240,18 +242,22 @@ func TestRenderDeclarationFileGolden(t *testing.T) {
 	t.Log("Encode a declaration with every field the operator writes")
 	file, err := RenderDeclarationFile(&PoolDeclaration{
 		BackendKind: "dynamo", Features: []string{"kv_aware_selection", "token_input"}, RoutingKey: "function-42",
-		Models: []DeclaredModel{{Name: "Qwen/Qwen3-0.6B"}}, DesiredState: "active", Weight: new(int32(0)), Generation: 1796119200000,
+		Models: []DeclaredModel{{Name: "Qwen/Qwen3-0.6B"}}, Weight: new(int32(0)), Generation: 1796119200000,
 	})
 	require.NoError(t, err)
 
 	t.Log("Compare the exact bytes: field names are pool-link's and an explicit zero weight is kept")
 	require.Equal(t,
 		`{"backend_kind":"dynamo","features":["kv_aware_selection","token_input"],"routing_key":"function-42",`+
-			`"models":[{"name":"Qwen/Qwen3-0.6B"}],"desired_state":"active","weight":0,"generation":1796119200000}`,
+			`"models":[{"name":"Qwen/Qwen3-0.6B"}],"weight":0,"generation":1796119200000}`,
 		file)
 
+	t.Log("D-SG-23 (SRD MDL-07, DSC-11): the declaration carries no desired state or drain keys; Stargate manages drains")
+	require.NotContains(t, file, "desired_state")
+	require.NotContains(t, file, "drain_")
+
 	t.Log("Omitted optional fields are left out")
-	file, err = RenderDeclarationFile(&PoolDeclaration{BackendKind: "dynamo", RoutingKey: "k", Models: []DeclaredModel{{Name: "m"}}, DesiredState: "active", Generation: 1000})
+	file, err = RenderDeclarationFile(&PoolDeclaration{BackendKind: "dynamo", RoutingKey: "k", Models: []DeclaredModel{{Name: "m"}}, Generation: 1000})
 	require.NoError(t, err)
-	require.Equal(t, `{"backend_kind":"dynamo","routing_key":"k","models":[{"name":"m"}],"desired_state":"active","generation":1000}`, file)
+	require.Equal(t, `{"backend_kind":"dynamo","routing_key":"k","models":[{"name":"m"}],"generation":1000}`, file)
 }

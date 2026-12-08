@@ -62,7 +62,7 @@ func TestL2WithdrawalStartFollowsTheLastDeclaration(t *testing.T) {
 			declaration := &corev1.ConfigMap{Name: "graph-l2", Namespace: "ns", Labels: map[string]string{"app.kubernetes.io/component": l2.ComponentLabelValue},
 				OwnerReferences: []metav1.OwnerReference{{APIVersion: v1beta1.GroupVersion.String(), Kind: "DynamoGraphDeployment", Name: "graph", UID: "graph-uid", Controller: new(true)}}}
 			if test.declared {
-				declaration.Data = map[string]string{l2.DeclarationFileKey: `{"backend_kind":"dynamo","routing_key":"k","models":[{"name":"m"}],"desired_state":"active","generation":1796119200000}`}
+				declaration.Data = map[string]string{l2.DeclarationFileKey: `{"backend_kind":"dynamo","routing_key":"k","models":[{"name":"m"}],"generation":1796119200000}`}
 			}
 			kube := fake.NewClientBuilder().WithScheme(scheme).WithObjects(dgd, declaration).WithStatusSubresource(dgd).
 				WithIndex(&corev1.Pod{}, podcontroller.ComponentIndex, podcontroller.ComponentIndexValues).Build()
@@ -125,7 +125,7 @@ func TestL2ImplausibleGenerationIsReportedOncePerTenantWrite(t *testing.T) {
 			namespace := &corev1.Namespace{Name: "ns", Labels: map[string]string{l2.RoutingKeyLabel: "k"}}
 			declaration := &corev1.ConfigMap{Name: "graph-l2", Namespace: "ns", Labels: map[string]string{"app.kubernetes.io/component": l2.ComponentLabelValue},
 				OwnerReferences: []metav1.OwnerReference{{APIVersion: v1beta1.GroupVersion.String(), Kind: "DynamoGraphDeployment", Name: "graph", UID: "graph-uid", Controller: new(true)}},
-				Data:            map[string]string{l2.DeclarationFileKey: `{"backend_kind":"dynamo","routing_key":"k","models":[{"name":"m"}],"desired_state":"active","generation":9223372036854775808}`}}
+				Data:            map[string]string{l2.DeclarationFileKey: `{"backend_kind":"dynamo","routing_key":"k","models":[{"name":"m"}],"generation":9223372036854775808}`}}
 			builder := fake.NewClientBuilder().WithScheme(scheme).WithObjects(dgd, namespace, declaration).WithStatusSubresource(dgd).
 				WithIndex(&corev1.Pod{}, podcontroller.ComponentIndex, podcontroller.ComponentIndexValues)
 			if !test.writable {
@@ -279,7 +279,7 @@ func TestL2RemovalInvalidatesEarlierReadings(t *testing.T) {
 				Status: v1beta1.DynamoGraphDeploymentStatus{L2: &v1beta1.L2Status{Generation: 1796119200000, DeclaredAt: &declaredAt, WithdrawnAt: &withdrawnAt}}}
 			declaration := &corev1.ConfigMap{Name: "graph-l2", Namespace: "ns", Labels: map[string]string{"app.kubernetes.io/component": l2.ComponentLabelValue},
 				OwnerReferences: []metav1.OwnerReference{{APIVersion: v1beta1.GroupVersion.String(), Kind: "DynamoGraphDeployment", Name: "graph", UID: "graph-uid", Controller: new(true)}},
-				Data:            map[string]string{l2.DeclarationFileKey: `{"backend_kind":"dynamo","routing_key":"k","models":[{"name":"m"}],"desired_state":"active","generation":1796119200000}`}}
+				Data:            map[string]string{l2.DeclarationFileKey: `{"backend_kind":"dynamo","routing_key":"k","models":[{"name":"m"}],"generation":1796119200000}`}}
 			builder := fake.NewClientBuilder().WithScheme(scheme).WithObjects(dgd, declaration).WithStatusSubresource(dgd).
 				WithIndex(&corev1.Pod{}, podcontroller.ComponentIndex, podcontroller.ComponentIndexValues)
 			if test.failAfterSave {
@@ -377,10 +377,10 @@ func TestL2NewGenerationInvalidatesReadings(t *testing.T) {
 			status: &v1beta1.L2Status{Generation: 1796119200000, WithdrawnAt: new(metav1.NewTime(time.Now().Add(-time.Minute)))}},
 		{name: "declared again by a reconcile whose status was not persisted: still a re-declaration", wantGenerated: true, wantReason: v1beta1.DGDL2ReasonPending, wantRedeclared: true,
 			status:   &v1beta1.L2Status{Generation: 1796119200000, WithdrawnAt: new(metav1.NewTime(time.Now().Add(-time.Minute)))},
-			poolJSON: `{"backend_kind":"dynamo","routing_key":"k","models":[{"name":"m"}],"desired_state":"active","weight":50,"generation":1796119200005}`},
+			poolJSON: `{"backend_kind":"dynamo","routing_key":"k","models":[{"name":"m"}],"weight":50,"generation":1796119200005}`},
 		{name: "the weight changes at the same generation: no window", wantKept: true, wantReason: v1beta1.DGDL2ReasonNoReplicas,
 			status:   &v1beta1.L2Status{Generation: 1796119200000, DeclaredAt: new(metav1.NewTime(time.Now().Add(-time.Hour)))},
-			poolJSON: `{"backend_kind":"dynamo","routing_key":"k","models":[{"name":"m"}],"desired_state":"active","generation":1796119200000}`},
+			poolJSON: `{"backend_kind":"dynamo","routing_key":"k","models":[{"name":"m"}],"generation":1796119200000}`},
 		{name: "a first declaration: the same window, Pending, without PoolRedeclared", wantGenerated: true, wantReason: v1beta1.DGDL2ReasonPending},
 	} {
 		t.Run(test.name, func(t *testing.T) {

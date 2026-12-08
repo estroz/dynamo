@@ -111,8 +111,9 @@
 //
 // The file format is pool-link's (`lib/global/pool-link/src/control/declaration.rs`,
 // `PoolDeclaration::parse`): field for field and rule for rule, so the frontend
-// and Pylon read what this package writes. Desired state is always `active`:
-// the platform drain is out of scope for this slice.
+// and Pylon read what this package writes. The declaration carries no desired
+// state: drains are managed top-down by Stargate (SDD D-SG-23), so the operator
+// does not write the deprecated `desired_state` and `drain_*` keys.
 //
 // Design note (D-DEP-10): platform settings (seed, trust, capacity) reach the
 // frontend through `configMapKeyRef` environment entries on a second
