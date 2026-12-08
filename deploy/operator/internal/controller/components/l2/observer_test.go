@@ -82,7 +82,7 @@ func frontendPod(name, hash string, owners []metav1.OwnerReference) *corev1.Pod 
 		Status: corev1.PodStatus{Phase: corev1.PodRunning, PodIP: "10.0.0.1"}}
 }
 
-// D-DEP-12 (SRD MDL-15, MDL-02, OBS-11): only the graph's own frontend Pods
+// D-DEP-12 (SRD MDL-16, MDL-02, OBS-11): only the graph's own frontend Pods
 // are read, each scrape that fails reuses the last reading for the reuse
 // window, then the Pod's membership is unknown, and the graph is woken only
 // when the pass changed.
@@ -173,7 +173,7 @@ func TestObserverPassesOwnPodsReuseAndEvents(t *testing.T) {
 	require.False(t, found)
 }
 
-// D-DEP-12 (SRD MDL-15): the Observer's own goroutines run the passes; a
+// D-DEP-12 (SRD MDL-16): the Observer's own goroutines run the passes; a
 // tracked graph is read without any reconcile.
 func TestObserverStartRunsPasses(t *testing.T) {
 	t.Log("Start the Observer with a short interval on one owned Pod")
@@ -214,7 +214,7 @@ func TestObserverStartRunsPasses(t *testing.T) {
 	require.NoError(t, <-done)
 }
 
-// D-DEP-13 (SRD MDL-16, PRL-02): Invalidate discards the Snapshot and a pass
+// D-DEP-13 (SRD MDL-17, PRL-02): Invalidate discards the Snapshot and a pass
 // already in flight, once per mark, never a pass begun after it; it neither
 // wakes the graph nor makes an unchanged pass look like a change. One pass
 // runs per graph at a time, and a pass begun before Untrack never records
@@ -327,7 +327,7 @@ func TestObserverInvalidate(t *testing.T) {
 	require.False(t, found)
 }
 
-// D-DEP-12 (SRD MDL-15, OBS-11): a re-declaration window lasts
+// D-DEP-12 (SRD MDL-16, OBS-11): a re-declaration window lasts
 // RedeclarationGrace unless closed, survives Invalidate, and ends with the
 // graph's observation.
 func TestObserverRedeclarationWindow(t *testing.T) {
@@ -387,7 +387,7 @@ func TestObserverRedeclarationWindow(t *testing.T) {
 	require.True(t, open, "the same DGD keeps its window when its target is updated")
 }
 
-// D-DEP-12 (SRD MDL-15, OBS-11): a frontend Pod being deleted is read, and
+// D-DEP-12 (SRD MDL-16, OBS-11): a frontend Pod being deleted is read, and
 // marked, so a replica that is shutting down is not counted as one that has
 // not applied the declaration; its main container's start is read for the
 // grace of a proxy that lists no Stargate replica.

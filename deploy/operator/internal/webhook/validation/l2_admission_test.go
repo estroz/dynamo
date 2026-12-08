@@ -25,7 +25,7 @@ func l2DGDForAdmission(change func(*v1beta1.DynamoGraphDeployment)) *v1beta1.Dyn
 	return dgd
 }
 
-// D-DEP-08 (SRD MDL-11, MDL-12), D-DEP-10 (SRD MDL-13, PSA-08): admission
+// D-DEP-08 (SRD MDL-12, MDL-13), D-DEP-10 (SRD MDL-14, PSA-08): admission
 // refuses a second frontend and owner attempts to set operator-owned L2
 // settings, flags or identity on the frontend, in both source APIs.
 func l2DGDAdmissionCases(t *testing.T) []dgdAdmissionTestCase {

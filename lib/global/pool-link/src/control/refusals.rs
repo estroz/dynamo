@@ -10,7 +10,7 @@
 //! reason as one of a few stable codes ([`REFUSAL_CODES`]) instead of the text, which keeps the
 //! label bounded.
 //!
-//! Implements SDD 5, D-DEP-12 (SRD MDL-15, MDL-02, OBS-11): the refusal as a bounded code label.
+//! Implements SDD 5, D-DEP-12 (SRD MDL-16, MDL-02, OBS-11): the refusal as a bounded code label.
 //! The codes come from the reasons Stargate sends on the control stream (nvcf l2-sdd-poc
 //! 132fc11af, `src/libraries/rust/stargate/crates/stargate/src/`: `tunnel/reverse/control.rs`
 //! `on_hello`, `join` and `on_state_update`; `routing_state/pool_view.rs` `AdmitRefusal`;
@@ -122,7 +122,7 @@ const PREFIXES: [(&str, &str); 16] = [
     ("unknown backend kind", REFUSAL_INVALID_ANNOUNCEMENT),
 ];
 
-// D-DEP-12 (SRD MDL-15, MDL-02, OBS-11): Stargate's reason as a bounded code.
+// D-DEP-12 (SRD MDL-16, MDL-02, OBS-11): Stargate's reason as a bounded code.
 /// The code of a `MemberState::NotMember` reason: one of [`REFUSAL_CODES`], [`REFUSAL_OTHER`]
 /// for any reason the table does not know. Matches by prefix, so the variable part of a reason
 /// (a generation, an incarnation, a backend kind) does not matter.
@@ -140,7 +140,7 @@ mod tests {
     use crate::control::session::{PERMANENT_HELLO_REFUSALS, POOL_WITHDRAWN};
     use crate::names::BackendKind;
 
-    // D-DEP-12 (SRD MDL-15, MDL-02, OBS-11): every reason Stargate sends on the control stream
+    // D-DEP-12 (SRD MDL-16, MDL-02, OBS-11): every reason Stargate sends on the control stream
     // (nvcf l2-sdd-poc 132fc11af), and the relay's own, maps to its code; the set stays bounded.
     #[test]
     fn stargate_reasons_map_to_bounded_codes() {
@@ -252,7 +252,7 @@ mod tests {
         }
     }
 
-    // D-DEP-12 (SRD MDL-15, OBS-11), D-PRL-01 (SRD PRL-01): a refusal the relay treats as
+    // D-DEP-12 (SRD MDL-16, OBS-11), D-PRL-01 (SRD PRL-01): a refusal the relay treats as
     // permanent (a configuration error, or the withdrawal) always has a code of its own.
     #[test]
     fn every_permanent_refusal_has_its_own_code() {

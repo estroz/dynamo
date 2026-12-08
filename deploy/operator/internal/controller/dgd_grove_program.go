@@ -169,7 +169,7 @@ func (p *groveProgram) Reconcile(
 	if err != nil {
 		return programResult, err
 	}
-	// D-DEP-10 (SRD MDL-01, MDL-13): declare or withdraw the L2 pool before the
+	// D-DEP-10 (SRD MDL-01, MDL-14): declare or withdraw the L2 pool before the
 	// frontend that proxies it is rendered; the finalizer it holds selects the wiring.
 	pool, err := p.l2.Reconcile(ctx, req.DGD)
 	programResult.applyL2Status(pool)

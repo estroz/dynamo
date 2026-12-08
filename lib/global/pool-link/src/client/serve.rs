@@ -68,12 +68,12 @@ pub const MAX_DISCARD_BYTES: u64 = 65 * 1024 * 1024;
 /// Longest time the client reads and drops one request body before it stops the stream (30 s).
 pub const MAX_DISCARD_DURATION: Duration = Duration::from_secs(30);
 
-// D-PXY-06 (SRD PXY-09, MDL-08): how long Stargate is asked to keep new requests away.
+// D-PXY-06 (SRD PXY-09, MDL-09): how long Stargate is asked to keep new requests away.
 /// `x-stargate-retry-after-ms` of a draining refusal (1 s). Short, because the refusal is about
 /// this replica, not the pool: other replicas of the pool keep serving.
 pub const DRAINING_RETRY_AFTER_MS: u64 = 1_000;
 
-// D-PXY-06 (SRD PXY-09, MDL-08), D-API-10 (SRD PXY-04): the refusal a draining replica answers
+// D-PXY-06 (SRD PXY-09, MDL-09), D-API-10 (SRD PXY-04): the refusal a draining replica answers
 // new streams with; D-SG-04 (SRD ING-08, SEL-08): retryable because no response byte was sent.
 /// The refusal a draining tunnel answers every new request stream with: 503,
 /// `x-stargate-retryable: true`, reason `draining`, scope `transient`, retry-after
@@ -115,7 +115,7 @@ pub trait ControlStreamHook: Send + Sync + 'static {
         let _ = stargate_id;
     }
 
-    // D-DEP-12 (SRD MDL-15, OBS-11): a refusal that comes without a connection.
+    // D-DEP-12 (SRD MDL-16, OBS-11): a refusal that comes without a connection.
     /// The Stargate replica known as `stargate_id` refused this replica without a connection that
     /// could carry a control stream: it answered the tunnel handshake with a NACK (`reason` is its
     /// text, for example `authentication failed` for a pool token it does not accept), or, for
@@ -314,7 +314,7 @@ impl<H: TunnelHandler> TunnelConnection<H> {
         end
     }
 
-    // D-PXY-06 (SRD PXY-09, MDL-08): drain without losing requests: refuse new streams, let
+    // D-PXY-06 (SRD PXY-09, MDL-09): drain without losing requests: refuse new streams, let
     // in-flight ones finish within the deadline.
     async fn drain(
         &self,
@@ -563,7 +563,7 @@ async fn dispatch_stream<H: TunnelHandler>(
     tokio::join!(respond, discard);
 }
 
-// D-PXY-06 (SRD PXY-09, MDL-08), D-SG-04 (SRD ING-08, SEL-08): a stream opened during a drain gets
+// D-PXY-06 (SRD PXY-09, MDL-09), D-SG-04 (SRD ING-08, SEL-08): a stream opened during a drain gets
 // a retryable refusal before any response byte; its body is discarded until Stargate ends it.
 async fn refuse_stream(
     send: quinn::SendStream,

@@ -149,7 +149,7 @@ pub enum DesiredState {
     Draining,
 }
 
-// D-PRL-01 (SRD PRL-01, DSC-04, MDL-09): the announcement; D-SG-08 (SRD DSC-07): incarnation and
+// D-PRL-01 (SRD PRL-01, DSC-04, MDL-10): the announcement; D-SG-08 (SRD DSC-07): incarnation and
 // revision; D-DSC-05 (SRD DSC-05, OBS-11): connected Stargate replicas.
 /// The pool's announcement, sent first on the control stream and again on any change (DSC-14).
 /// Each hello replaces everything earlier hellos of the same incarnation said.

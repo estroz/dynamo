@@ -5,9 +5,9 @@ package v1alpha1
 
 import metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
-// D-DEP-10 (SRD MDL-01, MDL-13, PSA-08), D-DEP-16 (SRD BKD-05, BKD-07): the
+// D-DEP-10 (SRD MDL-01, MDL-14, PSA-08), D-DEP-16 (SRD BKD-05, BKD-07): the
 // platform side of Dynamo L2 pools (SDD 5). Everything a DGD's spec.l2 must
-// not name (SRD MDL-12) and that is the same for every pool on this cluster:
+// not name (SRD MDL-13) and that is the same for every pool on this cluster:
 // the discovery seed, trust, cluster ID, default capacity and the feature
 // allow-list. One per L2 environment, never per pool (SRD DSC-02).
 

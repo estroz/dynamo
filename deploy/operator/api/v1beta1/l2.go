@@ -6,14 +6,14 @@ package v1beta1
 import metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 // L2 pool declaration on a DynamoGraphDeployment (SDD 5, D-DEP-08, D-DEP-10,
-// D-DEP-12; SRD MDL-11, MDL-12, MDL-15). The owner writes only the tuning
+// D-DEP-12; SRD MDL-12, MDL-13, MDL-16). The owner writes only the tuning
 // below; the operator supplies identity, token, discovery seed, CA, routing
 // key, supported features, desired state, generation and component versions.
 //
 // Conversion: v1alpha1 embeds these types unchanged (as it does RetuneSpec),
 // so spec.l2 converts natively in both directions with no preservation payload.
 
-// D-DEP-08 (SRD MDL-11, MDL-12, UC-2, UC-4): the owner-tunable fields only:
+// D-DEP-08 (SRD MDL-12, MDL-13, UC-2, UC-4): the owner-tunable fields only:
 // models, features, weight and sessionAffinity. Nothing here names identity,
 // credentials, the routing key, discovery, TLS or versions.
 
@@ -143,7 +143,7 @@ type L2Status struct {
 	DeclaredAt *metav1.Time `json:"declaredAt,omitempty"`
 }
 
-// D-DEP-12 (SRD MDL-15, MDL-02, OBS-11): the three conditions on the owner's
+// D-DEP-12 (SRD MDL-16, MDL-02, OBS-11): the three conditions on the owner's
 // resource and their reasons.
 
 // DGD status condition types reported for spec.l2. They are present only while

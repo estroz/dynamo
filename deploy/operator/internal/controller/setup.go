@@ -106,7 +106,7 @@ func SetupDynamoGraphDeployment(mgr ctrl.Manager, opts DynamoGraphDeploymentSetu
 	if err := lpxcontroller.Setup(mgr, opts.Config, opts.RuntimeConfig, opts.DockerSecretRetriever); err != nil {
 		return err
 	}
-	// D-DEP-12 (SRD MDL-15): the L2 Observer reads membership off the reconcile path.
+	// D-DEP-12 (SRD MDL-16): the L2 Observer reads membership off the reconcile path.
 	observer := l2.NewObserver(mgr.GetClient(), opts.l2Membership(), opts.Config.L2.StatusInterval.Duration)
 	if err := mgr.Add(observer); err != nil {
 		return fmt.Errorf("unable to add the L2 membership observer: %w", err)

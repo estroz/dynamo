@@ -548,7 +548,7 @@ impl Session {
 
     // D-PRL-01 (SRD PRL-01, DSC-04), D-PRL-03 (SRD PRL-03): hello, then every model's state.
     fn start(&mut self) {
-        // D-PRL-02 (SRD PRL-02, DSC-07), D-DEP-12 (SRD MDL-15, OBS-11): the status reason, read
+        // D-PRL-02 (SRD PRL-02, DSC-07), D-DEP-12 (SRD MDL-16, OBS-11): the status reason, read
         // with the phase it explains. A role that has had no declaration yet withdrew nothing: its
         // streams read `NO_DECLARATION` (code `other`), never `pool withdrawn`.
         let withdrawn = {
@@ -639,7 +639,7 @@ impl Session {
         }
     }
 
-    // D-PRL-01 (SRD PRL-01, DSC-04, MDL-09), D-DSC-05 (SRD DSC-05, OBS-11), D-SG-08 (SRD DSC-07):
+    // D-PRL-01 (SRD PRL-01, DSC-04, MDL-10), D-DSC-05 (SRD DSC-05, OBS-11), D-SG-08 (SRD DSC-07):
     // the announcement, with the handshake's identity, a fresh revision and the coverage.
     /// Sends `poolHello` (unless it would repeat the last one), then wants the state `publish`
     /// asks for. Models no longer declared are forgotten: Stargate drops their state on the hello.

@@ -13,7 +13,7 @@
 //! the ten tunnel states, `status` the six `DiscoveryStatus` kinds; no series carries a Stargate
 //! ID, a region or a model.
 //!
-//! SDD 5, D-DEP-12 (SRD MDL-15, MDL-02, OBS-11): an operator reads `l2_stargate_replicas` into the
+//! SDD 5, D-DEP-12 (SRD MDL-16, MDL-02, OBS-11): an operator reads `l2_stargate_replicas` into the
 //! status conditions of the pool's owner resource, and a refused announcement into its reason:
 //! the series are `{state="joining",refusal=""}`, `{state="member",refusal=""}`,
 //! `{state="unresponsive",refusal=""}` and `{state="not_member",refusal="<code>"}` for each code
@@ -34,7 +34,7 @@
 //! listed the seed counts no more, so coverage counts Stargate replicas only. A transient failure
 //! (dial, TLS, timeout, a seed outage) counts nowhere.
 //!
-//! SDD 3.6, D-PRL-02 (SRD PRL-02, DSC-07), D-DEP-12 (SRD MDL-15, OBS-11): the withdrawal, so an
+//! SDD 3.6, D-PRL-02 (SRD PRL-02, DSC-07), D-DEP-12 (SRD MDL-16, OBS-11): the withdrawal, so an
 //! operator sees when every replica has seen a deletion, and which replicas withdrew because a
 //! Stargate replica refused them: `l2_withdrawn{cause}` is 1 for the current cause, `deleted` (the
 //! replica read the declaration's deletion and sent `withdraw`), `refused` (a Stargate replica
@@ -109,7 +109,7 @@ fn withdrawn_generation(withdrawal: Option<&Withdrawal>) -> i64 {
 /// The `state` value whose series carry a `refusal` code; every other state's is empty.
 const NOT_MEMBER: &str = "not_member";
 
-// D-DEP-12 (SRD MDL-15, MDL-02, OBS-11): the bounded (state, refusal) pairs, every one exported.
+// D-DEP-12 (SRD MDL-16, MDL-02, OBS-11): the bounded (state, refusal) pairs, every one exported.
 /// Every `(state, refusal)` pair of `l2_stargate_replicas`: each state but `not_member` with an
 /// empty refusal, and `not_member` with each of pool-link's [`REFUSAL_CODES`].
 fn member_series() -> impl Iterator<Item = (&'static str, &'static str)> {
@@ -395,7 +395,7 @@ impl RelayMetrics {
                 .with_label_values(&[state, refusal])
                 .set(gauge_count(count));
         }
-        // D-PRL-02 (SRD PRL-02, DSC-07), D-DEP-12 (SRD MDL-15, OBS-11): the withdrawal.
+        // D-PRL-02 (SRD PRL-02, DSC-07), D-DEP-12 (SRD MDL-16, OBS-11): the withdrawal.
         let withdrawal = self.role.withdrawal();
         let cause = withdrawal.map(|withdrawal| cause_label(withdrawal.cause));
         for value in WITHDRAWAL_CAUSES {
@@ -454,7 +454,7 @@ mod tests {
 
     use super::*;
 
-    // D-DEP-12 (SRD MDL-15, MDL-02, OBS-11): every member state maps into the ten exported
+    // D-DEP-12 (SRD MDL-16, MDL-02, OBS-11): every member state maps into the ten exported
     // (state, refusal) pairs; a refusal is only ever on `not_member`.
     #[test]
     fn member_states_map_into_the_bounded_series() {
@@ -488,7 +488,7 @@ mod tests {
         }
     }
 
-    // D-PRL-02 (SRD PRL-02, DSC-07), D-DEP-12 (SRD MDL-15, OBS-11): every cause has its label;
+    // D-PRL-02 (SRD PRL-02, DSC-07), D-DEP-12 (SRD MDL-16, OBS-11): every cause has its label;
     // the generation is 0 without one, and saturates past `i64::MAX`.
     #[test]
     fn withdrawals_map_into_the_bounded_series() {

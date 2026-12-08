@@ -106,7 +106,7 @@ func newDGDL2Reconciler(
 	return &dgdL2Reconciler{dgdResourceSyncer: newDGDResourceSyncer(kubeClient, recorder), config: config, observer: observer}
 }
 
-// D-DEP-14 (SRD MDL-17, SVC-04): level-based and idempotent: every call derives
+// D-DEP-14 (SRD MDL-18, SVC-04): level-based and idempotent: every call derives
 // the pool's state from the DGD, its status, its namespace, the owned objects
 // and the Observer's latest pass.
 //
@@ -121,7 +121,7 @@ func (r *dgdL2Reconciler) Reconcile(ctx context.Context, dgd *nvidiacomv1beta1.D
 	platform := &r.config.L2
 	key := client.ObjectKeyFromObject(dgd)
 
-	// D-DEP-08 (SRD MDL-11, MDL-12): only a live DGD with spec.l2 asks for a
+	// D-DEP-08 (SRD MDL-12, MDL-13): only a live DGD with spec.l2 asks for a
 	// pool; the namespace's routing key is read only where L2 is configured.
 	var resolution *l2.Resolution
 	if dgd.DeletionTimestamp.IsZero() && dgd.Spec.L2 != nil {
@@ -151,7 +151,7 @@ func (r *dgdL2Reconciler) Reconcile(ctx context.Context, dgd *nvidiacomv1beta1.D
 		}
 	}
 
-	// D-DEP-13 (SRD MDL-16, PRL-02): a wired frontend withdraws before it is unwired.
+	// D-DEP-13 (SRD MDL-17, PRL-02): a wired frontend withdraws before it is unwired.
 	if controllerutil.ContainsFinalizer(dgd, l2.Finalizer) {
 		return r.reconcileWithdrawal(ctx, dgd, resolution)
 	}
@@ -187,7 +187,7 @@ func (r *dgdL2Reconciler) Reconcile(ctx context.Context, dgd *nvidiacomv1beta1.D
 	return result, nil
 }
 
-// D-DEP-13 (SRD MDL-16, PRL-02), D-DEP-10 (SRD MDL-13, PSA-08): the pool's
+// D-DEP-13 (SRD MDL-17, PRL-02), D-DEP-10 (SRD MDL-14, PSA-08): the pool's
 // objects outlive every Pod that uses them. A deleted ConfigMap leaves a
 // mounted file in place, and a ServiceAccount created again under the same
 // name has a new UID, so a wired Pod's token of the deleted one is refused
@@ -235,7 +235,7 @@ func (r *dgdL2Reconciler) retirePool(ctx context.Context, dgd *nvidiacomv1beta1.
 	return false, r.deletePoolObjects(ctx, dgd)
 }
 
-// D-DEP-13 (SRD MDL-16): with status.l2 lost, the pool's retained objects
+// D-DEP-13 (SRD MDL-17): with status.l2 lost, the pool's retained objects
 // are still found and retired.
 //
 // controlsPoolIdentity reports whether dgd controls the ServiceAccount
@@ -253,7 +253,7 @@ func (r *dgdL2Reconciler) controlsPoolIdentity(ctx context.Context, dgd *nvidiac
 	return metav1.IsControlledBy(identity, dgd), nil
 }
 
-// D-DEP-13 (SRD MDL-16): the retained declaration waits on a rollout, so its
+// D-DEP-13 (SRD MDL-17): the retained declaration waits on a rollout, so its
 // requeue backs off with the time since the withdrawal started.
 //
 // retentionRequeue returns when to look again at a retained declaration
@@ -291,7 +291,7 @@ func (r *dgdL2Reconciler) currentDeclaration(ctx context.Context, dgd *nvidiacom
 	return current, nil
 }
 
-// D-DEP-10 (SRD MDL-01, MDL-13, PSA-08), D-DEP-11 (SRD MDL-14): identity,
+// D-DEP-10 (SRD MDL-01, MDL-14, PSA-08), D-DEP-11 (SRD MDL-15): identity,
 // platform settings and declaration exist before the finalizer wires the
 // frontend, so a wired frontend always finds its files.
 //
@@ -332,7 +332,7 @@ func (r *dgdL2Reconciler) reconcileDeclared(ctx context.Context, dgd *nvidiacomv
 		Generation: int64(min(declaration.Generation, uint64(math.MaxInt64))),
 	}
 
-	// D-DEP-13 (SRD MDL-16), D-DEP-12 (SRD MDL-15): declaredAt is when the
+	// D-DEP-13 (SRD MDL-17), D-DEP-12 (SRD MDL-16): declaredAt is when the
 	// current generation was declared. It moves with a new generation, and with
 	// a declaration whose earlier status write was lost, so a withdrawnAt from
 	// before it is known as stale; a tuning change (models, features, weight)
@@ -346,7 +346,7 @@ func (r *dgdL2Reconciler) reconcileDeclared(ctx context.Context, dgd *nvidiacomv
 		status.DeclaredAt = previous.DeclaredAt.DeepCopy()
 	}
 
-	// D-DEP-12 (SRD MDL-15, OBS-11): a new generation's frontends are judged
+	// D-DEP-12 (SRD MDL-16, OBS-11): a new generation's frontends are judged
 	// only by readings begun after it was declared, and a pool declared with a
 	// new generation, the first time or again, is Pending, not unroutable,
 	// until a read shows a member; a tuning change (same generation) does
@@ -365,7 +365,7 @@ func (r *dgdL2Reconciler) reconcileDeclared(ctx context.Context, dgd *nvidiacomv
 		}
 	}
 
-	// D-DEP-12 (SRD MDL-15, MDL-02, OBS-11): membership from the Observer, never
+	// D-DEP-12 (SRD MDL-16, MDL-02, OBS-11): membership from the Observer, never
 	// read here; a refused announcement names Stargate's refusal code.
 	message := resolution.Message
 	if snapshot, observed := r.observer.Snapshot(key); observed {
@@ -458,7 +458,7 @@ func (r *dgdL2Reconciler) frontendPullSecrets(ctx context.Context, dgd *nvidiaco
 	return fallback.ImagePullSecrets, nil
 }
 
-// D-DEP-13 (SRD MDL-16, PRL-02), D-PRL-02 (SRD PRL-02): remove `pool.json`
+// D-DEP-13 (SRD MDL-17, PRL-02), D-PRL-02 (SRD PRL-02): remove `pool.json`
 // (never the ConfigMap), wait until every running frontend replica was read in
 // one pass and is a member of nothing, or the bound expires, then release the
 // finalizer so the wiring and, on deletion, the owned objects go.
@@ -478,7 +478,7 @@ func (r *dgdL2Reconciler) reconcileWithdrawal(ctx context.Context, dgd *nvidiaco
 	deleting := !dgd.DeletionTimestamp.IsZero()
 	now := time.Now()
 
-	// D-DEP-12 (SRD MDL-15, OBS-11): no declaration is rendered, so a
+	// D-DEP-12 (SRD MDL-16, OBS-11): no declaration is rendered, so a
 	// re-declaration window ends.
 	r.observer.CloseRedeclaration(client.ObjectKeyFromObject(dgd))
 
@@ -526,7 +526,7 @@ func (r *dgdL2Reconciler) reconcileWithdrawal(ctx context.Context, dgd *nvidiaco
 		return &condition
 	}
 
-	// D-DEP-13 (SRD MDL-16, PRL-02): no reading begun before the key goes counts
+	// D-DEP-13 (SRD MDL-17, PRL-02): no reading begun before the key goes counts
 	// as evidence. Invalidated before the write, so a removal the server applied
 	// but the client saw fail is covered too, and once per withdrawal, so a
 	// removal that keeps failing does not discard every later pass.
@@ -635,7 +635,7 @@ func (r *dgdL2Reconciler) recordReleaseEvent(dgd *nvidiacomv1beta1.DynamoGraphDe
 	}
 }
 
-// D-DEP-13 (SRD MDL-16): no pool component, identity or authorization is left
+// D-DEP-13 (SRD MDL-17): no pool component, identity or authorization is left
 // behind when spec.l2 is removed while the DGD stays.
 //
 // deletePoolObjects deletes the L2 objects of dgd that it controls: the
@@ -661,7 +661,7 @@ func (r *dgdL2Reconciler) deletePoolObjects(ctx context.Context, dgd *nvidiacomv
 	return nil
 }
 
-// D-DEP-11 (SRD MDL-14): data and labels are written exactly; SyncResource
+// D-DEP-11 (SRD MDL-15): data and labels are written exactly; SyncResource
 // cannot remove a ConfigMap key.
 //
 // syncConfigMap creates desired, controlled by dgd, or updates an existing
@@ -728,7 +728,7 @@ func (r *dgdL2Reconciler) membershipConditions(dgd *nvidiacomv1beta1.DynamoGraph
 	now := time.Now()
 	snapshot, observed := r.observer.Snapshot(key)
 
-	// D-DEP-12 (SRD MDL-15, OBS-11): right after a re-declaration, Pending; its
+	// D-DEP-12 (SRD MDL-16, OBS-11): right after a re-declaration, Pending; its
 	// window ends at a set time.
 	var deadline time.Time
 	window, open := r.observer.Redeclaration(key)
@@ -771,7 +771,7 @@ func (r *dgdL2Reconciler) membershipConditions(dgd *nvidiacomv1beta1.DynamoGraph
 // status intervals.
 const maxUnknownRequeueIntervals = 4
 
-// D-DEP-12 (SRD MDL-15, OBS-11): an Unknown condition changes when a pass
+// D-DEP-12 (SRD MDL-16, OBS-11): an Unknown condition changes when a pass
 // reads differently, which wakes the reconcile, or at a set time; the
 // requeue covers the set times and a first pass that reads the same.
 //
@@ -846,7 +846,7 @@ func l2AcceptedCondition(generation int64, status metav1.ConditionStatus, reason
 	return metav1.Condition{Type: nvidiacomv1beta1.DGDConditionL2Accepted, Status: status, ObservedGeneration: generation, Reason: reason, Message: message}
 }
 
-// D-DEP-12 (SRD MDL-15, MDL-02, OBS-11), D-DEP-03 (SRD MDL-01): publish the
+// D-DEP-12 (SRD MDL-16, MDL-02, OBS-11), D-DEP-03 (SRD MDL-01): publish the
 // L2 conditions and the kept generation.
 //
 // applyL2Status sets status.l2 when result carries one, sets or removes the
@@ -868,7 +868,7 @@ func (r *workloadProgramResult) applyL2Status(result dgdL2Result) {
 		return
 	}
 
-	// D-DEP-12 (SRD MDL-15, MDL-02, OBS-11): the Pylon Operator's condition
+	// D-DEP-12 (SRD MDL-16, MDL-02, OBS-11): the Pylon Operator's condition
 	// events: one per status or reason change, none for Unknown.
 	for _, update := range []struct {
 		conditionType string

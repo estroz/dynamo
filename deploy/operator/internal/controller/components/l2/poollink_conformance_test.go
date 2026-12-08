@@ -122,7 +122,7 @@ func parsePoolLinkDeclaration(file string) error {
 	return nil
 }
 
-// D-PRL-06 (SRD DSC-11), D-DEP-11 (SRD MDL-14): the Go copy agrees with
+// D-PRL-06 (SRD DSC-11), D-DEP-11 (SRD MDL-15): the Go copy agrees with
 // pool-link on pool-link's own fixtures.
 func TestPoolLinkRuleCopyMatchesPoolLinkFixtures(t *testing.T) {
 	t.Log("Accept the every-field fixture and the minimal fixture of declaration_file_parses_every_field")
@@ -166,7 +166,7 @@ func TestPoolLinkRuleCopyMatchesPoolLinkFixtures(t *testing.T) {
 	}
 }
 
-// D-DEP-03 (SRD MDL-01), D-DEP-08 (SRD MDL-11), D-DEP-16 (SRD BKD-05): every
+// D-DEP-03 (SRD MDL-01), D-DEP-08 (SRD MDL-12), D-DEP-16 (SRD BKD-05): every
 // declaration the operator renders is one pool-link accepts.
 func TestRenderedDeclarationsParseWithPoolLinkRules(t *testing.T) {
 	platform := &configv1alpha1.L2Configuration{Seed: "stargate:4433", TLS: configv1alpha1.L2TLSConfiguration{Insecure: true},

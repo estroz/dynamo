@@ -58,7 +58,7 @@ func l2RenderedFrontends(t *testing.T, dgd *v1beta1.DynamoGraphDeployment, confi
 	return []*corev1.PodSpec{childPod, &clique.Spec.PodSpec}
 }
 
-// D-DEP-10 (SRD MDL-01, MDL-13, PSA-08): spec.l2 is compiled into the frontend
+// D-DEP-10 (SRD MDL-01, MDL-14, PSA-08): spec.l2 is compiled into the frontend
 // before rendering, so the generated DCD and the Grove clique carry the same
 // pool proxy wiring, and only while the L2 finalizer is held.
 func TestL2FrontendRenderingAcrossProviders(t *testing.T) {
@@ -119,7 +119,7 @@ func TestL2FrontendRenderingAcrossProviders(t *testing.T) {
 	}
 }
 
-// D-DEP-10 (SRD MDL-13), D-SG-32 (SRD PXY-14): in ordered-env mode (origin
+// D-DEP-10 (SRD MDL-14), D-SG-32 (SRD PXY-14): in ordered-env mode (origin
 // 1.8.0) graph env is a layer of its own that the frontend's env does not
 // replace, so admission keeps the affinity mode and TTL out of it when
 // spec.l2 is set. With the graph env admission accepts, the frontend's
@@ -179,7 +179,7 @@ func TestL2AffinityInOrderedEnvMode(t *testing.T) {
 	}
 }
 
-// D-DEP-11 (SRD MDL-14, BKD-07): the declaration and the platform settings
+// D-DEP-11 (SRD MDL-15, BKD-07): the declaration and the platform settings
 // are outside the Pod template. Changing models, features or weight (the
 // declaration's content), or the operator's L2 platform settings, renders the
 // same frontend template, so neither changes its hash or restarts a Pod.

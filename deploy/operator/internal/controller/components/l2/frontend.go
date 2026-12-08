@@ -106,7 +106,7 @@ type FrontendWiring struct {
 	SessionAffinityTTLSeconds int32
 }
 
-// D-DEP-10 (SRD MDL-01, MDL-13, PSA-08), D-DEP-13 (SRD MDL-16): the frontend is
+// D-DEP-10 (SRD MDL-01, MDL-14, PSA-08), D-DEP-13 (SRD MDL-17): the frontend is
 // wired while the L2 finalizer is held, not merely while spec.l2 is set, so a
 // pool whose spec.l2 was removed keeps its proxy until it has withdrawn.
 //
@@ -139,7 +139,7 @@ func ResolveFrontendWiring(dgd *v1beta1.DynamoGraphDeployment) *FrontendWiring {
 // templates or containers. All pointers must be non-nil; only pod and main are
 // modified, and main must belong to pod.
 func (w *FrontendWiring) Apply(component *v1beta1.DynamoComponentDeploymentSharedSpec, pod *corev1.PodSpec, main *corev1.Container) error {
-	// D-DEP-11 (SRD MDL-14): directories without subPath, so the kubelet refreshes them.
+	// D-DEP-11 (SRD MDL-15): directories without subPath, so the kubelet refreshes them.
 	volumes := []corev1.Volume{
 		{Name: declarationVolumeName, ConfigMap: &corev1.ConfigMapVolumeSource{
 			Name:     DeclarationConfigMapName(w.DGDName),
@@ -186,7 +186,7 @@ func (w *FrontendWiring) Apply(component *v1beta1.DynamoComponentDeploymentShare
 	// D-SEC-05 (SRD PSA-08): the frontend runs as the pool identity.
 	pod.ServiceAccountName = ServiceAccountName(w.DGDName)
 
-	// D-DEP-10 (SRD MDL-13): operator-owned environment first; owner duplicates are dropped.
+	// D-DEP-10 (SRD MDL-14): operator-owned environment first; owner duplicates are dropped.
 	bindings := w.environment()
 	owned := make(map[string]bool, len(bindings)+1)
 	for _, binding := range bindings {

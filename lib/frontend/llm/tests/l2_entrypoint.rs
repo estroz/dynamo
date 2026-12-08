@@ -104,7 +104,7 @@ async fn runtime() -> DistributedRuntime {
     .unwrap()
 }
 
-// D-PXY-01 (SRD PXY-01), D-PXY-06 (SRD PXY-09, MDL-08): the entrypoint dials Stargate with the
+// D-PXY-01 (SRD PXY-01), D-PXY-06 (SRD PXY-09, MDL-09): the entrypoint dials Stargate with the
 // configured settings and drains the tunnel with the listener on the runtime's shutdown.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial]
@@ -308,7 +308,7 @@ fn draining_report(frames: &[ControlFrame]) -> Option<usize> {
     })
 }
 
-// D-PRL-02 (SRD PRL-02), D-PXY-06 (SRD PXY-09, MDL-08): SIGTERM on an idle frontend. The HTTP
+// D-PRL-02 (SRD PRL-02), D-PXY-06 (SRD PXY-09, MDL-09): SIGTERM on an idle frontend. The HTTP
 // listener drains at once, but the tunnel stays up until Stargate has answered the draining
 // report; only then does the control stream end.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

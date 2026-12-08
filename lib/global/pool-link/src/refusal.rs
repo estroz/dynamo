@@ -112,7 +112,7 @@ pub const HEADER_STARGATE_REFUSAL_SCOPE: &str = "x-stargate-refusal-scope";
 /// ends it sooner (D-API-10, Proposed 30 s). Enforced by Stargate.
 pub const EVICTION_TTL: std::time::Duration = std::time::Duration::from_secs(30);
 
-// D-PXY-06 (SRD PXY-09, MDL-08): the reason a draining pool proxy replica refuses new requests.
+// D-PXY-06 (SRD PXY-09, MDL-09): the reason a draining pool proxy replica refuses new requests.
 /// `draining`: the pool proxy replica is draining and refuses new requests on its tunnels before
 /// any response byte, so Stargate retries them elsewhere (D-SG-04). New in L2
 /// ([`RetryReason::Draining`]).
@@ -1010,7 +1010,7 @@ mod tests {
     }
 
     // D-API-10 (SRD PXY-04): retry reasons keep the tunnel_contract.rs strings, add queue_deadline;
-    // D-PXY-06 (SRD PXY-09, MDL-08): and draining.
+    // D-PXY-06 (SRD PXY-09, MDL-09): and draining.
     #[test]
     fn retry_reason_strings_match_tunnel_contract() {
         let expected = [

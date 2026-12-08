@@ -688,7 +688,7 @@ async fn reconnects_after_stargate_drops_the_connection() {
     assert_eq!(*status.borrow(), ReplicaStatus::Stopped);
 }
 
-// D-PXY-06 (SRD PXY-09, MDL-08), D-SG-04 (SRD ING-08, SEL-08): on shutdown the in-flight request
+// D-PXY-06 (SRD PXY-09, MDL-09), D-SG-04 (SRD ING-08, SEL-08): on shutdown the in-flight request
 // finishes; a stream opened meanwhile is answered at once with the retryable `draining` refusal,
 // which Stargate retries on a sibling replica of the same pool first; then the connection closes.
 #[tokio::test]
@@ -752,7 +752,7 @@ async fn shutdown_refuses_new_streams_and_finishes_in_flight_ones() {
     assert_eq!(control.gate.calls.load(Ordering::SeqCst), 1);
 }
 
-// D-PXY-06 (SRD PXY-09, MDL-08): a drain with nothing in flight still refuses streams during the
+// D-PXY-06 (SRD PXY-09, MDL-09): a drain with nothing in flight still refuses streams during the
 // close linger, so none is left to fail when the connection closes.
 #[tokio::test]
 async fn idle_drain_refuses_during_the_close_linger() {
@@ -835,7 +835,7 @@ async fn connection_loss_cancels_in_flight_requests() {
     drop(control.release);
 }
 
-// D-PXY-06 (SRD PXY-09, MDL-08), D-PXY-02 (SRD BKD-02): a connection lost during a drain ends the
+// D-PXY-06 (SRD PXY-09, MDL-09), D-PXY-02 (SRD BKD-02): a connection lost during a drain ends the
 // drain at once and cancels the in-flight request, instead of waiting for the drain deadline.
 #[tokio::test]
 async fn connection_loss_during_a_drain_ends_it_at_once() {
@@ -1331,7 +1331,7 @@ async fn in_flight_refusal_reaches_stargate_that_polls_late() {
     within(serving).await.unwrap();
 }
 
-// D-PXY-06 (SRD PXY-09, MDL-08), D-SG-04 (SRD ING-08, SEL-08): the draining refusal reaches
+// D-PXY-06 (SRD PXY-09, MDL-09), D-SG-04 (SRD ING-08, SEL-08): the draining refusal reaches
 // Stargate however late it polls its race, and the connection closes only after.
 #[tokio::test]
 async fn draining_refusal_reaches_stargate_that_polls_late() {

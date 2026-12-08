@@ -33,7 +33,7 @@ use crate::discovery::list::{Replica, ReplicaKey, ReplicaList, ReplicaState};
 /// replica's entry.
 pub const SEED_STATUS_KEY: &str = "replica-list seed";
 
-// D-DEP-12 (SRD MDL-15, OBS-11), D-SEC-05 (SRD PSA-09): which seed failures refuse the pool.
+// D-DEP-12 (SRD MDL-16, OBS-11), D-SEC-05 (SRD PSA-09): which seed failures refuse the pool.
 /// The seed's standing credential refusal after `status`, given the one before (`standing`): a
 /// reason the refusal codes read as `not_authorized` (`UNAUTHENTICATED`, `PERMISSION_DENIED`)
 /// stands until the seed answers again (`Live`); an outage or a reconnect changes nothing.
@@ -352,7 +352,7 @@ impl<H: TunnelHandler> TunnelSet<H> {
         self.lock().clear();
     }
 
-    // D-DEP-12 (SRD MDL-15, OBS-11), D-SEC-05 (SRD PSA-09): the seed's verdict on the pool's
+    // D-DEP-12 (SRD MDL-16, OBS-11), D-SEC-05 (SRD PSA-09): the seed's verdict on the pool's
     // credential, in the relay's status only while it is the only verdict there is.
     /// Brings the seed's entry in the control hook's status in line: reported, with `refusal`,
     /// while the seed refuses the pool's credential and `list` is empty; otherwise forgotten.

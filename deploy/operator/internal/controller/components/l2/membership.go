@@ -149,7 +149,7 @@ func (m ReplicaMembership) listsReplicas() bool {
 	return m.Listed == nil || *m.Listed > 0
 }
 
-// D-DEP-12 (SRD MDL-15, MDL-02, OBS-11): the membership, the refusal codes
+// D-DEP-12 (SRD MDL-16, MDL-02, OBS-11): the membership, the refusal codes
 // and the withdrawal are read from the frontend's metrics, in both shapes.
 //
 // ParseMembership reads one replica's membership from a Prometheus text
@@ -263,7 +263,7 @@ var scrapeClient = &http.Client{
 	CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 }
 
-// D-DEP-12 (SRD MDL-15, OBS-11): membership is read from the frontends' own
+// D-DEP-12 (SRD MDL-16, OBS-11): membership is read from the frontends' own
 // metrics over HTTP, the way the Pylon Operator scrapes Pylon. The frontend
 // image is the owner's, so the read is bounded in time and size and follows
 // no redirect.
@@ -368,7 +368,7 @@ func (s Snapshot) unknown() int {
 	return s.count(func(p PodReading) bool { return p.Running && !p.Known() })
 }
 
-// D-DEP-13 (SRD MDL-16, PRL-02), D-DEP-12 (SRD MDL-15): removal waits for
+// D-DEP-13 (SRD MDL-17, PRL-02), D-DEP-12 (SRD MDL-16): removal waits for
 // positive evidence: an earlier reading never proves a Pod left.
 //
 // Withdrawn reports whether the pool, declared at generation, is known to
@@ -391,7 +391,7 @@ func (s Snapshot) Withdrawn(since time.Time, generation uint64) bool {
 	return true
 }
 
-// D-DEP-13 (SRD MDL-16, PRL-02): a replica has applied the withdrawal of
+// D-DEP-13 (SRD MDL-17, PRL-02): a replica has applied the withdrawal of
 // generation, read from its withdrawal gauges where it exports them.
 //
 // Left reports whether the replica has left the pool withdrawn at
@@ -448,7 +448,7 @@ type Declared struct {
 	At time.Time
 }
 
-// D-DEP-12 (SRD MDL-15, OBS-11): a pool proxy that lists no Stargate replica
+// D-DEP-12 (SRD MDL-16, OBS-11): a pool proxy that lists no Stargate replica
 // is Pending for DeclarationNotAppliedGrace from the later of the declaration
 // and its start, so a routine restart is a fresh start.
 //
@@ -469,7 +469,7 @@ func (s Snapshot) ListingFrom(written time.Time) time.Time {
 	return written
 }
 
-// D-DEP-12 (SRD MDL-15, OBS-11): a pool proxy that reports no Stargate
+// D-DEP-12 (SRD MDL-16, OBS-11): a pool proxy that reports no Stargate
 // replica, or whose every tracked replica is still joining, has not reached
 // Stargate yet.
 //
@@ -516,7 +516,7 @@ func (s Snapshot) refusedForConfiguration() bool {
 	return false
 }
 
-// D-DEP-12 (SRD MDL-15, OBS-11): after a declaration change, a replica that
+// D-DEP-12 (SRD MDL-16, OBS-11): after a declaration change, a replica that
 // has not read the new declaration yet says nothing about it.
 //
 // notApplied returns the running Pods, with a known reading and not being
@@ -544,7 +544,7 @@ func (s Snapshot) notApplied(generation uint64) []string {
 	return names
 }
 
-// D-DEP-12 (SRD MDL-15, MDL-02, OBS-11), D-DEP-03 (SRD MDL-01): replicas that
+// D-DEP-12 (SRD MDL-16, MDL-02, OBS-11), D-DEP-03 (SRD MDL-01): replicas that
 // withdrew because Stargate refused the declared generation as withdrawn.
 //
 // refusedAt returns the running, known Pods whose replica withdrew the pool
@@ -589,7 +589,7 @@ func (s Snapshot) RefusalMessage() string {
 	return fmt.Sprintf("Stargate replicas refused %d announcements: %s", max(notMember, coded), strings.Join(parts, ", "))
 }
 
-// D-DEP-12 (SRD MDL-15, MDL-02, OBS-11): while the owner's declaration is
+// D-DEP-12 (SRD MDL-16, MDL-02, OBS-11): while the owner's declaration is
 // refused, during the withdrawal and after its release, the pool is not
 // routable, and the conditions stay, so a refusal does not produce a Warning
 // each time they reappear.
@@ -608,7 +608,7 @@ func NotAccepted(generation int64) (routable, coverage metav1.Condition) {
 	return routable, coverage
 }
 
-// D-DEP-12 (SRD MDL-15, MDL-02, OBS-11): L2Routable and L2Coverage from the
+// D-DEP-12 (SRD MDL-16, MDL-02, OBS-11): L2Routable and L2Coverage from the
 // Pods' membership. A failed scrape is Unknown, never "not a member", and a
 // refused announcement surfaces with Stargate's refusal code.
 //
@@ -666,7 +666,7 @@ func (s Snapshot) Conditions(generation int64, declared Declared, now time.Time)
 		return routable, coverage
 	}
 
-	// D-DEP-12 (SRD MDL-15, OBS-11): with no listed Stargate replica there is
+	// D-DEP-12 (SRD MDL-16, OBS-11): with no listed Stargate replica there is
 	// nothing to judge yet: Pending, never Partial, whose count could include
 	// the list seed's refusal, which is no Stargate replica.
 	if s.count(func(p PodReading) bool { return p.Known() && p.Membership.Proxy && p.Membership.listsReplicas() }) == 0 && s.unknown() == 0 {

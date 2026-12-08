@@ -35,7 +35,7 @@ func poolGraph(change func(*v1beta1.DynamoGraphDeployment)) *v1beta1.DynamoGraph
 	return dgd
 }
 
-// D-DEP-03 (SRD MDL-01), D-DEP-08 (SRD MDL-11, MDL-12), D-DEP-16 (SRD BKD-05,
+// D-DEP-03 (SRD MDL-01), D-DEP-08 (SRD MDL-12, MDL-13), D-DEP-16 (SRD BKD-05,
 // BKD-07), D-PRL-02 (SRD PRL-02, DSC-07): resolution of spec.l2 into the
 // declaration or a refusal.
 func TestResolveDeclaration(t *testing.T) {
@@ -235,7 +235,7 @@ func TestNextGeneration(t *testing.T) {
 	require.Nil(t, DeclaredGeneration(`not json`))
 }
 
-// D-DEP-11 (SRD MDL-14): the file encoding is pool-link's format and stable.
+// D-DEP-11 (SRD MDL-15): the file encoding is pool-link's format and stable.
 func TestRenderDeclarationFileGolden(t *testing.T) {
 	t.Log("Encode a declaration with every field the operator writes")
 	file, err := RenderDeclarationFile(&PoolDeclaration{

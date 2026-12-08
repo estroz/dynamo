@@ -132,7 +132,7 @@ func (r *DynamoGraphDeploymentReconciler) Reconcile(ctx context.Context, req ctr
 
 	// Finalize deleting resources before validating their now-immutable live configuration.
 	if !dynamoDeployment.GetDeletionTimestamp().IsZero() {
-		// D-DEP-13 (SRD MDL-16, PRL-02): withdraw the L2 pool before the DGD may go.
+		// D-DEP-13 (SRD MDL-17, PRL-02): withdraw the L2 pool before the DGD may go.
 		if controllerutil.ContainsFinalizer(dynamoDeployment, l2.Finalizer) {
 			pool, poolErr := r.newL2Reconciler().Reconcile(ctx, dynamoDeployment)
 			if poolErr != nil || controllerutil.ContainsFinalizer(dynamoDeployment, l2.Finalizer) {
@@ -373,18 +373,18 @@ func (r *DynamoGraphDeploymentReconciler) controllerBuilder(mgr ctrl.Manager) (*
 			UpdateFunc:  func(de event.UpdateEvent) bool { return true },
 			GenericFunc: func(ge event.GenericEvent) bool { return true },
 		})).
-		// D-DEP-14 (SRD MDL-17): restore the L2 pool's own objects after an edit or deletion.
+		// D-DEP-14 (SRD MDL-18): restore the L2 pool's own objects after an edit or deletion.
 		Owns(&corev1.ConfigMap{}, builder.WithPredicates(l2PoolObjectPredicate())).
 		Owns(&corev1.ServiceAccount{}, builder.WithPredicates(l2PoolObjectPredicate())).
 		WithEventFilter(deploymentEventFilter(r.Config, r.RuntimeConfig))
 
-	// D-DEP-12 (SRD MDL-15): the L2 Observer wakes a graph when its frontends'
+	// D-DEP-12 (SRD MDL-16): the L2 Observer wakes a graph when its frontends'
 	// membership changed.
 	if r.L2Observer != nil {
 		ctrlBuilder = ctrlBuilder.WatchesRawSource(source.Channel(r.L2Observer.Events(), &handler.EnqueueRequestForObject{}))
 	}
 
-	// D-DEP-08 (SRD MDL-12): where L2 is configured, a namespace's routing key
+	// D-DEP-08 (SRD MDL-13): where L2 is configured, a namespace's routing key
 	// declares or withdraws its pools.
 	if r.Config.L2.Enabled() {
 		ctrlBuilder = ctrlBuilder.Watches(

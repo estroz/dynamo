@@ -21,7 +21,7 @@
 //!   token, replica ID, incarnation; ack with Stargate ID, lease and heartbeat) using the `wire`
 //!   codec, and the unchanged request-stream framing, with request heads capped at
 //!   `wire::protocol::MAX_REQUEST_HEAD_BYTES` (1 MiB) before they are allocated.
-//! - SDD 3.5, D-PXY-06 (SRD PXY-09, MDL-08): the tunnel side of a replica drain. New streams get
+//! - SDD 3.5, D-PXY-06 (SRD PXY-09, MDL-09): the tunnel side of a replica drain. New streams get
 //!   a retryable `draining` refusal before any response byte ([`draining_refusal`]) while
 //!   in-flight requests finish within the drain timeout ([`TunnelConnection::serve`]).
 //! - SDD 3.4, D-SG-17 (SRD SEC-L2-08): what one Stargate replica can make a pool proxy hold is

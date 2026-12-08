@@ -17,18 +17,18 @@
 //     MaxGenerationLead ahead, or above MaxInt64); the arithmetic saturates.
 //     With both lost the next declaration is a first declaration again.
 //     D-PRL-02 (SRD PRL-02, DSC-07) fences withdrawals with it.
-//   - D-DEP-08 (SRD MDL-11, MDL-12, UC-2, UC-4): the owner writes only models,
+//   - D-DEP-08 (SRD MDL-12, MDL-13, UC-2, UC-4): the owner writes only models,
 //     features, weight and sessionAffinity; the routing key comes from the
 //     namespace label `l2.nvidia.com/routing-key`; D-SEC-05 (SRD PSA-08, PSA-09, PSA-10)
 //     binds the same namespace to the same key.
-//   - D-DEP-10 (SRD MDL-01, MDL-13, PSA-08): the frontend gets operator-owned
+//   - D-DEP-10 (SRD MDL-01, MDL-14, PSA-08): the frontend gets operator-owned
 //     DYN_L2_* environment, placed first, its replica ID from the Pod UID, the
 //     ServiceAccount `<dgd>-l2` and a projected token with audience `stargate`.
-//   - D-DEP-11 (SRD MDL-14, BKD-07): the declaration lives in the ConfigMap
+//   - D-DEP-11 (SRD MDL-15, BKD-07): the declaration lives in the ConfigMap
 //     `<dgd>-l2` as its only key `pool.json`, mounted as a directory without
 //     subPath; the Pod template names the ConfigMap only, so a declaration
 //     change never changes the template or restarts a Pod.
-//   - D-DEP-12 (SRD MDL-15, MDL-02, OBS-11): L2Accepted, L2Routable and
+//   - D-DEP-12 (SRD MDL-16, MDL-02, OBS-11): L2Accepted, L2Routable and
 //     L2Coverage, read from the frontends' `dynamo_frontend_l2_stargate_replicas`
 //     metric (summed per state, so both of its shapes read alike) and the
 //     withdrawal gauges `dynamo_frontend_l2_withdrawn{cause}` and
@@ -82,7 +82,7 @@
 //     one event per L2 condition status or reason change (Normal to True,
 //     Warning to False, none to Unknown). status.l2 carries the pool ID and,
 //     while declared, the routing key.
-//   - D-DEP-13 (SRD MDL-16, PRL-02): withdrawal removes the `pool.json` key,
+//   - D-DEP-13 (SRD MDL-17, PRL-02): withdrawal removes the `pool.json` key,
 //     never the ConfigMap, and the finalizer `l2.nvidia.com/pool` is the
 //     durable marker that the frontend carries L2 wiring. The finalizer is
 //     held until every running frontend Pod was read in one pass and has

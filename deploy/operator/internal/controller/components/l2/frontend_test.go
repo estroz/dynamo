@@ -12,7 +12,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 )
 
-// D-DEP-10 (SRD MDL-01, MDL-13, PSA-08), D-DEP-13 (SRD MDL-16): the finalizer,
+// D-DEP-10 (SRD MDL-01, MDL-14, PSA-08), D-DEP-13 (SRD MDL-17): the finalizer,
 // not spec.l2, selects the wiring, and session affinity follows spec.l2.
 func TestResolveFrontendWiring(t *testing.T) {
 	for _, test := range []struct {
@@ -50,7 +50,7 @@ func TestResolveFrontendWiring(t *testing.T) {
 	}
 }
 
-// D-DEP-10 (SRD MDL-13, PSA-08), D-DEP-11 (SRD MDL-14), D-SEC-03 (SRD PSA-02),
+// D-DEP-10 (SRD MDL-14, PSA-08), D-DEP-11 (SRD MDL-15), D-SEC-03 (SRD PSA-02),
 // D-SG-32 (SRD PXY-14): the rendered proxy wiring of a frontend Pod.
 func TestFrontendWiringApply(t *testing.T) {
 	t.Log("Wire a frontend whose owner env repeats operator-owned names")
@@ -113,7 +113,7 @@ func TestFrontendWiringApply(t *testing.T) {
 	}
 }
 
-// D-DEP-10 (SRD MDL-13): authored volumes are never replaced or shadowed.
+// D-DEP-10 (SRD MDL-14): authored volumes are never replaced or shadowed.
 func TestFrontendWiringRefusesCollisions(t *testing.T) {
 	wiring := &FrontendWiring{DGDName: "llama", SessionAffinityEnabled: true, SessionAffinityTTLSeconds: 900}
 	component := &v1beta1.DynamoComponentDeploymentSharedSpec{ComponentName: "frontend"}
@@ -136,7 +136,7 @@ func TestFrontendWiringRefusesCollisions(t *testing.T) {
 	}
 }
 
-// D-DEP-08 (SRD MDL-12), D-DSC-02 (SRD DSC-02), D-SEC-02 (SRD SEC-L2-02): the platform
+// D-DEP-08 (SRD MDL-13), D-DSC-02 (SRD DSC-02), D-SEC-02 (SRD SEC-L2-02): the platform
 // ConfigMap carries exactly the configured settings, so an unset setting leaves
 // its variable unset in the frontend.
 func TestRenderPlatformConfigMap(t *testing.T) {

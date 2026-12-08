@@ -222,9 +222,9 @@ func l2DeclaredFile(ctx context.Context, reader client.Reader, key client.Object
 	return declaration, true, json.Unmarshal([]byte(file), &declaration)
 }
 
-// D-DEP-08 (SRD MDL-11, MDL-12), D-DEP-10 (SRD MDL-01, MDL-13, PSA-08),
-// D-DEP-11 (SRD MDL-14), D-DEP-12 (SRD MDL-15, OBS-11), D-DEP-14 (SRD
-// MDL-17): declaring a Dynamo pool, its status and its tuning through the real
+// D-DEP-08 (SRD MDL-12, MDL-13), D-DEP-10 (SRD MDL-01, MDL-14, PSA-08),
+// D-DEP-11 (SRD MDL-15), D-DEP-12 (SRD MDL-16, OBS-11), D-DEP-14 (SRD
+// MDL-18): declaring a Dynamo pool, its status and its tuning through the real
 // DGD controller, admission and Observer, with a fake membership source.
 func TestL2PoolDeclarationThroughDGDController(t *testing.T) {
 	t.Log("Start production admission and the DGD controller on an L2 cluster")
@@ -372,7 +372,7 @@ func TestL2PoolDeclarationThroughDGDController(t *testing.T) {
 
 }
 
-// D-DEP-13 (SRD MDL-16, PRL-02), D-DEP-03 (SRD MDL-01), D-PRL-02 (SRD PRL-02,
+// D-DEP-13 (SRD MDL-17, PRL-02), D-DEP-03 (SRD MDL-01), D-PRL-02 (SRD PRL-02,
 // DSC-07): withdrawing a Dynamo pool in place and declaring it again, before
 // and after the withdrawal finished, always with a strictly higher
 // generation, then deleting the DGD.
@@ -551,11 +551,11 @@ func TestL2PoolWithdrawalAndRedeclarationThroughDGDController(t *testing.T) {
 	}, 20*time.Second, 50*time.Millisecond)
 }
 
-// D-DEP-12 (SRD MDL-15, MDL-02, OBS-11), D-DEP-03 (SRD MDL-01): a replica
+// D-DEP-12 (SRD MDL-16, MDL-02, OBS-11), D-DEP-03 (SRD MDL-01): a replica
 // that Stargate refused as withdrawn at the declared generation is reported
 // as PoolWithdrawnByStargate, with one Warning event and the refusal code on
 // L2Accepted, and the operator does not raise the generation on its own.
-// D-DEP-13 (SRD MDL-16, PRL-02): removing spec.l2 then counts that
+// D-DEP-13 (SRD MDL-17, PRL-02): removing spec.l2 then counts that
 // withdrawal as the replica's, so the finalizer goes well before the bound.
 func TestL2PoolWithdrawnByStargateIsReportedNotRaised(t *testing.T) {
 	t.Log("Declare a pool with an hour bound, whose one replica is a member")
@@ -639,7 +639,7 @@ func TestL2PoolWithdrawnByStargateIsReportedNotRaised(t *testing.T) {
 	}, 20*time.Second, 50*time.Millisecond)
 }
 
-// D-DEP-13 (SRD MDL-16, PRL-02), D-DEP-12 (SRD MDL-15, OBS-11): a removal of
+// D-DEP-13 (SRD MDL-17, PRL-02), D-DEP-12 (SRD MDL-16, OBS-11): a removal of
 // pool.json that keeps failing (the declaration ConfigMap is immutable)
 // invalidates the readings once, not on every reconcile, so the frontends
 // are read at the status interval and the DGD controller does not spin
@@ -695,11 +695,11 @@ func TestL2FailingRemovalDoesNotSpinTheObserver(t *testing.T) {
 	require.True(t, controllerutil.ContainsFinalizer(source, l2.Finalizer), "the bound has not passed")
 }
 
-// D-DEP-13 (SRD MDL-16, PRL-02), D-DEP-10 (SRD MDL-13, PSA-08): an in-place
+// D-DEP-13 (SRD MDL-17, PRL-02), D-DEP-10 (SRD MDL-14, PSA-08): an in-place
 // withdrawal while spec.l2 stays set keeps the pool's ServiceAccount, so a
 // wired frontend Pod created meanwhile keeps a valid token, and the
 // declaration accepted again reuses the same ServiceAccount (same UID).
-// D-DEP-12 (SRD MDL-15, OBS-11): status.l2 names the pool ID and, while
+// D-DEP-12 (SRD MDL-16, OBS-11): status.l2 names the pool ID and, while
 // declared, the routing key; the removal of pool.json is reported with a
 // PoolWithdrawing event and the declaration after it with PoolRedeclared.
 func TestL2PoolIdentityOutlivesAnInPlaceRelease(t *testing.T) {
@@ -803,7 +803,7 @@ func TestL2PoolIdentityOutlivesAnInPlaceRelease(t *testing.T) {
 	}, 20*time.Second, 50*time.Millisecond)
 }
 
-// D-DEP-13 (SRD MDL-16, PRL-02): a replica that never reports leaving cannot
+// D-DEP-13 (SRD MDL-17, PRL-02): a replica that never reports leaving cannot
 // hold the DGD forever; the finalizer is released when the bound expires.
 func TestL2WithdrawalBoundReleasesTheFinalizer(t *testing.T) {
 	t.Log("Start the DGD controller with a one-second withdrawal bound")
@@ -836,7 +836,7 @@ func TestL2WithdrawalBoundReleasesTheFinalizer(t *testing.T) {
 	}, 20*time.Second, 50*time.Millisecond)
 }
 
-// D-DEP-13 (SRD MDL-16, PRL-02): deleting the namespace of an L2 DGD never
+// D-DEP-13 (SRD MDL-17, PRL-02): deleting the namespace of an L2 DGD never
 // wedges its finalizer: nothing is recreated in the terminating namespace,
 // and the bound runs from the DGD's deletion, whatever the writes do.
 func TestL2NamespaceDeletionReleasesWithinTheBound(t *testing.T) {
@@ -875,7 +875,7 @@ func TestL2NamespaceDeletionReleasesWithinTheBound(t *testing.T) {
 	assert.True(t, apierrors.IsNotFound(kube.Get(t.Context(), client.ObjectKey{Namespace: env.Namespace(), Name: "doomed-l2"}, &corev1.ConfigMap{})))
 }
 
-// D-DEP-13 (SRD MDL-16, PRL-02), D-DEP-14 (SRD MDL-17): a declaration
+// D-DEP-13 (SRD MDL-17, PRL-02), D-DEP-14 (SRD MDL-18): a declaration
 // ConfigMap the operator may not write (here a foreign one of the same name)
 // holds the finalizer only until the bound; the release is reported.
 func TestL2WithdrawalBoundReleasesWhenTheDeclarationCannotBeRemoved(t *testing.T) {
@@ -921,7 +921,7 @@ func TestL2WithdrawalBoundReleasesWhenTheDeclarationCannotBeRemoved(t *testing.T
 	}, 20*time.Second, 50*time.Millisecond)
 }
 
-// D-DEP-13 (SRD MDL-16, PRL-02): a declaration ConfigMap a tenant marked
+// D-DEP-13 (SRD MDL-17, PRL-02): a declaration ConfigMap a tenant marked
 // immutable cannot lose pool.json, and the in-place withdrawal still ends at
 // its bound: withdrawnAt stands while the removal keeps failing. Without a
 // wired Pod, the ConfigMap is then deleted.

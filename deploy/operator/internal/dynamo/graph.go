@@ -511,7 +511,7 @@ func normalizeDGDComponent(
 			}
 		}
 	}
-	// D-DEP-10 (SRD MDL-01, MDL-13, PSA-08): spec.l2 makes the frontend the pool proxy.
+	// D-DEP-10 (SRD MDL-01, MDL-14, PSA-08): spec.l2 makes the frontend the pool proxy.
 	if wiring := l2.ResolveFrontendWiring(parentDGD); wiring != nil && normalized.ComponentType == commonconsts.ComponentTypeFrontend {
 		for _, template := range ComponentPodTemplates(normalized) {
 			main := GetMainContainerFromPodSpec(&template.Spec)
@@ -2463,7 +2463,7 @@ func generatePodSpecForComponent(
 			}
 		}
 	}
-	// D-DEP-10 (SRD MDL-01, MDL-13, PSA-08): direct rendering wires the same pool proxy.
+	// D-DEP-10 (SRD MDL-01, MDL-14, PSA-08): direct rendering wires the same pool proxy.
 	if wiring := l2.ResolveFrontendWiring(dynamoDeployment); wiring != nil && component.ComponentType == commonconsts.ComponentTypeFrontend {
 		for _, template := range ComponentPodTemplates(component) {
 			main := GetMainContainerFromPodSpec(&template.Spec)

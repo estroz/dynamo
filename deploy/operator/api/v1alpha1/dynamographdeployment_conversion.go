@@ -131,7 +131,7 @@ func ConvertFromDynamoGraphDeploymentSpec(src *DynamoGraphDeploymentSpec, dst *v
 		dst.Experimental = &v1beta1.DynamoGraphDeploymentExperimentalSpec{}
 		ConvertFromDynamoGraphDeploymentExperimentalSpec(src.Experimental, dst.Experimental)
 	}
-	// D-DEP-08 (SRD MDL-11): both versions share the L2 declaration type, so it maps natively.
+	// D-DEP-08 (SRD MDL-12): both versions share the L2 declaration type, so it maps natively.
 	dst.L2 = src.L2
 	dst.Env = src.Envs
 	if save != nil && len(src.PVCs) > 0 {
@@ -446,7 +446,7 @@ func ConvertToDynamoGraphDeploymentSpec(src *v1beta1.DynamoGraphDeploymentSpec, 
 		dst.Experimental = &DynamoGraphDeploymentExperimentalSpec{}
 		ConvertToDynamoGraphDeploymentExperimentalSpec(src.Experimental, dst.Experimental)
 	}
-	// D-DEP-08 (SRD MDL-11): both versions share the L2 declaration type, so it maps natively.
+	// D-DEP-08 (SRD MDL-12): both versions share the L2 declaration type, so it maps natively.
 	dst.L2 = src.L2
 	dst.Envs = src.Env
 

@@ -12,7 +12,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
-// D-DEP-08 (SRD MDL-11), D-PRL-02 (SRD PRL-02): spec.l2 and status.l2 are the
+// D-DEP-08 (SRD MDL-12), D-PRL-02 (SRD PRL-02): spec.l2 and status.l2 are the
 // same types in both versions and convert natively, with no preservation
 // payload, in both directions.
 func TestL2NativeConversion(t *testing.T) {

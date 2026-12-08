@@ -28,7 +28,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log"
 )
 
-// D-DEP-12 (SRD MDL-15, MDL-02, OBS-11): the frontends' membership is read
+// D-DEP-12 (SRD MDL-16, MDL-02, OBS-11): the frontends' membership is read
 // outside the DGD reconcile.
 //
 // Design note: the DGD controller has one worker and also runs rollouts,
@@ -170,7 +170,7 @@ func (o *Observer) Untrack(graph types.NamespacedName) {
 	delete(o.targets, graph)
 }
 
-// D-DEP-13 (SRD MDL-16, PRL-02): no reading begun before a declaration
+// D-DEP-13 (SRD MDL-17, PRL-02): no reading begun before a declaration
 // change counts after it, as in the Pylon Operator's Poller.
 //
 // Invalidate discards graph's Snapshot, its last good readings and the
@@ -415,7 +415,7 @@ func (o *Observer) record(ctx context.Context, graph types.NamespacedName, readi
 	}
 }
 
-// D-DEP-12 (SRD MDL-15): only Pods of the operator's own frontend workload are
+// D-DEP-12 (SRD MDL-16): only Pods of the operator's own frontend workload are
 // read: a Pod that merely carries the component labels can neither make a
 // pool look routable nor hold its removal.
 //

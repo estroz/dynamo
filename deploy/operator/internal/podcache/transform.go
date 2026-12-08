@@ -92,7 +92,7 @@ func projectSpec(in corev1.PodSpec) corev1.PodSpec {
 		InitContainers: projectInitContainers(in.InitContainers),
 		// Topology label discovery inspects DownwardAPI label field paths.
 		Volumes: projectTopologyVolumes(in.Volumes),
-		// D-DEP-13 (SRD MDL-16): the L2 reconciler keeps a withdrawn declaration
+		// D-DEP-13 (SRD MDL-17): the L2 reconciler keeps a withdrawn declaration
 		// while a frontend Pod still runs as the pool identity.
 		ServiceAccountName: in.ServiceAccountName,
 	}
@@ -108,7 +108,7 @@ func projectContainers(in []corev1.Container) []corev1.Container {
 			Name:    in[i].Name,
 			Command: in[i].Command,
 			Args:    in[i].Args,
-			// D-DEP-12 (SRD MDL-15): the L2 membership scrape finds the frontend's
+			// D-DEP-12 (SRD MDL-16): the L2 membership scrape finds the frontend's
 			// named HTTP port.
 			Ports: projectContainerPorts(in[i].Ports),
 		}
@@ -184,7 +184,7 @@ func projectStatus(in corev1.PodStatus) corev1.PodStatus {
 		// Failover, DGDR diagnostics, and Recreate drain barriers require the
 		// lifecycle phase.
 		Phase: in.Phase,
-		// D-DEP-12 (SRD MDL-15): the L2 membership scrape reads frontend metrics
+		// D-DEP-12 (SRD MDL-16): the L2 membership scrape reads frontend metrics
 		// at the Pod IP.
 		PodIP: in.PodIP,
 		// Model endpoint classification requires Ready; Snapshot-aware GMS
@@ -247,7 +247,7 @@ func projectLastTerminationState(in corev1.ContainerState) corev1.ContainerState
 
 func projectContainerState(in corev1.ContainerState) corev1.ContainerState {
 	out := corev1.ContainerState{}
-	// D-DEP-12 (SRD MDL-15): the L2 status bound for a frontend that lists no
+	// D-DEP-12 (SRD MDL-16): the L2 status bound for a frontend that lists no
 	// Stargate replica counts from its container's start.
 	if in.Running != nil {
 		out.Running = &corev1.ContainerStateRunning{StartedAt: in.Running.StartedAt}

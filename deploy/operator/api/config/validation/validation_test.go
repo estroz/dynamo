@@ -419,7 +419,7 @@ func TestValidateKaiSchedulerName(t *testing.T) {
 	}
 }
 
-// D-DEP-10 (SRD MDL-13), D-DSC-02 (SRD DSC-02), D-SEC-02 (SRD SEC-L2-02): the platform L2
+// D-DEP-10 (SRD MDL-14), D-DSC-02 (SRD DSC-02), D-SEC-02 (SRD SEC-L2-02): the platform L2
 // settings form a configuration the frontend accepts.
 func TestValidateOperatorConfiguration_L2(t *testing.T) {
 	const pemBundle = "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n"

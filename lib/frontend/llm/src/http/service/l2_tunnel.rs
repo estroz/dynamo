@@ -39,7 +39,7 @@
 //!     may serve it;
 //!   - the `upstream_model_unregistered` refusal with scope `evict` only when the pool does not
 //!     declare it either: then no replica of the pool serves it.
-//! - SDD 3.5, D-PXY-06 (SRD PXY-09, MDL-08): a draining frontend answers every new tunnel request
+//! - SDD 3.5, D-PXY-06 (SRD PXY-09, MDL-09): a draining frontend answers every new tunnel request
 //!   with pool-link's `draining` refusal before the router; the tunnel client does the same for
 //!   streams that arrive after its own shutdown started.
 //! - SRD BKD-02 (stop work on cancellation): when Stargate stops or resets the stream, the router
@@ -364,7 +364,7 @@ impl TunnelHandler for FrontendTunnelHandler {
         let request_id = head.request_id().map(str::to_owned);
         let model = request_model(&head.headers).map(str::to_owned);
 
-        // D-PXY-06 (SRD PXY-09, MDL-08): a draining replica refuses before any work, so Stargate
+        // D-PXY-06 (SRD PXY-09, MDL-09): a draining replica refuses before any work, so Stargate
         // retries elsewhere instead of reading the readiness gate's 503 as "no worker".
         if !self.state.is_ready() {
             drop(body);

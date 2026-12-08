@@ -83,7 +83,7 @@
 //!   closing it would empty the Service for direct clients (for a whole Stargate outage, if one
 //!   is under way), although the frontend has been serving them throughout. Membership per
 //!   Stargate replica stays observable as a metric (`super::metrics`).
-//! - SDD 3.5, D-PXY-06 (SRD PXY-09, MDL-08) and D-PRL-02 (SRD PRL-02): on the frontend's shutdown
+//! - SDD 3.5, D-PXY-06 (SRD PXY-09, MDL-09) and D-PRL-02 (SRD PRL-02): on the frontend's shutdown
 //!   (SIGTERM cancels the runtime's endpoint token, the same token the HTTP listener drains on),
 //!   and on [`L2Tunnel::stop`], the role first reports every model draining on every control
 //!   stream and waits for Stargate's answer (`RelayRole::report_replica_draining`, bounded by
@@ -95,7 +95,7 @@
 //!   also hold the HTTP listener's drain, through its inflight tracking. An idle frontend's
 //!   listener drains at once and the entrypoint then calls [`L2Tunnel::stop`], which waits for
 //!   that same sequence and never cuts the report short.
-//! - SDD 5, D-DEP-12 (SRD MDL-15, OBS-11): every refusal in the relay role's status (a refused
+//! - SDD 5, D-DEP-12 (SRD MDL-16, OBS-11): every refusal in the relay role's status (a refused
 //!   announcement, a refused tunnel handshake such as `authentication failed` for a pool token
 //!   Stargate does not accept, or a discovery seed that refuses the token) is logged when it
 //!   first appears and once per change of reason, at `warn` for a configuration refusal, never
@@ -294,7 +294,7 @@ impl L2Links {
     }
 }
 
-// D-PXY-01 (SRD PXY-01, RES-07), D-PXY-06 (SRD PXY-09, MDL-08): the running tunnels.
+// D-PXY-01 (SRD PXY-01, RES-07), D-PXY-06 (SRD PXY-09, MDL-09): the running tunnels.
 /// The running L2 tunnels and their relay role. [`Self::stop`] shuts them down in order (draining
 /// report, then drain) and waits; dropping it cancels the tunnels at once (they still drain their
 /// in-flight requests on their own task, without the report).
@@ -399,7 +399,7 @@ fn any_member(status: &BTreeMap<String, MemberState>) -> bool {
     status.values().any(|state| *state == MemberState::Member)
 }
 
-// D-DEP-12 (SRD MDL-15, OBS-11): each refusal is logged on its first appearance, once per change
+// D-DEP-12 (SRD MDL-16, OBS-11): each refusal is logged on its first appearance, once per change
 // of reason, never once per retry.
 /// The refusal reason last logged for each Stargate replica (a [`RelayRole::status`] key: a
 /// Stargate ID, a server name, or pool-link's `discovery::SEED_STATUS_KEY`).
@@ -1076,7 +1076,7 @@ fn apply_while_withdrawn(
     rejoined
 }
 
-// D-PXY-06 (SRD PXY-09, MDL-08), D-PRL-02 (SRD PRL-02), D-PRL-03 (SRD PRL-03), D-PRL-06 (SRD
+// D-PXY-06 (SRD PXY-09, MDL-09), D-PRL-02 (SRD PRL-02), D-PRL-03 (SRD PRL-03), D-PRL-06 (SRD
 // DSC-11), D-PXY-05 (SRD PXY-08): the tunnels, the role's triggers, the declaration watch and the
 // membership gate, in one task.
 /// Runs the tunnels until the frontend shuts down or [`L2Tunnel::stop`] is called (then: the
@@ -1278,7 +1278,7 @@ async fn run_tunnel(task: TunnelTask) {
             };
 
             if !withdrawn {
-                // D-PRL-02 (SRD PRL-02), D-PXY-06 (SRD PXY-09, MDL-08): report draining while the
+                // D-PRL-02 (SRD PRL-02), D-PXY-06 (SRD PXY-09, MDL-09): report draining while the
                 // tunnels still serve, and wait for Stargate's answer (bounded), then drain them.
                 // Nothing else cancels the tunnels before this report is answered or its bound
                 // passed.
@@ -1359,7 +1359,7 @@ mod tests {
         }
     }
 
-    // D-DEP-12 (SRD MDL-15, OBS-11): a refusal is logged on its first appearance and on every
+    // D-DEP-12 (SRD MDL-16, OBS-11): a refusal is logged on its first appearance and on every
     // change of reason, never again while it stands (through `Joining` on a redial too), and
     // again after the replica was a member.
     #[test]

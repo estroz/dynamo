@@ -573,7 +573,7 @@ async fn opening(acceptor: &mut Acceptor) -> (Received, Received) {
     (hello, state)
 }
 
-// D-PRL-01 (SRD PRL-01, DSC-04, MDL-09), D-PRL-03 (SRD PRL-03), D-DSC-05 (SRD DSC-05, OBS-11),
+// D-PRL-01 (SRD PRL-01, DSC-04, MDL-10), D-PRL-03 (SRD PRL-03), D-DSC-05 (SRD DSC-05, OBS-11),
 // D-API-05 (SRD PRL-01, PRL-03): poolHello with the declaration, the handshake's identity and the
 // connected Stargate, then every declared model's state; models the pool does not declare are
 // not sent.
@@ -1608,7 +1608,7 @@ async fn go_away_drains_the_tunnel() {
     .await;
 }
 
-// D-PRL-02 (SRD PRL-02, DSC-07), D-PXY-06 (SRD PXY-09, MDL-08): a replica's shutdown reports every
+// D-PRL-02 (SRD PRL-02, DSC-07), D-PXY-06 (SRD PXY-09, MDL-09): a replica's shutdown reports every
 // model as draining (never withdraw, never a draining desired state), refuses new streams,
 // finishes the in-flight request, then finishes the control stream.
 #[tokio::test]
@@ -2260,7 +2260,7 @@ async fn a_withdrawn_refusal_sends_withdraw_on_the_other_streams() {
             ])
     })
     .await;
-    // D-DEP-12 (SRD MDL-15, OBS-11): both read as the bounded code `pool_withdrawn`.
+    // D-DEP-12 (SRD MDL-16, OBS-11): both read as the bounded code `pool_withdrawn`.
     for state in harness.role.status().values() {
         assert_eq!(state.refusal_code(), Some(REFUSAL_POOL_WITHDRAWN));
     }
@@ -2401,7 +2401,7 @@ async fn a_withdrawn_refusal_of_an_older_generation_is_superseded() {
     within(serving).await.unwrap();
 }
 
-// D-PRL-02 (SRD PRL-02, DSC-07), D-PXY-06 (SRD PXY-09, MDL-08): a replica that drains does not
+// D-PRL-02 (SRD PRL-02, DSC-07), D-PXY-06 (SRD PXY-09, MDL-09): a replica that drains does not
 // return to serving: when the declaration is recreated, it rejoins draining, whether it reported
 // draining before the withdraw or while withdrawn.
 #[tokio::test]
@@ -2585,7 +2585,7 @@ async fn an_undeclared_role_announces_nothing_until_its_first_declaration() {
             .is_err(),
         "no control frame"
     );
-    // D-DEP-12 (SRD MDL-15, OBS-11): its status says the role has no declaration (code `other`),
+    // D-DEP-12 (SRD MDL-16, OBS-11): its status says the role has no declaration (code `other`),
     // never that the pool was withdrawn.
     let role = harness.role.clone();
     wait_until("the stream's status", move || {
@@ -3001,7 +3001,7 @@ async fn go_away_stops_a_replica_tunnel_built_to_stop() {
     accepting.abort();
 }
 
-// D-DEP-12 (SRD MDL-15, OBS-11), D-SEC-05 (SRD PSA-09, PSA-10): a Stargate replica that refuses
+// D-DEP-12 (SRD MDL-16, OBS-11), D-SEC-05 (SRD PSA-09, PSA-10): a Stargate replica that refuses
 // the tunnel handshake (here the pool token: `authentication failed`) is `NotMember` with its
 // reason, the refusal code `not_authorized`, from the refused attempt on, under the replica's
 // server name (a NACK names no Stargate); a transient failure (a connection lost before any

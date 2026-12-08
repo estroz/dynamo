@@ -17,7 +17,7 @@
 //! - When [`ReplicaTunnel::run`] returns, the control hook forgets the replica
 //!   ([`crate::client::ControlStreamHook::forget`]): the relay's status keeps no entry for a
 //!   replica whose tunnel ended for good (D-PXY-05).
-//! - New (SDD 5, D-DEP-12; SRD MDL-15, OBS-11): a refused handshake is reported to the control
+//! - New (SDD 5, D-DEP-12; SRD MDL-16, OBS-11): a refused handshake is reported to the control
 //!   hook ([`crate::client::ControlStreamHook::refused`]), so a pool token Stargate does not
 //!   accept shows in the relay's status and the membership metrics, not only in the log.
 
@@ -110,7 +110,7 @@ impl<H: TunnelHandler> ReplicaTunnel<H> {
         self
     }
 
-    // D-DEP-12 (SRD MDL-15, OBS-11): the name a refused handshake is reported under.
+    // D-DEP-12 (SRD MDL-16, OBS-11): the name a refused handshake is reported under.
     /// The Stargate ID this replica is listed under (the replica list's `stargateId`). A refused
     /// handshake carries no Stargate ID, so the control hook learns the refusal under this name
     /// ([`crate::client::ControlStreamHook::refused`]); without it, under the replica's server
@@ -205,7 +205,7 @@ impl<H: TunnelHandler> ReplicaTunnel<H> {
                             ConnectionEnd::Closed(error) => format!("connection closed: {error}"),
                         }
                     }
-                    // D-DEP-12 (SRD MDL-15, OBS-11), D-SEC-05 (SRD PSA-09, PSA-10): Stargate
+                    // D-DEP-12 (SRD MDL-16, OBS-11), D-SEC-05 (SRD PSA-09, PSA-10): Stargate
                     // answered and refused: that is this replica's status with it, at once.
                     Err(TunnelError::Rejected { reason }) => {
                         let name = self

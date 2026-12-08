@@ -10,7 +10,7 @@
 //! protocol version 2 it opens the control stream and runs it until the connection ends.
 //!
 //! Implements:
-//! - SDD 3.6, D-PRL-01 (SRD PRL-01, DSC-04, MDL-09): `poolHello` with the declaration
+//! - SDD 3.6, D-PRL-01 (SRD PRL-01, DSC-04, MDL-10): `poolHello` with the declaration
 //!   ([`PoolDeclaration`]: backend kind, features, routing key, models, desired state with
 //!   deadline, weight), the handshake's replica ID and incarnation, and a fresh revision; sent
 //!   first on each stream and again whenever an announced field changes.
@@ -57,7 +57,7 @@
 //!   [`RelayTiming::token_retry`] (5 s) until the presented token expires, unless Stargate
 //!   revoked the credential (it then ends the tunnel); one left unanswered ends the stream at
 //!   the liveness bound. The reason is logged, never the token.
-//! - SDD 5, D-DEP-12 (SRD MDL-15, MDL-02, OBS-11): Stargate's refusal reasons as a bounded code
+//! - SDD 5, D-DEP-12 (SRD MDL-16, MDL-02, OBS-11): Stargate's refusal reasons as a bounded code
 //!   ([`refusal_code`], [`MemberState::refusal_code`], [`REFUSAL_CODES`]), for the membership
 //!   metric label an operator reads into its status conditions; and the withdrawal's cause and
 //!   generation ([`RelayRole::withdrawal`]), so an operator sees when every replica has seen a

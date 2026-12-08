@@ -40,11 +40,11 @@
 //! - SDD 3.5, D-PXY-04 (SRD PXY-07): per-model requests in flight, awaiting first token and
 //!   generating, and input and output tokens, as the frontend already counts them; tunnel requests
 //!   pass through the same handlers and are counted with everything else.
-//! - SDD 3.5, D-PXY-05 (SRD PXY-08, MDL-02) and D-PXY-06 (SRD PXY-09, MDL-08): a model is active
+//! - SDD 3.5, D-PXY-05 (SRD PXY-08, MDL-02) and D-PXY-06 (SRD PXY-09, MDL-09): a model is active
 //!   while the model manager has it ready to serve and the frontend is not draining; from
 //!   `ServiceStage::Draining` on it is reported `draining`, and inactive once stopping. A declared
 //!   model this replica has not registered is reported inactive, every other value unknown.
-//! - SDD 3.6, D-PRL-01 (SRD PRL-01, DSC-04, MDL-09): with the pool's declared models
+//! - SDD 3.6, D-PRL-01 (SRD PRL-01, DSC-04, MDL-10): with the pool's declared models
 //!   ([`FrontendLoadSource::with_declared_models`]) the source emits exactly one share per
 //!   declared name. A declared alias gets the share of the model it resolves to
 //!   (`ModelManager::resolve_canonical_name`), because the frontend counts an alias's requests
@@ -252,7 +252,7 @@ impl FrontendLoadSource {
     }
 
     fn snapshot(&self) -> Vec<PoolShare> {
-        // D-PXY-05 (SRD PXY-08, MDL-02), D-PXY-06 (SRD PXY-09, MDL-08): a draining frontend still
+        // D-PXY-05 (SRD PXY-08, MDL-02), D-PXY-06 (SRD PXY-09, MDL-09): a draining frontend still
         // serves its in-flight requests, so its models are draining, not inactive; once stopping
         // they are inactive.
         let stage = self.state.service_stage();
@@ -379,7 +379,7 @@ mod tests {
         );
     }
 
-    // D-PXY-06 (SRD PXY-09, MDL-08): the service stage drives draining and admission.
+    // D-PXY-06 (SRD PXY-09, MDL-09): the service stage drives draining and admission.
     #[tokio::test]
     async fn draining_and_stopping_follow_the_service_stage() {
         let service = service_with_model("model-a");

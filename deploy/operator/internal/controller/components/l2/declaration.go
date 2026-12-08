@@ -260,7 +260,7 @@ func ResolveDeclaration(
 		return Resolution{Reason: v1beta1.DGDL2ReasonNotConfigured, Message: "L2 is not configured on this cluster: the operator has no l2.discoverySeed or l2.seed"}
 	}
 
-	// D-DEP-08 (SRD MDL-11): one DGD is one pool, proxied by its one frontend.
+	// D-DEP-08 (SRD MDL-12): one DGD is one pool, proxied by its one frontend.
 	frontends := 0
 	for i := range dgd.Spec.Components {
 		if dgd.Spec.Components[i].ComponentType == v1beta1.ComponentTypeFrontend {
@@ -271,13 +271,13 @@ func ResolveDeclaration(
 		return Resolution{Reason: v1beta1.DGDL2ReasonInvalid, Message: fmt.Sprintf("spec.l2 requires exactly one frontend component, found %d", frontends)}
 	}
 
-	// D-DEP-08 (SRD MDL-12), D-SEC-05 (SRD PSA-08, PSA-09): the routing key is the platform's, from the namespace.
+	// D-DEP-08 (SRD MDL-13), D-SEC-05 (SRD PSA-08, PSA-09): the routing key is the platform's, from the namespace.
 	routingKey := strings.TrimSpace(namespaceLabels[RoutingKeyLabel])
 	if routingKey == "" {
 		return Resolution{Reason: v1beta1.DGDL2ReasonNoRoutingKey, Message: fmt.Sprintf("namespace %q has no %s label; no pool is declared", dgd.Namespace, RoutingKeyLabel)}
 	}
 
-	// D-DEP-08 (SRD MDL-11): the owner's models, else the graph's served models.
+	// D-DEP-08 (SRD MDL-12): the owner's models, else the graph's served models.
 	names := spec.Models
 	if len(names) == 0 {
 		names = servedModels

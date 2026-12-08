@@ -1350,7 +1350,7 @@ async fn relay_status_entries_go_with_their_replica() {
     running.stop().await;
 }
 
-// D-DEP-12 (SRD MDL-15, OBS-11), D-SEC-05 (SRD PSA-09, PSA-10): refusals of the pool's
+// D-DEP-12 (SRD MDL-16, OBS-11), D-SEC-05 (SRD PSA-09, PSA-10): refusals of the pool's
 // credential show in the relay's status, not only in the log. The seed refuses the token first
 // (`UNAUTHENTICATED`): no replica is listed, and the seed's own entry says why, as
 // `not_authorized`. Once it answers, the entry goes; a listed replica that refuses the tunnel
@@ -1422,7 +1422,7 @@ async fn credential_refusals_of_the_seed_and_a_replica_are_statuses() {
     assert!(role.status().is_empty());
 }
 
-// D-DEP-12 (SRD MDL-15, OBS-11), D-DSC-04 (SRD DSC-09, RES-03): a seed that refuses the pool's
+// D-DEP-12 (SRD MDL-16, OBS-11), D-DSC-04 (SRD DSC-09, RES-03): a seed that refuses the pool's
 // token while a listed replica serves keeps the list and the tunnel; the refusal stays on the
 // follower's status, and the relay's status holds that replica only: the seed is no Stargate
 // replica, so it never counts in coverage while replicas are listed.

@@ -56,7 +56,7 @@ func RenderServiceAccount(dgd *v1beta1.DynamoGraphDeployment, imagePullSecrets [
 	return serviceAccount
 }
 
-// D-DEP-11 (SRD MDL-14, BKD-07): `pool.json` is the only key.
+// D-DEP-11 (SRD MDL-15, BKD-07): `pool.json` is the only key.
 //
 // RenderDeclarationConfigMap renders the declaration ConfigMap `<dgd>-l2`
 // holding file, the encoded declaration (RenderDeclarationFile). dgd must not
@@ -68,7 +68,7 @@ func RenderDeclarationConfigMap(dgd *v1beta1.DynamoGraphDeployment, file string)
 	}
 }
 
-// D-DEP-13 (SRD MDL-16, PRL-02): withdrawal removes the key, never the
+// D-DEP-13 (SRD MDL-17, PRL-02): withdrawal removes the key, never the
 // ConfigMap: a deleted ConfigMap leaves the mounted file in place.
 //
 // RenderWithdrawnDeclarationConfigMap renders the declaration ConfigMap with no
@@ -78,7 +78,7 @@ func RenderWithdrawnDeclarationConfigMap(dgd *v1beta1.DynamoGraphDeployment) *co
 	return &corev1.ConfigMap{ObjectMeta: objectMeta(dgd, DeclarationConfigMapName(dgd.Name))}
 }
 
-// D-DEP-08 (SRD MDL-12), D-DEP-10 (SRD MDL-13), D-DSC-02 (SRD DSC-02), D-SEC-02 (SRD SEC-L2-02): the
+// D-DEP-08 (SRD MDL-13), D-DEP-10 (SRD MDL-14), D-DSC-02 (SRD DSC-02), D-SEC-02 (SRD SEC-L2-02): the
 // per-environment settings, never the owner's.
 //
 // RenderPlatformConfigMap renders `<dgd>-l2-platform`: one key per platform
@@ -118,7 +118,7 @@ func DiscoveryRoleBindingName(dgdName string) string {
 	return ServiceAccountName(dgdName) + "-k8s-service-discovery"
 }
 
-// D-DEP-10 (SRD MDL-13): the frontend runs as the pool identity instead of the
+// D-DEP-10 (SRD MDL-14): the frontend runs as the pool identity instead of the
 // discovery ServiceAccount, so with Kubernetes discovery the pool identity is
 // bound to the same discovery Role.
 //

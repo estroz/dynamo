@@ -457,7 +457,7 @@ async fn a_seed_outage_keeps_the_tunnels() {
     env.tunnel.stop().await;
 }
 
-// D-PRL-02 (SRD PRL-02), D-PXY-06 (SRD PXY-09, MDL-08): on the frontend's shutdown every control
+// D-PRL-02 (SRD PRL-02), D-PXY-06 (SRD PXY-09, MDL-09): on the frontend's shutdown every control
 // stream reports every model draining, then the tunnel set drains every tunnel and the follower
 // stops.
 #[tokio::test]
@@ -714,7 +714,7 @@ async fn a_rejoin_dials_the_fresh_replica_list() {
 }
 
 // D-PRL-02 (SRD PRL-02, DSC-07), D-PRL-06 (SRD DSC-11), D-PXY-05 (SRD PXY-08), D-DEP-12 (SRD
-// MDL-15, OBS-11): with a discovery seed, a frontend whose declaration file does not exist at
+// MDL-16, OBS-11): with a discovery seed, a frontend whose declaration file does not exist at
 // start reads no seed and dials no listed replica, is ready for direct clients, and reports itself
 // withdrawn as `undeclared`; the first valid declaration dials every listed replica, which
 // announce it, and the frontend is no longer withdrawn.
@@ -785,7 +785,7 @@ async fn a_missing_declaration_dials_no_listed_replica_until_one_appears() {
     tunnel.stop().await;
 }
 
-// D-DEP-12 (SRD MDL-15, OBS-11), D-SEC-05 (SRD PSA-09, PSA-10): a seed that refuses the pool's
+// D-DEP-12 (SRD MDL-16, OBS-11), D-SEC-05 (SRD PSA-09, PSA-10): a seed that refuses the pool's
 // token (`UNAUTHENTICATED`, as Stargate answers a namespace its issuer registry does not bind)
 // lists no replica, so nothing is dialed; the membership metric shows the seed as `not_member`
 // with the refusal `not_authorized` within the first attempt, and the frontend is not ready. Once
@@ -845,7 +845,7 @@ async fn a_seed_that_refuses_the_token_shows_as_not_authorized() {
     tunnel.stop().await;
 }
 
-// D-DEP-12 (SRD MDL-15, OBS-11), D-DSC-04 (SRD DSC-09, RES-03): a seed that refuses the pool's
+// D-DEP-12 (SRD MDL-16, OBS-11), D-DSC-04 (SRD DSC-09, RES-03): a seed that refuses the pool's
 // token while a listed replica serves changes no membership series: the replica-state series show
 // only that replica, a member, and no `not_member`, so an operator's coverage counts Stargate
 // replicas only. The refusal stays on the follower's status, and the frontend stays ready.
@@ -1011,7 +1011,7 @@ fn reported_draining(control: &ControlPeer) -> bool {
     })
 }
 
-// D-PRL-02 (SRD PRL-02, DSC-07), D-PXY-05 (SRD PXY-08), D-DEP-12 (SRD MDL-15, OBS-11): one listed
+// D-PRL-02 (SRD PRL-02, DSC-07), D-PXY-05 (SRD PXY-08), D-DEP-12 (SRD MDL-16, OBS-11): one listed
 // Stargate replica holds the pool's tombstone and refuses the announcement with `pool withdrawn`
 // at N, which the membership metric shows as the refusal `pool_withdrawn`; the role withdraws at
 // N and sends `withdraw` at N to the other replica (which, restarted or new, has no tombstone);
@@ -1041,7 +1041,7 @@ async fn a_pool_withdrawn_refusal_withdraws_from_every_listed_replica() {
         connection_b.close_reason().is_none(),
         "B's tunnel closed before B answered the withdraw"
     );
-    // D-DEP-12 (SRD MDL-15, OBS-11): what an operator reads while the frontend waits: A refused
+    // D-DEP-12 (SRD MDL-16, OBS-11): what an operator reads while the frontend waits: A refused
     // the pool as withdrawn, B still counts it a member, and the role is withdrawn by a refusal
     // at the tombstone's generation.
     let metrics = get(&env.frontend, "/metrics").await.1;

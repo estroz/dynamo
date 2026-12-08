@@ -29,7 +29,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 )
 
-// D-DEP-13 (SRD MDL-16, PRL-02): a withdrawnAt from before the last
+// D-DEP-13 (SRD MDL-17, PRL-02): a withdrawnAt from before the last
 // declaration was left by a lost status write and restarts now; one from this
 // withdrawal stands, also while pool.json is still declared, so a removal that
 // keeps failing cannot push the bound out.
@@ -171,7 +171,7 @@ func refuseDeclarationUpdate(ctx context.Context, kube client.WithWatch, object 
 	return kube.Update(ctx, object, opts...)
 }
 
-// D-DEP-13 (SRD MDL-16): the retained declaration's requeue backs off with
+// D-DEP-13 (SRD MDL-17): the retained declaration's requeue backs off with
 // the time since the withdrawal started, between the status interval and
 // five minutes.
 func TestL2RetentionRequeueBacksOff(t *testing.T) {
@@ -194,7 +194,7 @@ func TestL2RetentionRequeueBacksOff(t *testing.T) {
 	}
 }
 
-// D-DEP-12 (SRD MDL-15, MDL-02, OBS-11): the Pylon Operator's condition
+// D-DEP-12 (SRD MDL-16, MDL-02, OBS-11): the Pylon Operator's condition
 // events: one per L2 condition status or reason change, Normal when it
 // becomes True, Warning when it becomes False or changes reason while False,
 // none for Unknown, a new message or a removed condition.
@@ -251,7 +251,7 @@ func TestL2ConditionTransitionEvents(t *testing.T) {
 	}
 }
 
-// D-DEP-13 (SRD MDL-16, PRL-02): removing pool.json discards every reading
+// D-DEP-13 (SRD MDL-17, PRL-02): removing pool.json discards every reading
 // begun before it, also when the server applied the removal but the client
 // saw it fail, so only a pass begun after the removal releases the
 // finalizer; a removal that succeeded is reported with PoolWithdrawing.
@@ -355,7 +355,7 @@ func saveDeclarationThenFail(ctx context.Context, kube client.WithWatch, object 
 	return nil
 }
 
-// D-DEP-12 (SRD MDL-15, OBS-11): a new generation's frontends are judged
+// D-DEP-12 (SRD MDL-16, OBS-11): a new generation's frontends are judged
 // only by readings begun after it was written, and a pool declared again
 // after an in-place withdrawal is Unknown with reason Pending, never a stale
 // False, until a read shows a member or the grace passes; a declaration
@@ -449,7 +449,7 @@ func TestL2NewGenerationInvalidatesReadings(t *testing.T) {
 	}
 }
 
-// D-DEP-13 (SRD MDL-16): a DGD whose status.l2 was lost, without spec.l2 or
+// D-DEP-13 (SRD MDL-17): a DGD whose status.l2 was lost, without spec.l2 or
 // the finalizer, still retires the pool's objects it controls once no wired
 // Pod runs, and keeps them while one does; a graph without them is left
 // alone.
@@ -513,7 +513,7 @@ func TestL2StatusLossStillRetiresThePoolObjects(t *testing.T) {
 	}
 }
 
-// D-DEP-12 (SRD MDL-15, OBS-11): an Unknown L2Routable is requeued with a
+// D-DEP-12 (SRD MDL-16, OBS-11): an Unknown L2Routable is requeued with a
 // backoff from the time it has been Unknown, between one and four status
 // intervals, and never later than the next set time (the end of a
 // re-declaration window or of the DeclarationNotApplied grace); a known one
@@ -546,7 +546,7 @@ func TestL2UnknownRequeueBacksOff(t *testing.T) {
 	}
 }
 
-// D-DEP-12 (SRD MDL-15, OBS-11): the conditions the reconciler reports from
+// D-DEP-12 (SRD MDL-16, OBS-11): the conditions the reconciler reports from
 // the Observer. While the pool is not declared (refused, removed, during the
 // withdrawal and after) they are NotAccepted and NotRoutable whatever the
 // replicas report, with no requeue; a replica that has not applied the

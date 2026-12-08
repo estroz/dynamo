@@ -190,7 +190,7 @@ pub enum MemberState {
 }
 
 impl MemberState {
-    // D-DEP-12 (SRD MDL-15, MDL-02, OBS-11): the refusal as a bounded code, for status labels.
+    // D-DEP-12 (SRD MDL-16, MDL-02, OBS-11): the refusal as a bounded code, for status labels.
     /// For [`Self::NotMember`], its reason as one of [`crate::control::REFUSAL_CODES`]
     /// ([`crate::control::refusal_code`]); `None` for every other state.
     pub fn refusal_code(&self) -> Option<&'static str> {
@@ -403,7 +403,7 @@ impl Shared {
         });
     }
 
-    // D-DEP-12 (SRD MDL-15, OBS-11): a refusal without a control stream, as a status.
+    // D-DEP-12 (SRD MDL-16, OBS-11): a refusal without a control stream, as a status.
     /// Records that `stargate_id` refused this replica without a control stream (a handshake
     /// NACK, or the replica-list seed's credential refusal): its entry becomes
     /// `NotMember { reason }`. A control stream that is still running to that replica keeps its
@@ -451,7 +451,7 @@ impl Shared {
     }
 }
 
-// D-PRL-01 (SRD PRL-01, DSC-04, MDL-09): the relay role, one per pool proxy replica.
+// D-PRL-01 (SRD PRL-01, DSC-04, MDL-10): the relay role, one per pool proxy replica.
 /// The relay role of one pool proxy replica: the [`ControlStreamHook`] that runs the control
 /// stream of every tunnel connection the replica holds.
 ///
@@ -715,7 +715,7 @@ impl RelayRole {
         }
     }
 
-    // D-PRL-02 (SRD PRL-02, DSC-07), D-DEP-12 (SRD MDL-15, OBS-11): the withdrawal, for status.
+    // D-PRL-02 (SRD PRL-02, DSC-07), D-DEP-12 (SRD MDL-16, OBS-11): the withdrawal, for status.
     /// While the role is [`RolePhase::Withdrawn`]: why, and at which generation, read together.
     /// `None` when the role is not withdrawn. For an embedder's status and metrics: an operator
     /// tells from it when every replica has seen a deletion, and which replicas withdrew because
@@ -854,7 +854,7 @@ impl RelayRole {
         }
     }
 
-    // D-PRL-02 (SRD PRL-02, DSC-07), D-PXY-06 (SRD PXY-09, MDL-08): a replica's own shutdown.
+    // D-PRL-02 (SRD PRL-02, DSC-07), D-PXY-06 (SRD PXY-09, MDL-09): a replica's own shutdown.
     /// Starts this replica's shutdown: every control stream sends a `stateUpdate` reporting
     /// every declared model as `draining`, and keeps reporting them so. Stargate then sends this
     /// replica no new requests; the pool's other replicas take them. Neither `withdraw` nor a
@@ -1026,7 +1026,7 @@ impl ControlStreamHook for RelayRole {
         self.shared.forget_status(stargate_id);
     }
 
-    // D-DEP-12 (SRD MDL-15, OBS-11): a refused handshake (or seed) reads as a refusal at once.
+    // D-DEP-12 (SRD MDL-16, OBS-11): a refused handshake (or seed) reads as a refusal at once.
     fn refused(&self, stargate_id: &str, reason: &str) {
         self.shared.refuse(stargate_id, reason);
     }

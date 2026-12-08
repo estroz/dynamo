@@ -41,7 +41,7 @@
 //!   active one may have neither.
 //! - `weight`: optional, 0 to 100 (D-SG-25).
 //! - `generation`: optional, at least 1 (D-PRL-02, D-DEP-03). Set by the automation that
-//!   delivers the declaration, never written by the pool's owner (SRD MDL-12: the declaration
+//!   delivers the declaration, never written by the pool's owner (SRD MDL-13: the declaration
 //!   carries no L2 internals the owner must supply). An opaque number that rises whenever the
 //!   declaration is created or replaced; only its order is compared, and any value up to
 //!   `u64::MAX` is accepted. On Kubernetes the automation stamps the owning resource's creation
@@ -221,7 +221,7 @@ enum DesiredStateName {
 /// started, the same default as Stargate's (`PoolControlConfig::DEFAULT_DRAIN_DEADLINE`).
 pub const DEFAULT_POOL_DRAIN: Duration = Duration::from_secs(5 * 60);
 
-// D-PRL-01 (SRD PRL-01, DSC-04, MDL-09), D-PRL-06 (SRD DSC-11): the pool-level announcement.
+// D-PRL-01 (SRD PRL-01, DSC-04, MDL-10), D-PRL-06 (SRD DSC-11): the pool-level announcement.
 /// The pool's declaration: every field of `poolHello` that is the same on all of the pool's
 /// replicas.
 ///
@@ -250,7 +250,7 @@ pub struct PoolDeclaration {
     /// Ramp weight in percent, 0 to 100 (D-SG-25); `None` is unknown (Stargate reads 100).
     pub weight: Option<u8>,
     /// Generation of the declaration, at least 1 (D-PRL-02): set by the automation that
-    /// delivers it, never written by the pool's owner (SRD MDL-12). An opaque number that rises
+    /// delivers it, never written by the pool's owner (SRD MDL-13). An opaque number that rises
     /// whenever the declaration is created or replaced (D-DEP-03), compared only by order; on
     /// Kubernetes, the owning resource's creation time in Unix milliseconds (not
     /// `metadata.generation`, which restarts at 1 on recreation). Sent in every `poolHello` and
@@ -446,7 +446,7 @@ impl PoolDeclaration {
         self.models.iter().map(|model| model.name.clone()).collect()
     }
 
-    // D-PRL-01 (SRD PRL-01, DSC-04, MDL-09), D-DSC-05 (SRD DSC-05, OBS-11): the frame.
+    // D-PRL-01 (SRD PRL-01, DSC-04, MDL-10), D-DSC-05 (SRD DSC-05, OBS-11): the frame.
     /// The `poolHello` for one control stream: this declaration plus the stream's replica ID and
     /// incarnation (the handshake's), `revision`, and the connected Stargate IDs (at most
     /// `MAX_CONNECTED_STARGATES`; more are left out).

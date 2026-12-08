@@ -393,7 +393,7 @@ async fn cancellation_before_the_head_kills_the_request() {
     tunnel.stop().await;
 }
 
-// D-PXY-06 (SRD PXY-09, MDL-08): on the frontend's shutdown the tunnel refuses new requests
+// D-PXY-06 (SRD PXY-09, MDL-09): on the frontend's shutdown the tunnel refuses new requests
 // with `draining` while an in-flight response finishes.
 #[tokio::test]
 async fn shutdown_drains_the_tunnel() {
@@ -438,7 +438,7 @@ async fn shutdown_drains_the_tunnel() {
     tunnel.stop().await;
 }
 
-// D-PXY-06 (SRD PXY-09, MDL-08): once the frontend itself drains (its HTTP listener got the
+// D-PXY-06 (SRD PXY-09, MDL-09): once the frontend itself drains (its HTTP listener got the
 // signal first), tunnel requests get the `draining` refusal instead of the readiness gate's 503.
 #[tokio::test]
 async fn draining_frontend_refuses_tunnel_requests() {
@@ -945,7 +945,7 @@ async fn load_changes_are_published() {
     tunnel.stop().await;
 }
 
-// D-PRL-02 (SRD PRL-02, DSC-07), D-PXY-06 (SRD PXY-09, MDL-08): on the frontend's shutdown the
+// D-PRL-02 (SRD PRL-02, DSC-07), D-PXY-06 (SRD PXY-09, MDL-09): on the frontend's shutdown the
 // role reports every declared model draining before the tunnel closes, and never withdraws.
 #[tokio::test]
 async fn shutdown_reports_draining_before_closing() {
@@ -1485,7 +1485,7 @@ async fn withdrawn(generation: Option<u64>) -> Withdrawn {
 #[tokio::test]
 async fn a_higher_generation_rejoins_after_a_withdraw() {
     let env = withdrawn(Some(GENERATION)).await;
-    // D-DEP-12 (SRD MDL-15, OBS-11): this replica saw the deletion.
+    // D-DEP-12 (SRD MDL-16, OBS-11): this replica saw the deletion.
     assert_eq!(
         withdrawal_metrics(&env.frontend).await,
         (Some("deleted".to_owned()), GENERATION)
@@ -1709,7 +1709,7 @@ async fn a_pool_withdrawn_refusal_withdraws_until_a_higher_generation() {
 #[tokio::test]
 async fn a_generationless_withdrawal_waits_for_a_generation() {
     let env = withdrawn(None).await;
-    // D-DEP-12 (SRD MDL-15, OBS-11): withdrawn without a generation.
+    // D-DEP-12 (SRD MDL-16, OBS-11): withdrawn without a generation.
     assert_eq!(
         withdrawal_metrics(&env.frontend).await,
         (Some("deleted".to_owned()), 0)
@@ -1866,7 +1866,7 @@ async fn metrics_with(frontend: &Frontend, line: &str) -> String {
     .await
 }
 
-// D-DEP-12 (SRD MDL-15, OBS-11), D-SEC-05 (SRD PSA-09, PSA-10): a Stargate replica that refuses
+// D-DEP-12 (SRD MDL-16, OBS-11), D-SEC-05 (SRD PSA-09, PSA-10): a Stargate replica that refuses
 // the tunnel handshake (`authentication failed`: it does not accept the pool token) shows in the
 // membership metric as `not_member` with the refusal `not_authorized` within that attempt, before
 // the next one is answered; the frontend never joined, so it stays not ready. A later accepted

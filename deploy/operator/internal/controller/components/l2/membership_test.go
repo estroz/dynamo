@@ -82,7 +82,7 @@ dynamo_frontend_l2_withdrawn{cause="undeclared"} 0
 dynamo_frontend_l2_withdrawn_generation 1.7961192e+12
 `
 
-// D-DEP-12 (SRD MDL-15, MDL-02, OBS-11): the frontend's membership, refusal
+// D-DEP-12 (SRD MDL-16, MDL-02, OBS-11): the frontend's membership, refusal
 // codes and withdrawal are read by their exact names and labels, in both
 // shapes the frontend has exported; a state's samples are summed.
 func TestParseMembership(t *testing.T) {
@@ -123,7 +123,7 @@ dynamo_frontend_l2_withdrawn{cause="drained"} 1
 	}
 }
 
-// D-DEP-12 (SRD MDL-15, OBS-11): the production scraper reads /metrics from
+// D-DEP-12 (SRD MDL-16, OBS-11): the production scraper reads /metrics from
 // the main container's http port at the Pod IP, bounded in size, and follows
 // no redirect.
 func TestScrapeFrontendMembership(t *testing.T) {
@@ -171,7 +171,7 @@ func TestScrapeFrontendMembership(t *testing.T) {
 	require.Error(t, err)
 }
 
-// D-DEP-12 (SRD MDL-15, MDL-02, OBS-11): conditions from a pass. A failed
+// D-DEP-12 (SRD MDL-16, MDL-02, OBS-11): conditions from a pass. A failed
 // scrape is Unknown, never "not a member".
 func TestSnapshotConditions(t *testing.T) {
 	const declared = uint64(1796119200000)
@@ -377,7 +377,7 @@ func withdrawnMembership(cause string, generation uint64, member int64) ReplicaM
 	return ReplicaMembership{Proxy: true, Member: member, NotMember: 2, Withdrawal: &ReplicaWithdrawal{Cause: cause, Generation: generation}}
 }
 
-// D-DEP-13 (SRD MDL-16, PRL-02): removal waits for positive evidence from one
+// D-DEP-13 (SRD MDL-17, PRL-02): removal waits for positive evidence from one
 // pass that started after the withdrawal: the withdrawal gauges where the
 // frontend exports them, else membership of none.
 func TestSnapshotWithdrawn(t *testing.T) {
@@ -435,7 +435,7 @@ func TestSnapshotWithdrawn(t *testing.T) {
 	}
 }
 
-// D-DEP-13 (SRD MDL-16, PRL-02): a withdrawal at an unknown generation (0)
+// D-DEP-13 (SRD MDL-17, PRL-02): a withdrawal at an unknown generation (0)
 // never counts as left, as in the Pylon Operator; a replica that never had a
 // declaration has left whatever the generation.
 func TestReplicaLeftUnknownGeneration(t *testing.T) {
@@ -458,7 +458,7 @@ func TestReplicaLeftUnknownGeneration(t *testing.T) {
 	}
 }
 
-// D-DEP-12 (SRD MDL-15, OBS-11): a pass whose refusal codes or withdrawal
+// D-DEP-12 (SRD MDL-16, OBS-11): a pass whose refusal codes or withdrawal
 // changed enqueues the graph; the same content does not.
 func TestSnapshotDigestSeesRefusalsAndWithdrawal(t *testing.T) {
 	base := PodReading{Pod: "f-0", UID: "uid-0", Running: true, Scraped: true, Membership: ReplicaMembership{Proxy: true, NotMember: 2,
@@ -486,7 +486,7 @@ func TestSnapshotDigestSeesRefusalsAndWithdrawal(t *testing.T) {
 	}
 }
 
-// D-DEP-12 (SRD MDL-15, MDL-02, OBS-11): inside the window after a
+// D-DEP-12 (SRD MDL-16, MDL-02, OBS-11): inside the window after a
 // re-declaration both conditions are Unknown with reason Pending until a
 // read shows a member or Stargate's refusal of the declared generation,
 // which end the window; Unknown readings are reported as they are.

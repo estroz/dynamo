@@ -645,7 +645,7 @@ func (v *dynamoGraphDeploymentValidation) validateDynamoGraphDeploymentSpec(
 		}
 	}
 
-	// D-DEP-08 (SRD MDL-11, MDL-12), D-DEP-10 (SRD MDL-13, PSA-08): one DGD is
+	// D-DEP-08 (SRD MDL-12, MDL-13), D-DEP-10 (SRD MDL-14, PSA-08): one DGD is
 	// one pool behind one frontend, and the operator owns that frontend's L2
 	// settings, flags and identity. The rules relate spec.l2 to sibling
 	// components and graph env, so they live with the spec. Graph env reaches
@@ -690,7 +690,7 @@ const (
 	l2OwnedArgMessage      = "--l2-* arguments, --router-session-affinity-mode and --router-session-affinity-ttl-secs are set by the operator when spec.l2 is set; tune affinity with spec.l2.sessionAffinity"
 )
 
-// D-DEP-10 (SRD MDL-13), D-SG-32 (SRD PXY-14): the operator owns the L2
+// D-DEP-10 (SRD MDL-14), D-SG-32 (SRD PXY-14): the operator owns the L2
 // settings and the soft session affinity (mode and TTL) of an L2 frontend; an
 // owner flag would win over its environment and could pin sessions hard. The
 // affinity table size stays the owner's.
