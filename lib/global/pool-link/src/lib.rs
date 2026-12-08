@@ -13,10 +13,10 @@
 //!
 //! | Module | SDD item | Purpose |
 //! |---|---|---|
-//! | [`wire`] | D-API-04, D-API-05 | Cap'n Proto frames: request streams, handshake v2, control stream |
+//! | [`wire`] | D-API-04, D-API-05, D-SG-23 | Cap'n Proto frames: request streams, handshake v2, control stream (protocol version 3: the `drain` frame) |
 //! | [`client`] | D-PXY-01, D-PXY-02 | Tunnel client: dial, SNI, QUIC config, handshake v2, stream dispatch to a handler, reconnects |
 //! | [`auth`] | D-SEC-03 | Pool token provider: projected token file, static token for tests |
-//! | [`control`] | D-PRL-01..06, D-PRL-08, D-SEC-03, D-DSC-05 | Relay role: announcement, state publication, token refresh, lifecycle on the control stream |
+//! | [`control`] | D-PRL-01..05, D-PRL-08, D-SEC-03, D-DSC-05, D-SG-23, D-PXY-06 | Relay role: announcement, state publication, token refresh, lifecycle, and the pool's drain from Stargate on the control stream |
 //! | [`names`] | D-PRL-07, D-SG-24 | Backend kinds and optimization feature names, with owning layers |
 //! | [`headers`] | D-PXY-12 | Header policy: internal headers, required headers, priority mapping |
 //! | [`refusal`] | D-API-10 | Error codes, refusal headers and the OpenAI error body |

@@ -105,7 +105,7 @@ impl<H: TunnelHandler> TunnelClient<H> {
 
     // D-API-05 (SRD PRL-01, PRL-03): seam for the control stream; nothing uses it in this slice.
     /// Sets the hook that runs the control stream on connections that negotiated protocol
-    /// version 2 (see [`ControlStreamHook`]). Without one, no control stream is opened.
+    /// version 2 or later (see [`ControlStreamHook`]). Without one, no control stream is opened.
     pub fn with_control_hook(mut self, hook: Arc<dyn ControlStreamHook>) -> Self {
         self.control = Some(hook);
         self

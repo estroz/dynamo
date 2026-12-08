@@ -7,7 +7,7 @@
 //! There are no separate relay replicas: the role runs inside every pool proxy replica (Pylon and
 //! the Dynamo frontend), and each replica reports only its own share (D-PRL-04). [`RelayRole`] is
 //! the tunnel client's [`crate::client::ControlStreamHook`]: on every connection that negotiated
-//! protocol version 2 it opens the control stream and runs it until the connection ends.
+//! protocol version 2 or later it opens the control stream and runs it until the connection ends.
 //!
 //! Implements:
 //! - SDD 3.6, D-PRL-01 (SRD PRL-01, DSC-04, MDL-10): `poolHello` with the declaration
