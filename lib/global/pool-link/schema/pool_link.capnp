@@ -107,10 +107,14 @@ struct ControlFrame {
         tokenRefresh @3 :TokenRefresh;  # proxy -> Stargate
         ack          @4 :Ack;           # Stargate -> proxy
         goAway       @5 :GoAway;        # Stargate -> proxy
+        drain        @6 :Drain;         # Stargate -> proxy, protocol version 3 and later
     }
 }
 
 enum DesiredState {
+    # Deprecated since protocol version 3 (SDD 0.62: D-SG-23, drains managed top-down; D-PRL-06
+    # retired): only `PoolHello.desiredState` used it, which writers no longer set. Kept, with
+    # every enumerant, so frames from older writers still decode (rule 1).
     unknown  @0;
     active   @1;
     draining @2;
@@ -133,7 +137,11 @@ struct PoolHello {
     models              @6 :List(ModelAnnouncement);
     desiredState        @7 :DesiredState;
     drainDeadlineUnixMs @8 :UInt64;
-    # 0 means no deadline (Stargate applies its default, D-SG-23).
+    # Deprecated since protocol version 3 (D-SG-23: drains are managed top-down; D-PRL-06
+    # retired). Writers leave both unset (`unknown`, 0) and readers ignore them: Stargate takes a
+    # pool's drain from the L2 control plane and tells the proxy with `drain`. Older writers
+    # announced the pool declaration's desired state and its drain deadline here (0: no
+    # deadline). Kept so their frames still decode (rule 1).
     weight              @9 :UInt8;
     # 0 to 100 percent (D-SG-25). Meaningful only when bit 0 of `presence` is set.
     connectedStargates  @10 :List(Text);
@@ -255,4 +263,19 @@ struct GoAway {
     # Stargate is shutting down (D-SG-21). Keep serving in-flight streams until the deadline.
     reason              @0 :Text;
     drainDeadlineUnixMs @1 :UInt64;
+}
+
+struct Drain {
+    # The pool's drain as this Stargate replica enforces it (D-SG-23, D-PXY-06; D-API-05).
+    # Stargate holds drains from the L2 control plane and sends this when the pool's control
+    # stream opens and whenever the pool's drain changes (state or deadline). Only to proxies
+    # that negotiated protocol version 3 or later (rule 4). Not acknowledged: the proxy sends no
+    # `ack` for it, and an `ack` answers only proxy frames.
+    draining       @0 :Bool;
+    # False: the pool is not draining (a drain ended, or none applies).
+    deadlineUnixMs @1 :UInt64;
+    # When continuing turns stop reaching the pool, Unix milliseconds; at or before now means at
+    # once. 0 when not draining.
+    names          @2 :List(Text);
+    # Names of the drain entries that select the pool, for logs; at most 64 (MAX_DRAIN_NAMES).
 }

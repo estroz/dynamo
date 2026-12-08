@@ -115,21 +115,45 @@ fn v1_construction_with_defaults_is_legacy() {
         ..Default::default()
     };
     assert!(ack.is_legacy());
-    assert_eq!(dynamo_pool_link::wire::PROTOCOL_VERSION, 2);
-    assert_eq!(
-        dynamo_pool_link::wire::negotiate_protocol_version(0),
-        Some(1)
-    );
-    assert_eq!(
-        dynamo_pool_link::wire::negotiate_protocol_version(1),
-        Some(1)
-    );
-    assert_eq!(
-        dynamo_pool_link::wire::negotiate_protocol_version(2),
-        Some(2)
-    );
-    assert_eq!(
-        dynamo_pool_link::wire::negotiate_protocol_version(7),
-        Some(2)
-    );
+}
+
+// D-API-04 (SRD SVC-04), D-API-05 (SRD DSC-11, PRL-01): the version gate. This build speaks 3
+// and still accepts 1 and 2 (the current and the two previous versions); an acceptor selects the
+// lower of the two sides, so a version 2 peer on either side gets version 2, and with it no
+// `drain` frame.
+#[test]
+fn protocol_versions_and_the_drain_gate() {
+    use dynamo_pool_link::wire::{
+        DRAIN_PROTOCOL_VERSION, LEGACY_PROTOCOL_VERSION, MIN_SUPPORTED_PROTOCOL_VERSION,
+        PROTOCOL_VERSION, negotiate_protocol_version,
+    };
+    assert_eq!(PROTOCOL_VERSION, 3);
+    assert_eq!(MIN_SUPPORTED_PROTOCOL_VERSION, LEGACY_PROTOCOL_VERSION);
+    assert_eq!(MIN_SUPPORTED_PROTOCOL_VERSION, 1);
+    assert_eq!(DRAIN_PROTOCOL_VERSION, 3);
+    for (offered, selected) in [(0, 1), (1, 1), (2, 2), (3, 3), (7, 3)] {
+        assert_eq!(
+            negotiate_protocol_version(offered),
+            Some(selected),
+            "offered {offered}"
+        );
+    }
+    let drain_sent = |offered| {
+        negotiate_protocol_version(offered).is_some_and(|version| version >= DRAIN_PROTOCOL_VERSION)
+    };
+    assert!(!drain_sent(0) && !drain_sent(1) && !drain_sent(2));
+    assert!(drain_sent(3) && drain_sent(4));
+}
+
+// D-SG-23 (SRD MDL-07, DSC-11), D-API-05 (SRD DSC-11): the names nvcf's Stargate uses to send the
+// pool's drain (slice B2), resolvable from the public paths.
+#[allow(unused_imports)]
+mod drain_names {
+    use dynamo_pool_link::wire::DRAIN_PROTOCOL_VERSION;
+    use dynamo_pool_link::wire::control::{ControlFrame, Drain, MAX_DRAIN_NAMES};
+
+    #[allow(dead_code)]
+    fn frame(deadline_unix_ms: u64, names: Vec<String>) -> ControlFrame {
+        ControlFrame::Drain(Drain::in_force(deadline_unix_ms, names))
+    }
 }

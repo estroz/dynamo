@@ -134,7 +134,7 @@ dynamo-kv-hashing = { path = "lib/router/kv-hashing", version = "1.8.0" }
 dynamo-kv-hints = { path = "lib/router/kv-hints", version = "1.8.0" }
 dynamo-kv-indexer = { path = "lib/router/kv-indexer", version = "1.8.0" }
 dynamo-global-common = { path = "lib/global/common", version = "1.8.0" }
-dynamo-pool-link = { path = "lib/global/pool-link", version = "1.8.0" }
+dynamo-pool-link = { path = "lib/global/pool-link", version = "1.8.1" }
 dynamo-global-router = { path = "lib/global/router", version = "1.8.0" }
 dynamo-global-router-store-dynamodb = { path = "lib/global/router-store-dynamodb", version = "1.8.0" }
 dynamo-http-server = { path = "lib/http-server", version = "1.8.0" }

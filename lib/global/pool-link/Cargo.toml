@@ -11,7 +11,13 @@
 [package]
 name = "dynamo-pool-link"
 description = "L2 pool link: tunnel wire format and client, control stream, pool state, refusal and header policy, conversation key"
-version.workspace = true
+# Its own version, not `version.workspace = true`: nvcf pins this crate exactly (`=1.8.x`) as the
+# identity of the L2 wire contract, and its release matrix folds that version into the contract
+# digest, so a wire change bumps this crate alone instead of every crate of the Dynamo workspace.
+# 1.8.1: tunnel protocol version 3, the `drain` control frame (D-SG-23, D-API-05). Keep the
+# `dynamo-pool-link` pin in the root Cargo.toml `[workspace.dependencies]` in step; the release
+# scripts leave an independent version alone (.github/scripts/apply_dev_version.py).
+version = "1.8.1"
 edition.workspace = true
 authors.workspace = true
 license.workspace = true

@@ -243,8 +243,8 @@ impl AcceptorState {
                 self.tokens_applied += 1;
                 None
             }
-            ControlFrame::Ack(_) | ControlFrame::GoAway(_) => {
-                Some("ack and goAway are sent by Stargate only".to_owned())
+            ControlFrame::Ack(_) | ControlFrame::GoAway(_) | ControlFrame::Drain(_) => {
+                Some("ack, goAway and drain are sent by Stargate only".to_owned())
             }
         }
     }

@@ -567,9 +567,13 @@ mod tests {
         )
     }
 
-    // D-API-04 (SRD SVC-04): v2 acks carry the session fields; v1 acks read as legacy.
+    // D-API-04 (SRD SVC-04): v2 and later acks carry the session fields and the selected version
+    // (3 from a Stargate that sends `drain`, 2 from one that does not); v1 acks read as legacy.
     #[test]
     fn ack_fields_become_the_session() {
+        let v3 = session(ack(3)).unwrap();
+        assert_eq!(v3.protocol_version, 3);
+        assert!(v3.control_stream_negotiated());
         let v2 = session(ack(2)).unwrap();
         assert_eq!(v2.protocol_version, 2);
         assert_eq!(v2.stargate_id.as_deref(), Some("stargate-us-east-0"));
@@ -607,12 +611,13 @@ mod tests {
             matches!(&error, TunnelError::Rejected { reason } if reason == "authentication failed")
         );
 
-        let error = session(ack(3)).unwrap_err();
+        // D-API-04 (SRD SVC-04): this build offers 3; a Stargate that selects more is refused.
+        let error = session(ack(PROTOCOL_VERSION + 1)).unwrap_err();
         assert!(matches!(
             error,
             TunnelError::UnsupportedVersion {
-                selected: 3,
-                offered: 2
+                selected: 4,
+                offered: 3
             }
         ));
     }

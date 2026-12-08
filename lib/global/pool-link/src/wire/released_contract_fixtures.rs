@@ -530,3 +530,43 @@ fn v2_capnp_fields_remain_declared() {
         );
     }
 }
+
+/// Fields protocol version 3 introduced: the `drain` control frame (D-SG-23, D-API-05). Pinned
+/// like [`V2_SCHEMA_FIELDS`]: not released yet, so not frozen fixtures, but a change is
+/// deliberate.
+const V3_SCHEMA_FIELDS: &[(&str, &str)] = &[
+    ("ControlFrame.union", "drain @6 :Drain;"),
+    ("Drain", "draining @0 :Bool;"),
+    ("Drain", "deadlineUnixMs @1 :UInt64;"),
+    ("Drain", "names @2 :List(Text);"),
+];
+
+/// Declarations deprecated in protocol version 3 (drains managed top-down, D-SG-23; D-PRL-06
+/// retired). Writers no longer set them, but they stay declared with their ordinals and every
+/// enumerant (rule 1), so hellos from version 2 writers still decode.
+const DEPRECATED_V3_SCHEMA_FIELDS: &[(&str, &str)] = &[
+    ("PoolHello", "desiredState @7 :DesiredState;"),
+    ("PoolHello", "drainDeadlineUnixMs @8 :UInt64;"),
+    ("DesiredState", "unknown @0;"),
+    ("DesiredState", "active @1;"),
+    ("DesiredState", "draining @2;"),
+];
+
+// D-API-05 (SRD DSC-11), D-SG-23 (SRD MDL-07, DSC-11): the v3 `drain` frame stays declared, and
+// the fields it deprecates are kept, not removed.
+#[test]
+fn v3_capnp_fields_remain_declared() {
+    let current = schema_fields(include_str!("../../schema/pool_link.capnp"));
+    for (scope, field) in V3_SCHEMA_FIELDS {
+        assert!(
+            current.contains(&(scope.to_string(), field.to_string())),
+            "v3 tunnel field `{field}` in {scope} is missing or changed"
+        );
+    }
+    for (scope, field) in DEPRECATED_V3_SCHEMA_FIELDS {
+        assert!(
+            current.contains(&(scope.to_string(), field.to_string())),
+            "deprecated field `{field}` in {scope} must stay declared for older writers"
+        );
+    }
+}

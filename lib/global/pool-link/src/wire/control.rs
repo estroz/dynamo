@@ -8,7 +8,8 @@
 //! Cap'n Proto messages, each one [`ControlFrame`]. The proxy sends [`PoolHello`] first and on any
 //! change of its announcement (D-PRL-01), then [`StateUpdate`]s, change-driven with a heartbeat
 //! (D-PRL-03), and [`Withdraw`] when its pool declaration is deleted (D-PRL-02). Stargate answers
-//! with [`Ack`] and, on shutdown, [`GoAway`] (D-SG-21). Membership rules are in SDD 3.3, D-SG-08.
+//! with [`Ack`], sends [`Drain`] with the pool's drain (D-SG-23, protocol version 3 and later),
+//! and, on shutdown, [`GoAway`] (D-SG-21). Membership rules are in SDD 3.3, D-SG-08.
 //! Incarnations are ordered (`wire` module docs, "Incarnation"): Stargate keeps the highest it has
 //! seen per replica ID and drops frames from lower ones. [`PoolHello`] must carry a replica ID and
 //! a non-zero incarnation.
@@ -24,7 +25,8 @@
 //!   segment table (not the 1 GB request-stream limit);
 //! - every list has an element limit ([`MAX_MODELS_PER_FRAME`], [`MAX_FEATURES`],
 //!   [`MAX_CONNECTED_STARGATES`], [`MAX_METADATA_ENTRIES_PER_MODEL`], [`MAX_PRIORITIES`],
-//!   [`MAX_STATS_LABELS`]), checked from the list pointer before any element is read.
+//!   [`MAX_STATS_LABELS`], [`MAX_DRAIN_NAMES`]), checked from the list pointer before any element
+//!   is read.
 //!
 //! The byte cap alone does not bound decoded memory: a list of zero-sized structs costs no bytes
 //! and one traversal word per element, so a 56-byte frame can declare 32,000 models. With the
@@ -53,8 +55,24 @@
 //!   SEL-04 forbids.
 //! - D-API-05 shows `withdraw` and `tokenRefresh` as `Text`; they are structs here so they can
 //!   gain fields compatibly.
+//!
+//! # Drains (protocol version 3; SDD 3.4, D-SG-23; SDD 3.5, D-PXY-06)
+//!
+//! Drains are managed top-down (SDD 0.62): Stargate holds each pool's drain from the L2 control
+//! plane and enforces it whatever the pool reports, and tells every connected proxy replica with
+//! [`ControlFrame::Drain`]: when the pool's control stream opens, and whenever the pool's drain
+//! changes (state or deadline). Stargate sends it only on a tunnel that negotiated
+//! [`crate::wire::DRAIN_PROTOCOL_VERSION`] (3) or later, so a proxy of protocol version 2 never
+//! sees the new union member (schema rule 4). The proxy acknowledges nothing: `ack` answers proxy
+//! frames only, and a proxy never sends `drain` (Stargate treats one as a protocol violation).
+//!
+//! Deprecated since version 3: [`PoolHello::desired_state`], [`PoolHello::drain_deadline_unix_ms`]
+//! and [`DesiredState`], the bottom-up path in which the pool declaration's desired state was
+//! announced (D-PRL-06, retired). They stay in the schema and in this codec, so frames from older
+//! writers decode, but writers leave them `None` (on the wire `unknown` and 0) and Stargate
+//! ignores them.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use bytes::Bytes;
@@ -92,6 +110,9 @@ pub const MAX_METADATA_ENTRIES_PER_MODEL: usize = 64;
 pub const MAX_PRIORITIES: usize = 64;
 /// Most labels in [`ModelStats::stats_capabilities`] and in [`ModelStats::stats_sources`].
 pub const MAX_STATS_LABELS: usize = 64;
+/// Most drain entry names in one [`Drain`] (64). The names are for logs only; a writer with more
+/// matching entries sends the first 64 in sorted order ([`Drain::in_force`] does).
+pub const MAX_DRAIN_NAMES: usize = 64;
 
 const CAPNP_BYTES_PER_WORD: usize = 8;
 
@@ -121,6 +142,9 @@ pub enum ControlFrame {
     Ack(Ack),
     /// Stargate to proxy: Stargate is draining (D-SG-21).
     GoAway(GoAway),
+    /// Stargate to proxy: the pool's drain (D-SG-23). Protocol version 3 and later only
+    /// ([`crate::wire::DRAIN_PROTOCOL_VERSION`]); not acknowledged.
+    Drain(Drain),
 }
 
 impl fmt::Display for ControlFrame {
@@ -132,15 +156,18 @@ impl fmt::Display for ControlFrame {
             Self::TokenRefresh(_) => "TokenRefresh",
             Self::Ack(_) => "Ack",
             Self::GoAway(_) => "GoAway",
+            Self::Drain(_) => "Drain",
         })
     }
 }
 
-/// Desired state from the pool declaration (D-PRL-06, D-SG-23).
+/// Deprecated since protocol version 3: the pool's desired state, as older proxies announced it
+/// from their pool declaration in [`PoolHello::desired_state`].
 ///
-/// This is the pool's declared state, never one replica's: a replica that is shutting down keeps
-/// announcing the pool's state and instead reports its own models as draining in a `StateUpdate`.
-/// Stargate drains the whole pool if any member announces `Draining`.
+/// Drains are managed top-down now (SDD 3.4, D-SG-23): Stargate takes a pool's drain from the L2
+/// control plane, ignores this value, and tells the proxy with [`ControlFrame::Drain`]. Kept, as
+/// the schema keeps `enum DesiredState`, so hellos from older writers still decode; writers do not
+/// set it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DesiredState {
     /// Take new and continuing conversations.
@@ -171,9 +198,13 @@ pub struct PoolHello {
     pub routing_key: Option<String>,
     /// Models the pool serves.
     pub models: Vec<ModelAnnouncement>,
-    /// Desired state; `None` when the writer did not say (Stargate then keeps its last value).
+    /// Deprecated since protocol version 3 (D-SG-23; D-PRL-06 retired): writers leave it `None`
+    /// (on the wire `unknown`) and Stargate ignores it. Decoded only so hellos from older
+    /// writers, which announced the pool declaration's desired state here, still read.
     pub desired_state: Option<DesiredState>,
-    /// Drain deadline in Unix milliseconds; `None` for no deadline (Stargate default applies).
+    /// Deprecated since protocol version 3, with [`Self::desired_state`]: writers leave it `None`
+    /// (on the wire 0) and Stargate ignores it. Older writers sent the declaration's drain
+    /// deadline here, Unix milliseconds.
     pub drain_deadline_unix_ms: Option<u64>,
     /// Ramp weight in percent, 0 to [`MAX_POOL_WEIGHT`] (D-SG-25); `None` means unknown, which
     /// Stargate treats as 100.
@@ -373,6 +404,63 @@ pub struct GoAway {
     pub drain_deadline_unix_ms: Option<u64>,
 }
 
+// D-SG-23 (SRD MDL-07, DSC-11, UC-3), D-API-05 (SRD DSC-11): the pool's drain, sent top-down.
+/// The pool's drain as the sending Stargate replica enforces it: draining or not, the deadline,
+/// and the names of the drain entries that select the pool. Stargate sends it when the pool's
+/// control stream opens and whenever the pool's drain changes (state or deadline), only on
+/// tunnels that negotiated [`crate::wire::DRAIN_PROTOCOL_VERSION`] or later. Each frame replaces
+/// the previous one of the same control stream.
+///
+/// While a pool drains, Stargate places no new conversations on it and keeps sending its
+/// continuing turns until the deadline (D-SG-23). The proxy reports its models as draining to
+/// that Stargate replica and keeps admitting what reaches it (D-PXY-06).
+///
+/// Invariants, checked on write and on read: a drain that is not in force carries no deadline;
+/// a deadline is never 0 (0 on the wire means none); at most [`MAX_DRAIN_NAMES`] names. Build one
+/// with [`Self::in_force`], or [`Default`] for no drain.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Drain {
+    /// Whether the pool drains. `false`: no drain applies (one ended, or none ever did).
+    pub draining: bool,
+    /// When continuing turns stop reaching the pool, Unix milliseconds; at or before the
+    /// reader's clock means at once (the eject case). `None` when not draining, or when a writer
+    /// sent none.
+    pub deadline_unix_ms: Option<u64>,
+    /// Names of the drain entries that select the pool, for logs. Free-form; at most
+    /// [`MAX_DRAIN_NAMES`].
+    pub names: Vec<String>,
+}
+
+impl Drain {
+    /// A drain in force until `deadline_unix_ms` (Unix milliseconds; a deadline of 0, long past
+    /// like any deadline before now, is sent as 1, since 0 on the wire means none), naming
+    /// `names`: sorted, without duplicates, and only the first [`MAX_DRAIN_NAMES`] kept, so the
+    /// frame always fits its limits.
+    pub fn in_force<I, S>(deadline_unix_ms: u64, names: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        let names: BTreeSet<String> = names.into_iter().map(Into::into).collect();
+        Self {
+            draining: true,
+            deadline_unix_ms: Some(deadline_unix_ms.max(1)),
+            names: names.into_iter().take(MAX_DRAIN_NAMES).collect(),
+        }
+    }
+
+    /// Checks the invariants of the type docs; the writer and the reader both apply it.
+    fn check(draining: bool, deadline_unix_ms: Option<u64>) -> Result<(), ProtocolError> {
+        match (draining, deadline_unix_ms) {
+            (_, Some(0)) => Err(violation(
+                "drain deadline 0: 0 means none, a deadline is at least 1",
+            )),
+            (false, Some(_)) => Err(violation("drain deadline without a drain in force")),
+            _ => Ok(()),
+        }
+    }
+}
+
 fn violation(message: impl Into<String>) -> ProtocolError {
     ProtocolError::ProtocolViolation(message.into())
 }
@@ -436,7 +524,9 @@ fn check_replica_identity(replica_id: &str, incarnation: u64) -> Result<(), Prot
 
 impl ControlFrame {
     /// Builds the Cap'n Proto message for this frame. Fails on values the schema cannot carry
-    /// meaningfully (weight over 100). Does not check the size cap; [`encode_control_frame`] does.
+    /// meaningfully (weight over 100, a generation or drain deadline of 0, a drain deadline
+    /// without a drain) and on lists over their limit. Does not check the size cap;
+    /// [`encode_control_frame`] does.
     pub fn to_builder(&self) -> Result<TypedBuilder<schema::control_frame::Owned>, ProtocolError> {
         let mut builder = typed_builder::<schema::control_frame::Owned>();
         let root = builder.get_root()?;
@@ -460,6 +550,19 @@ impl ControlFrame {
                 let mut out = root.init_go_away();
                 out.set_reason(&go_away.reason);
                 out.set_drain_deadline_unix_ms(go_away.drain_deadline_unix_ms.unwrap_or(0));
+            }
+            // D-SG-23 (SRD MDL-07, DSC-11): the pool's drain, checked before it is written.
+            Self::Drain(drain) => {
+                Drain::check(drain.draining, drain.deadline_unix_ms)?;
+                let mut out = root.init_drain();
+                out.set_draining(drain.draining);
+                out.set_deadline_unix_ms(drain.deadline_unix_ms.unwrap_or(0));
+                init_text_list(
+                    |len| out.reborrow().init_names(len),
+                    &drain.names,
+                    MAX_DRAIN_NAMES,
+                    "drain names",
+                )?;
             }
         }
         Ok(builder)
@@ -503,6 +606,18 @@ impl ControlFrame {
                 Self::GoAway(GoAway {
                     reason: protocol_text(go_away.get_reason()?, "goAway reason")?,
                     drain_deadline_unix_ms: nonzero(go_away.get_drain_deadline_unix_ms()),
+                })
+            }
+            // D-SG-23 (SRD MDL-07, DSC-11): a deadline only with a drain in force; the names are
+            // bounded before any is read.
+            Which::Drain(drain) => {
+                let drain = drain?;
+                let deadline_unix_ms = nonzero(drain.get_deadline_unix_ms());
+                Drain::check(drain.get_draining(), deadline_unix_ms)?;
+                Self::Drain(Drain {
+                    draining: drain.get_draining(),
+                    deadline_unix_ms,
+                    names: text_list(drain.get_names()?, MAX_DRAIN_NAMES, "drain names")?,
                 })
             }
         })
@@ -974,6 +1089,7 @@ mod tests {
                     metadata: Vec::new(),
                 },
             ],
+            // Deprecated fields, as an older writer sent them: they still round-trip.
             desired_state: Some(DesiredState::Draining),
             drain_deadline_unix_ms: Some(1_764_720_300_000),
             weight: Some(25),
@@ -1051,6 +1167,22 @@ mod tests {
                 drain_deadline_unix_ms: Some(1_764_720_600_000),
             }),
             ControlFrame::GoAway(GoAway::default()),
+            // D-SG-23 (SRD MDL-07, DSC-11): a drain in force, one ended, and none.
+            ControlFrame::Drain(Drain::in_force(
+                1_764_720_900_000,
+                ["driver-upgrade-cluster-a", "INC-1234"],
+            )),
+            ControlFrame::Drain(Drain {
+                draining: true,
+                deadline_unix_ms: None,
+                names: Vec::new(),
+            }),
+            ControlFrame::Drain(Drain {
+                draining: false,
+                deadline_unix_ms: None,
+                names: vec!["driver-upgrade-cluster-a".to_owned()],
+            }),
+            ControlFrame::Drain(Drain::default()),
         ]
     }
 
@@ -1541,6 +1673,84 @@ mod tests {
             decode_control_frame(&encoded),
             "unknown ControlFrame discriminant",
         );
+    }
+
+    // D-SG-23 (SRD MDL-07, DSC-11), D-API-05 (SRD DSC-11): `drain` is union member 6, as the
+    // schema numbers it; a reader of protocol version 2 does not know it, which is why Stargate
+    // sends it only at version 3 and later.
+    #[test]
+    fn drain_is_union_member_six() {
+        let encoded = encode_control_frame(&ControlFrame::Drain(Drain::default())).unwrap();
+        // Segment table (8 bytes) + root pointer (8 bytes); the discriminant comes next.
+        assert_eq!(u16::from_le_bytes([encoded[16], encoded[17]]), 6);
+        assert_eq!(crate::wire::DRAIN_PROTOCOL_VERSION, 3);
+        assert_eq!(ControlFrame::Drain(Drain::default()).to_string(), "Drain");
+    }
+
+    // D-SG-23 (SRD MDL-07, DSC-11), D-SG-17 (SRD SEC-L2-08): a deadline only with a drain in
+    // force and never 0; the names are bounded, on write and on read. `Drain::in_force` always
+    // builds a frame that fits.
+    #[test]
+    fn drain_invariants_are_enforced_both_ways() {
+        let frame = |draining, deadline_unix_ms, names: Vec<String>| {
+            ControlFrame::Drain(Drain {
+                draining,
+                deadline_unix_ms,
+                names,
+            })
+        };
+        assert_violation(
+            encode_control_frame(&frame(false, Some(5), Vec::new())),
+            "drain deadline without a drain in force",
+        );
+        assert_violation(
+            encode_control_frame(&frame(true, Some(0), Vec::new())),
+            "drain deadline 0",
+        );
+        let names = |count: usize| (0..count).map(|i| format!("drain-{i:03}")).collect();
+        assert_violation(
+            encode_control_frame(&frame(true, Some(5), names(MAX_DRAIN_NAMES + 1))),
+            "too many drain names",
+        );
+        let at_limit = frame(true, Some(5), names(MAX_DRAIN_NAMES));
+        assert_eq!(
+            decode_control_frame(&encode_control_frame(&at_limit).unwrap()).unwrap(),
+            at_limit
+        );
+
+        // Read side, written with the raw builder.
+        let raw = |draining: bool, deadline: u64, count: u32| {
+            let mut builder = typed_builder::<schema::control_frame::Owned>();
+            {
+                let mut drain = builder.get_root().unwrap().init_drain();
+                drain.set_draining(draining);
+                drain.set_deadline_unix_ms(deadline);
+                drain.init_names(count);
+            }
+            capnp::serialize::write_message_to_words(builder.borrow_inner())
+        };
+        assert_violation(
+            decode_control_frame(&raw(false, 5, 0)),
+            "drain deadline without a drain in force",
+        );
+        assert_violation(
+            decode_control_frame(&raw(true, 5, (MAX_DRAIN_NAMES + 1) as u32)),
+            "too many drain names",
+        );
+        assert_eq!(
+            decode_control_frame(&raw(true, 0, 0)).unwrap(),
+            frame(true, None, Vec::new()),
+            "a drain without a deadline decodes as one"
+        );
+
+        // `in_force`: sorted, without duplicates, the first MAX_DRAIN_NAMES; deadline 0 is 1.
+        let built = Drain::in_force(0, ["b", "a", "b"]);
+        assert_eq!(built.names, ["a", "b"]);
+        assert_eq!(built.deadline_unix_ms, Some(1));
+        let many = Drain::in_force(7, (0..200).rev().map(|i| format!("drain-{i:03}")));
+        assert_eq!(many.names.len(), MAX_DRAIN_NAMES);
+        assert_eq!(many.names[0], "drain-000");
+        encode_control_frame(&ControlFrame::Drain(many)).unwrap();
     }
 
     #[test]
