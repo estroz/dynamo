@@ -416,7 +416,8 @@ pub fn assert_draining_refusal(response: &TestResponse, request_id: &str) {
 /// highest revision applied. Answers can be held back ([`Self::accept_held`]), to observe the
 /// replica before Stargate counts it a member, or delayed ([`Self::delay_acks`]), to observe what
 /// the replica does while it waits for one. The peer records how many frames it had answered when
-/// the stream ended ([`Self::wait_ended`]).
+/// the stream ended ([`Self::wait_ended`]). It sends Stargate's own frames when a test says so
+/// ([`Self::send`], for example the pool's `drain`, D-SG-23), between two answers.
 pub struct ControlPeer {
     frames: Arc<Mutex<Vec<ControlFrame>>>,
     received: watch::Receiver<usize>,
@@ -429,6 +430,8 @@ pub struct ControlPeer {
     acked: Arc<std::sync::atomic::AtomicUsize>,
     /// `Some(frames answered)` once the stream from the replica ended.
     ended: watch::Receiver<Option<usize>>,
+    /// Frames Stargate sends on its own (not answers), written between two answers.
+    outbound: tokio::sync::mpsc::UnboundedSender<ControlFrame>,
 }
 
 impl ControlPeer {
@@ -462,6 +465,7 @@ impl ControlPeer {
         let (release, mut released) = watch::channel(false);
         let (ack_delay, delay) = watch::channel(Duration::ZERO);
         let (hello_refusal, refusal) = watch::channel(None::<String>);
+        let (outbound, mut outbound_rx) = tokio::sync::mpsc::unbounded_channel::<ControlFrame>();
         let log = frames.clone();
         let answered = acked.clone();
         tokio::spawn(async move {
@@ -469,7 +473,20 @@ impl ControlPeer {
                 return;
             }
             let (mut member, mut revision) = (false, 0u64);
-            while let Some(frame) = frames_rx.recv().await {
+            loop {
+                let frame = tokio::select! {
+                    biased;
+                    Some(own) = outbound_rx.recv() => {
+                        if write_control_frame(&mut send, &own).await.is_err() {
+                            return;
+                        }
+                        continue;
+                    }
+                    frame = frames_rx.recv() => frame,
+                };
+                let Some(frame) = frame else {
+                    break;
+                };
                 let rejected = match &frame {
                     ControlFrame::PoolHello(hello) => match refusal.borrow().clone() {
                         Some(reason) => {
@@ -523,7 +540,14 @@ impl ControlPeer {
             hello_refusal,
             acked,
             ended,
+            outbound,
         }
+    }
+
+    /// Sends `frame` as Stargate's own (for example `ControlFrame::Drain`), once the peer
+    /// answers ([`Self::release`]), between two answers.
+    pub fn send(&self, frame: ControlFrame) {
+        let _ = self.outbound.send(frame);
     }
 
     /// Refuses every later `poolHello` with `reason` (`None`: accept them again).

@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! L2 configuration of the Dynamo frontend: the `--l2-*` settings and the pool declaration file
-//! (SDD 3.5, D-PXY-13; SDD 3.6, D-PRL-01, D-PRL-06; SDD 3.7, D-DSC-02; SDD 4.7, D-SEC-02,
-//! D-SEC-03).
+//! (SDD 3.5, D-PXY-13; SDD 3.6, D-PRL-01, D-PRL-02; SDD 2.1, D-DEP-01; SDD 3.7, D-DSC-02; SDD 4.7,
+//! D-SEC-02, D-SEC-03).
 //!
 //! The Python launcher (`components/src/dynamo/frontend/frontend_args.py`) parses the flags, with
 //! the variables below as their defaults, and passes the result explicitly through the Python
@@ -60,7 +60,7 @@
 //! JSON, one object, unknown fields refused; read by pool-link
 //! (`dynamo_pool_link::control::read_declaration`, the one bounded reader and parser both pool
 //! proxies use, D-DEP-01), with this proxy's kind, `dynamo`, and at most 256 KiB. Every replica of the pool mounts the
-//! same file (the L2 pool chart's values or a field on the DGD's frontend, D-PRL-06), so every
+//! same file (the L2 pool chart's values or a field on the DGD's frontend, D-PRL-01), so every
 //! replica announces the same declaration:
 //!
 //! ```json
@@ -69,7 +69,6 @@
 //!   "features": ["kv_aware_selection"],
 //!   "routing_key": "team-a",
 //!   "models": [{"name": "Qwen/Qwen3-0.6B", "metadata": {"tier": "standard"}}],
-//!   "desired_state": "active",
 //!   "weight": 100,
 //!   "generation": 1796083200000
 //! }
@@ -83,7 +82,7 @@
 //! the declaration fits one `poolHello` with this replica's ID, so a bad file fails startup. The
 //! running tunnel watches the file and announces changes (`super::start`).
 //!
-//! A file that does not exist at start, in a directory that does (D-PRL-02, D-PRL-06; for
+//! A file that does not exist at start, in a directory that does (D-PRL-02, D-PRL-01; for
 //! example a ConfigMap volume whose key the operator has not written yet, or removed), does not
 //! fail startup: the frontend starts withdrawn. It announces nothing and dials no Stargate replica, `/health` is ready for direct
 //! clients (as after a withdraw, D-PXY-05), and the first valid declaration that appears joins,
@@ -123,8 +122,16 @@
 //! refuses its announcement with `pool withdrawn` (a sibling replica read the deletion first);
 //! it then closes its tunnels and follows the same rule.
 //!
-//! Design note (D-PRL-06): the SDD leaves the file format open; JSON is used because both proxies
-//! already link `serde_json` and a Helm value renders to it with `toJson`.
+//! The declaration has no desired state (SDD 0.62: D-PRL-06 retired). Drains are managed top-down:
+//! Stargate holds them from the L2 control plane and sends the pool's drain on each control
+//! stream (D-SG-23); the frontend reports its models draining to that Stargate replica and keeps
+//! serving what reaches it (`super::start`). Files rendered earlier carry
+//! `"desired_state": "active"`; pool-link accepts and ignores `desired_state`,
+//! `drain_started_unix_ms` and `drain_deadline_unix_ms` with any value, so they keep loading, and
+//! a `draining` value there drains nothing.
+//!
+//! Design note (D-PRL-01, D-DEP-01): the SDD leaves the file format open; JSON is used because both
+//! proxies already link `serde_json` and a Helm value renders to it with `toJson`.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -471,7 +478,8 @@ impl L2Settings {
             ));
         }
 
-        // D-PRL-06 (SRD DSC-11): pool-link's bounded reader, with the `poolHello` size check.
+        // D-PRL-01 (SRD PRL-01, DSC-04), D-DEP-01 (SRD PRC-03): pool-link's bounded reader, with
+        // the `poolHello` size check.
         // D-PRL-02 (SRD PRL-02, DSC-07): a file that does not exist yet, in a directory that
         // does (a ConfigMap volume without the key), starts the frontend withdrawn; a missing
         // directory (a mistyped path, a volume that was never mounted), and any other read or
@@ -870,8 +878,8 @@ mod tests {
         assert!(error.contains("does not fit one poolHello"), "{error}");
     }
 
-    // D-PRL-02 (SRD PRL-02, DSC-07), D-PRL-06 (SRD DSC-11): a declaration file that does not exist
-    // yet, in a directory that does, resolves without a declaration (the frontend starts
+    // D-PRL-02 (SRD PRL-02, DSC-07), D-PRL-01 (SRD PRL-01, DSC-04): a declaration file that does
+    // not exist yet, in a directory that does, resolves without a declaration (the frontend starts
     // withdrawn); its path is kept.
     #[test]
     fn a_missing_declaration_resolves_without_one() {
@@ -923,7 +931,8 @@ mod tests {
         assert!(message.contains(path.to_str().unwrap()), "{message}");
     }
 
-    // D-PRL-06 (SRD DSC-11): the file is read by pool-link's parser with this proxy's kind.
+    // D-PRL-01 (SRD PRL-01, DSC-04), D-DEP-01 (SRD PRC-03): the file is read by pool-link's parser
+    // with this proxy's kind.
     #[test]
     fn declaration_errors_fail_startup() {
         for (contents, expected) in [

@@ -627,8 +627,8 @@ impl RelayRoleBuilder {
             self.declaration.validate()?;
         }
         self.timing.validate()?;
-        // D-PRL-02 (SRD PRL-02, DSC-07), D-PRL-01 (SRD PRL-01, DSC-04): without a declaration there is
-        // nothing to announce: the role starts withdrawn.
+        // D-PRL-02 (SRD PRL-02, DSC-07), D-PRL-01 (SRD PRL-01, DSC-04): without a declaration there
+        // is nothing to announce: the role starts withdrawn.
         let phase = if self.undeclared {
             RolePhase::Withdrawn {
                 reason: NO_DECLARATION.to_owned(),
@@ -682,8 +682,8 @@ impl RelayRole {
         }
     }
 
-    // D-PRL-02 (SRD PRL-02, DSC-07), D-PRL-01 (SRD PRL-01, DSC-04): a proxy whose declaration file does
-    // not exist yet.
+    // D-PRL-02 (SRD PRL-02, DSC-07), D-PRL-01 (SRD PRL-01, DSC-04): a proxy whose declaration file
+    // does not exist yet.
     /// A builder for the role of a replica of a `backend_kind` pool whose declaration does not
     /// exist yet (for example a declaration file not mounted yet). The role starts
     /// [`RolePhase::Withdrawn`] with the reason [`NO_DECLARATION`] and no generation, and
