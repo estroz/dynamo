@@ -117,32 +117,67 @@ fn v1_construction_with_defaults_is_legacy() {
     assert!(ack.is_legacy());
 }
 
-// D-API-04 (SRD SVC-04), D-API-05 (SRD DSC-11, PRL-01): the version gate. This build speaks 3
-// and still accepts 1 and 2 (the current and the two previous versions); an acceptor selects the
-// lower of the two sides, so a version 2 peer on either side gets version 2, and with it no
-// `drain` frame.
+// D-API-04 (SRD SVC-04), D-API-05 (SRD DSC-11, PRL-01), D-PRL-09 (SRD PRL-01): the version gate.
+// This build speaks 4 (the separate relay) and the legacy 1 (PSA-13), and refuses 2 and 3 (the
+// embedded relay role, removed); an acceptor selects the lower of the two sides; `drain` and
+// `poolState` go only to version 4 streams.
 #[test]
-fn protocol_versions_and_the_drain_gate() {
+fn protocol_versions_and_the_relay_gate() {
     use dynamo_pool_link::wire::{
         DRAIN_PROTOCOL_VERSION, LEGACY_PROTOCOL_VERSION, MIN_SUPPORTED_PROTOCOL_VERSION,
-        PROTOCOL_VERSION, negotiate_protocol_version,
+        PROTOCOL_VERSION, RELAY_PROTOCOL_VERSION, is_supported_protocol_version,
+        negotiate_protocol_version,
     };
-    assert_eq!(PROTOCOL_VERSION, 3);
-    assert_eq!(MIN_SUPPORTED_PROTOCOL_VERSION, LEGACY_PROTOCOL_VERSION);
-    assert_eq!(MIN_SUPPORTED_PROTOCOL_VERSION, 1);
+    assert_eq!(PROTOCOL_VERSION, 4);
+    assert_eq!(RELAY_PROTOCOL_VERSION, 4);
+    assert_eq!(MIN_SUPPORTED_PROTOCOL_VERSION, RELAY_PROTOCOL_VERSION);
+    assert_eq!(LEGACY_PROTOCOL_VERSION, 1);
     assert_eq!(DRAIN_PROTOCOL_VERSION, 3);
-    for (offered, selected) in [(0, 1), (1, 1), (2, 2), (3, 3), (7, 3)] {
+    for (offered, selected) in [
+        (0, Some(1)),
+        (1, Some(1)),
+        (2, None),
+        (3, None),
+        (4, Some(4)),
+        (7, Some(4)),
+    ] {
         assert_eq!(
             negotiate_protocol_version(offered),
-            Some(selected),
+            selected,
             "offered {offered}"
         );
     }
-    let drain_sent = |offered| {
-        negotiate_protocol_version(offered).is_some_and(|version| version >= DRAIN_PROTOCOL_VERSION)
+    for version in [0, 1, 4] {
+        assert!(is_supported_protocol_version(version), "{version}");
+    }
+    for version in [2, 3, 5] {
+        assert!(!is_supported_protocol_version(version), "{version}");
+    }
+    const { assert!(RELAY_PROTOCOL_VERSION >= DRAIN_PROTOCOL_VERSION) };
+    let relay_stream = |offered| {
+        negotiate_protocol_version(offered).is_some_and(|version| version >= RELAY_PROTOCOL_VERSION)
     };
-    assert!(!drain_sent(0) && !drain_sent(1) && !drain_sent(2));
-    assert!(drain_sent(3) && drain_sent(4));
+    assert!(!relay_stream(0) && !relay_stream(1) && !relay_stream(3));
+    assert!(relay_stream(4) && relay_stream(5));
+}
+
+// D-PRL-09 (SRD PRL-03, PRL-04), D-PRL-03 (SRD PRL-03): the names nvcf's Stargate uses to read a
+// relay's pool state and to answer a hello with `joined`, resolvable from the public paths.
+#[allow(unused_imports, dead_code)]
+mod relay_names {
+    use dynamo_pool_link::wire::RELAY_PROTOCOL_VERSION;
+    use dynamo_pool_link::wire::control::{
+        Ack, ControlFrame, MAX_POOL_PROXIES, MAX_PROXY_STATES_PER_FRAME,
+        MAX_STATE_ENTRIES_PER_FRAME, PoolModelState, PoolState, ProxyState, RoleState,
+    };
+
+    fn joined(accepted_revision: u64) -> ControlFrame {
+        ControlFrame::Ack(Ack {
+            accepted_revision,
+            rejected_reason: None,
+            joined: true,
+        })
+    }
 }
 
 // D-SG-23 (SRD MDL-07, DSC-11), D-API-05 (SRD DSC-11): the names nvcf's Stargate uses to send the

@@ -1611,3 +1611,68 @@ async fn insecure_trust_with_a_token_is_warned_about() {
     let (_connection, _peer, _) = connect(&stargate, &verified, v2_ack()).await;
     assert!(!verified.warned_insecure_token());
 }
+
+// D-SG-21 (SRD RES-08, DSC-03, SVC-03): a pool proxy of protocol version 4 opens no control
+// stream, so it learns that a Stargate replica leaves from the connection close: the GoAway code
+// cancels the connection's go-away signal, and a replica tunnel built to stop after go-away
+// returns `GoneAway` instead of redialing. Any other close is a plain loss, redialed.
+#[tokio::test]
+async fn a_go_away_close_ends_a_tunnel_without_a_control_stream() {
+    let stargate = TestStargate::start();
+    let client = TunnelClient::new(stargate.config(), Echo).unwrap();
+
+    // The connection itself: the close code decides.
+    let (connection, peer, _) = connect(&stargate, &client, v2_ack()).await;
+    assert!(connection.session().control_stream_negotiated());
+    let went_away = connection.go_away_signal();
+    let (_shutdown, serving) = serve(connection);
+    peer.connection.close(
+        quinn::VarInt::from(wire::StreamStopCode::GoAway),
+        b"stargate shutting down",
+    );
+    let end = within(serving).await.unwrap();
+    assert!(
+        matches!(&end, ConnectionEnd::Closed(error) if is_go_away_close(error)),
+        "{end:?}"
+    );
+    assert!(went_away.is_cancelled());
+
+    let (connection, peer, _) = connect(&stargate, &client, v2_ack()).await;
+    let went_away = connection.go_away_signal();
+    let (_shutdown, serving) = serve(connection);
+    peer.connection
+        .close(quinn::VarInt::from(wire::StreamStopCode::Ok), b"bye");
+    let end = within(serving).await.unwrap();
+    assert!(
+        matches!(&end, ConnectionEnd::Closed(error) if !is_go_away_close(error)),
+        "{end:?}"
+    );
+    assert!(!went_away.is_cancelled(), "an ordinary close is no go-away");
+
+    // A replica tunnel built to stop returns after the go-away close and is not redialed.
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let endpoint = stargate.endpoint.clone();
+    let count = accepted.clone();
+    let accepting = tokio::spawn(async move {
+        while let Some(incoming) = endpoint.accept().await {
+            let Ok(connection) = incoming.await else {
+                continue;
+            };
+            count.fetch_add(1, Ordering::SeqCst);
+            let peer = Peer { connection };
+            peer.answer(v2_ack()).await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            peer.connection.close(
+                quinn::VarInt::from(wire::StreamStopCode::GoAway),
+                b"stargate shutting down",
+            );
+        }
+    });
+    let (replica, status) = client.replica(stargate.target()).unwrap();
+    let run = tokio::spawn(replica.stop_after_go_away().run(CancellationToken::new()));
+    assert_eq!(within(run).await.unwrap(), ReplicaEnd::GoneAway);
+    assert_eq!(*status.borrow(), ReplicaStatus::Stopped);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(accepted.load(Ordering::SeqCst), 1, "not redialed");
+    accepting.abort();
+}

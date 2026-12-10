@@ -61,8 +61,11 @@ pub enum TunnelError {
     /// `authentication failed`.
     #[error("Stargate rejected the tunnel handshake: {reason}")]
     Rejected { reason: String },
-    /// Stargate's ack selected a protocol version this client did not offer.
-    #[error("Stargate selected tunnel protocol version {selected}, above the offered {offered}")]
+    /// Stargate's ack selected a protocol version this client did not offer, or one it does not
+    /// speak (2 and 3, the embedded relay role, `crate::wire::is_supported_protocol_version`).
+    #[error(
+        "Stargate selected tunnel protocol version {selected}, which this client (offering {offered}) does not speak"
+    )]
     UnsupportedVersion { selected: u16, offered: u16 },
 }
 

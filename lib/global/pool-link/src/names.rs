@@ -15,6 +15,12 @@
 //!   recorded next to its name ([`Feature::owning_layer`]). Features are off by default; a pool's
 //!   declaration only makes a feature eligible, the model's configuration turns it on.
 //!
+//! - SDD 3.6, D-PRL-09 (SRD PRL-03, PRL-07): the serving roles of a disaggregated pool
+//!   ([`ROLE_PREFILL`], [`ROLE_DECODE`], [`SERVING_ROLES`]) the relay reports engine state for;
+//!   Stargate takes concurrency and KV capacity from [`ROLE_DECODE`]. A reader keeps a role name
+//!   it does not know and ignores it, so a role added later (for example an encode role) needs no
+//!   protocol version.
+//!
 //! Unknown feature names are not errors: a newer pool may declare a feature an older Stargate
 //! does not know yet (SRD SVC-04, N-2 window). [`parse_declared_features`] keeps the known ones,
 //! returns the unknown ones (the caller warns once per pool incarnation), so the pool is still
@@ -263,6 +269,15 @@ where
     }
     declared
 }
+
+// D-PRL-09 (SRD PRL-03, PRL-07): per-role state of disaggregated pools.
+/// The prefill role of a disaggregated pool (Dynamo's prefill workers).
+pub const ROLE_PREFILL: &str = "prefill";
+/// The decode role of a disaggregated pool (Dynamo's decode workers). Stargate takes a
+/// disaggregated pool's concurrency and KV capacity from this role (D-PRL-09).
+pub const ROLE_DECODE: &str = "decode";
+/// Every serving role name a relay reports, in a stable order.
+pub const SERVING_ROLES: [&str; 2] = [ROLE_PREFILL, ROLE_DECODE];
 
 #[cfg(test)]
 mod tests {

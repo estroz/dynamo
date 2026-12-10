@@ -417,7 +417,9 @@ pub(crate) fn session_from_ack(
     }
     // A v1 Stargate leaves the field at 0; both 0 and 1 mean the legacy protocol.
     let selected = ack.protocol_version.max(LEGACY_PROTOCOL_VERSION);
-    if selected > offered {
+    // D-PRL-09 (SRD PRL-01): versions 2 and 3 (the embedded relay role) are not spoken any more:
+    // a Stargate selecting one expects a control stream from every proxy.
+    if selected > offered || !crate::wire::is_supported_protocol_version(selected) {
         return Err(TunnelError::UnsupportedVersion { selected, offered });
     }
     let millis = |value: u32| (value > 0).then(|| Duration::from_millis(value.into()));
@@ -567,20 +569,17 @@ mod tests {
         )
     }
 
-    // D-API-04 (SRD SVC-04): v2 and later acks carry the session fields and the selected version
-    // (3 from a Stargate that sends `drain`, 2 from one that does not); v1 acks read as legacy.
+    // D-API-04 (SRD SVC-04): version 4 acks carry the session fields and the selected version;
+    // v1 acks read as legacy.
     #[test]
     fn ack_fields_become_the_session() {
-        let v3 = session(ack(3)).unwrap();
-        assert_eq!(v3.protocol_version, 3);
-        assert!(v3.control_stream_negotiated());
-        let v2 = session(ack(2)).unwrap();
-        assert_eq!(v2.protocol_version, 2);
-        assert_eq!(v2.stargate_id.as_deref(), Some("stargate-us-east-0"));
-        assert_eq!(v2.lease, Some(Duration::from_secs(30)));
-        assert_eq!(v2.heartbeat, Some(Duration::from_secs(1)));
-        assert_eq!(v2.incarnation, 7);
-        assert!(v2.control_stream_negotiated());
+        let v4 = session(ack(4)).unwrap();
+        assert_eq!(v4.protocol_version, 4);
+        assert_eq!(v4.stargate_id.as_deref(), Some("stargate-us-east-0"));
+        assert_eq!(v4.lease, Some(Duration::from_secs(30)));
+        assert_eq!(v4.heartbeat, Some(Duration::from_secs(1)));
+        assert_eq!(v4.incarnation, 7);
+        assert!(v4.control_stream_negotiated());
 
         for version in [0, 1] {
             let legacy = session(HandshakeAck {
@@ -611,14 +610,23 @@ mod tests {
             matches!(&error, TunnelError::Rejected { reason } if reason == "authentication failed")
         );
 
-        // D-API-04 (SRD SVC-04): this build offers 3; a Stargate that selects more is refused.
+        // D-API-04 (SRD SVC-04): this build offers 4; a Stargate that selects more is refused.
         let error = session(ack(PROTOCOL_VERSION + 1)).unwrap_err();
         assert!(matches!(
             error,
             TunnelError::UnsupportedVersion {
-                selected: 4,
-                offered: 3
+                selected: 5,
+                offered: 4
             }
         ));
+        // D-PRL-09 (SRD PRL-01): versions 2 and 3 ran the relay role in every proxy; a Stargate
+        // selecting one is refused rather than served without the control stream it expects.
+        for selected in [2, 3] {
+            let error = session(ack(selected)).unwrap_err();
+            assert!(
+                matches!(error, TunnelError::UnsupportedVersion { selected: s, offered: 4 } if s == selected),
+                "{error}"
+            );
+        }
     }
 }

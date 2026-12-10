@@ -258,6 +258,7 @@ impl AcceptorState {
             ControlFrame::Ack(_) | ControlFrame::GoAway(_) | ControlFrame::Drain(_) => {
                 Some("ack, goAway and drain are sent by Stargate only".to_owned())
             }
+            ControlFrame::PoolState(_) => Some("poolState is a relay's frame".to_owned()),
         }
     }
 }
@@ -357,6 +358,7 @@ impl Acceptor {
                         let ack = ControlFrame::Ack(crate::wire::control::Ack {
                             accepted_revision: revision,
                             rejected_reason: rejected.clone(),
+                            joined: false,
                         });
                         if write_control_frame(&mut send, &ack).await.is_err() {
                             return;

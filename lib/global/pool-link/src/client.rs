@@ -183,5 +183,5 @@ pub use replica::{ReplicaEnd, ReplicaStatus, ReplicaTunnel};
 pub(crate) use replica::{jittered_delay, random_unit};
 pub use serve::{
     ConnectionEnd, ControlContext, ControlStreamHook, DRAINING_RETRY_AFTER_MS, DrainReport,
-    MAX_DISCARD_BYTES, MAX_DISCARD_DURATION, TunnelConnection, draining_refusal,
+    MAX_DISCARD_BYTES, MAX_DISCARD_DURATION, TunnelConnection, draining_refusal, is_go_away_close,
 };
