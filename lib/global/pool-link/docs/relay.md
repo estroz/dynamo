@@ -20,7 +20,7 @@ D-PRL-03 (Q-12), D-SG-21, D-SG-23, D-API-05, D-SEC-02, D-SEC-05.
 | Every pool proxy ran the relay role (`control::RelayRole`) on a control stream of each tunnel | Only relay replicas (one Deployment per pool, at least 2) open control streams; `control::RelayRole` is gone, its code is `relay::Relay` |
 | Each proxy published its own share (`stateUpdate`); Stargate summed shares | Each relay replica publishes the whole pool keyed by proxy replica (`poolState`); Stargate keeps, per proxy replica, the newest fresh entry |
 | The proxy learned `goAway` on its control stream | A proxy has no control stream: Stargate closes the tunnel with `StreamStopCode::GoAway` after draining it (`client::is_go_away_close`) |
-| `drain` went to every proxy's control stream | `drain` goes to the relay's control streams; the relay reports the pool's active models as draining |
+| `drain` went to every proxy's control stream | `drain` goes to the relay's control streams; the relay reports the pool's active models as draining at the pool level only (proxy entries keep the proxy's own status) |
 | | The `poolHello` ack carries `joined` (Q-12): the relay then sends its full state at once; it also sends it every 30 s |
 | Negotiation accepted 1 to 3 | Accepts the legacy 1 (PSA-13 path, untouched) and 4; 2 and 3 are refused by both sides (`wire::negotiate_protocol_version`, `wire::is_supported_protocol_version`) |
 
@@ -68,13 +68,20 @@ The crate version stays the workspace version: the wire contract's identity is
     route on that tunnel with this state (wait for the new process's tunnel). An entry without
     an incarnation matches by replica ID alone.
   - `models: Vec<PoolModelState>`: each replaces this relay's pool-level state of that model:
-    `status` (readiness; `draining` while this Stargate replica drains the pool), `total`
+    `status` (readiness; `draining` for an active model while this Stargate replica drains the
+    pool: the relay's answer to its `drain`, at the pool level only), `total`
     (complete or absent, field by field; `total_observed_at_unix_ms` is the oldest source time:
     age it out by that), `roles` (prefill, decode; take concurrency and KV capacity from
     `names::ROLE_DECODE`; the relay already put the decode role's engine values in `total`).
     The relay never sends a total or role stats without a time (sources without one are absent),
     so a periodic full refresh never refreshes old values; a total with time 0 (no writer sends
     one) is stale, never "use the receipt time". An empty roster gives no proxy fields.
+  - Readiness combining (rule, D-PRL-09, D-SG-23): a proxy entry's model `status` is always the
+    proxy's own (a proxy's `draining` is its own shutdown: route nothing to it); the relay
+    answers this Stargate replica's `drain` at the pool level only. Inactive on either side
+    blocks; a fresh pool-wide `draining` admits continuing turns while this replica drains the
+    pool; an absent pool-wide value does not block a proxy that reports `active` (under a pool
+    drain such a model follows the proxies' own status).
   - No implicit refresh: unlike `stateUpdate`, the update's own `observed_at_unix_ms` refreshes
     nothing. Each entry carries its own times.
   - Limits checked on read: `MAX_POOL_PROXIES` (roster), `MAX_PROXY_STATES_PER_FRAME`,

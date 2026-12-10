@@ -1826,10 +1826,11 @@ async fn next_report_of(acceptor: &mut Acceptor, model: &str) -> PoolModelState 
 }
 
 // D-SG-23 (SRD MDL-07, DSC-11, UC-3): a drain from Stargate is reported as `draining` for every
-// active model, to that Stargate, at the pool level and in the proxy replica's entry, until a
-// drain that is not in force ends it; an inactive model stays inactive and admission is unchanged
-// (the proxies need no drain frame). The pool drain shows it, with the deadline and names, and
-// each `drain` frame is counted.
+// active model, to that Stargate, at the pool level only, until a drain that is not in force ends
+// it; the proxy replica's entry keeps the proxy's own status (a proxy's draining is its own
+// shutdown), an inactive model stays inactive and admission is unchanged (the proxies need no
+// drain frame). The pool drain shows it, with the deadline and names, and each `drain` frame is
+// counted.
 #[tokio::test]
 async fn a_pool_drain_is_reported_until_it_ends() {
     let harness = harness();
@@ -1849,14 +1850,28 @@ async fn a_pool_drain_is_reported_until_it_ends() {
     );
     let state = &update(&draining).models[0];
     assert_eq!(state.status, Some(ModelStatus::Draining));
-    let proxy = proxy_models(&draining).expect("the proxy replica's entry follows the drain");
-    assert_eq!(proxy[0].status, Some(ModelStatus::Draining));
-    assert_eq!(
-        proxy[0].admission,
-        Some(Admission::Open),
-        "admission is unchanged"
+    assert!(
+        proxy_models(&draining).is_none(),
+        "the proxy replica's entry does not change with the pool's drain"
     );
-    assert_eq!(proxy[1].status, Some(ModelStatus::Inactive));
+    {
+        let accepted = acceptor.state();
+        let proxy = accepted.proxies[PROXY]
+            .models
+            .as_ref()
+            .expect("the proxy replica's whole entry");
+        assert_eq!(
+            proxy[0].status,
+            Some(ModelStatus::Active),
+            "the proxy's own status"
+        );
+        assert_eq!(
+            proxy[0].admission,
+            Some(Admission::Open),
+            "admission is unchanged"
+        );
+        assert_eq!(proxy[1].status, Some(ModelStatus::Inactive));
+    }
     let expected = PoolDrain {
         deadline_unix_ms: Some(deadline),
         names: BTreeSet::from(["INC-1234".to_owned(), "driver-upgrade".to_owned()]),
@@ -1871,6 +1886,26 @@ async fn a_pool_drain_is_reported_until_it_ends() {
     let later = next_report_of(&mut acceptor, MODEL_A).await;
     assert_eq!(later.status, Some(ModelStatus::Draining));
     assert_eq!(later.total.unwrap().queue_size, Some(9));
+
+    // The proxy's own drain shows in its entry, apart from the pool's, and so does its end.
+    for own in [ModelStatus::Draining, ModelStatus::Active] {
+        harness.load.set_status(MODEL_A, own);
+        loop {
+            let received = acceptor.frame().await;
+            if let Some(models) = proxy_models(&received)
+                && models
+                    .iter()
+                    .any(|model| model.model == MODEL_A && model.status == Some(own))
+            {
+                break;
+            }
+        }
+        assert_eq!(
+            acceptor.state().shares[MODEL_A].status,
+            Some(ModelStatus::Draining),
+            "the pool level still answers the drain"
+        );
+    }
 
     // A new deadline changes the pool drain, and no model's status.
     acceptor.drain(Drain::in_force(deadline - 30_000, ["driver-upgrade"]));
