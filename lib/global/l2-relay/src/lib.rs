@@ -13,7 +13,7 @@
 //!
 //! | Module | SDD items | Purpose |
 //! |---|---|---|
-//! | [`config`] | 3.6 D-PRL-09; 5 D-DEP-10; 3.7 D-DSC-02; 4.7 D-SEC-02, D-SEC-03 | Flags and environment, checked: one Stargate target, explicit trust, the graph's namespaces (never the global one), pod-mode Kubernetes discovery |
+//! | [`config`] | 3.6 D-PRL-09; 5 D-DEP-10; 3.7 D-DSC-02; 4.7 D-SEC-02, D-SEC-03 | Flags and environment, checked: one Stargate target, explicit trust, the graph's namespaces (never the global one), pod-mode Kubernetes discovery; the production configuration check |
 //! | [`run`] | 3.6 D-PRL-09, D-PRL-01, D-PRL-02, D-PRL-03; 3.5 D-PXY-15; 3.7 D-DSC-03, D-DSC-04 | pool-link's relay core assembled: control streams, the feed, the declaration's lifecycle (withdraw, rejoin), readiness |
 //! | [`roster`] | 3.5 D-PXY-15 | The proxy roster from the frontend Service's EndpointSlices (`targetRef.uid`, pod IP and feed port) |
 //! | [`state`] | 3.6 D-PRL-09 | The pool-wide state: readiness (unknown absent, not ready inactive, ready active, LoRA per adapter), engine KV and concurrency complete or absent from KV-holding workers only, per role for disaggregated graphs, declared names matched to served names or aliases |
@@ -54,6 +54,7 @@
 //! | `L2_RELAY_FEED_PORT` (`--feed-port`) | the frontends' feed port (4434 suggested) | Their `DYN_L2_FEED_LISTEN` |
 //! | `L2_RELAY_DYNAMO_NAMESPACES` (`--dynamo-namespace`) | the DGD's component namespaces, comma-separated | As main's Pool Relay operator computes its sources; a DGD with `globalDynamoNamespace` is refused (render nothing, and the relay refuses `dynamo`) |
 //! | `L2_RELAY_REPLICA_ID` (`--replica-id`) | optional | Default `POD_UID` |
+//! | `L2_RELAY_PRODUCTION_CONFIG_CHECK` (`--production-config-check`) | `true` in production | Refuses to start on a development-only setting and names every one: an `http` seed, `L2_RELAY_STARGATE_INSECURE`, `L2_RELAY_FEED_INSECURE`, no `L2_RELAY_STARGATE_TOKEN`, a replica ID that is not the pod UID (D-SEC-02, see [`config`]) |
 //! | `L2_RELAY_HTTP_PORT` (`--http-port`) | 8080 (default) | `/metrics`, `/health`, `/live` |
 //! | `L2_RELAY_FULL_REFRESH_SECS`, `L2_RELAY_SOURCE_FRESHNESS_SECS`, `L2_RELAY_DECLARATION_POLL_MS` | optional | 30 s, 5 s, 5000 ms |
 //! | `L2_RELAY_STARGATE_INSECURE`, `L2_RELAY_FEED_INSECURE`, `L2_RELAY_STARGATE` (with `L2_RELAY_STARGATE_SERVER_NAME`) | development only | Skip verification; one Stargate replica without the list |
@@ -80,7 +81,9 @@
 //!
 //! `DYN_L2_FEED_LISTEN=4434`, `DYN_L2_FEED_CERT_PATH` and `DYN_L2_FEED_KEY_PATH` (a certificate
 //! for `<frontend service>.<namespace>.svc` from the feed CA, mounted from a Secret),
-//! `DYN_L2_FEED_RELAY_ACCOUNT=<namespace>/<dgd>-l2-relay`; container port 4434/UDP; a
+//! `DYN_L2_FEED_RELAY_ACCOUNT=<namespace>/<dgd>-l2-relay`, and in production
+//! `DYN_L2_PRODUCTION_CONFIG_CHECK=true` (`--l2-production-config-check`, D-SEC-02, the
+//! frontend's counterpart of the relay's check); container port 4434/UDP; a
 //! ClusterRoleBinding of the frontends' service account to `system:auth-delegator` (TokenReview);
 //! a NetworkPolicy admitting UDP 4434 to the frontend pods from the relay pods only. The
 //! frontends' token keeps the `serve` right only.

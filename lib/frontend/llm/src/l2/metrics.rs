@@ -1,17 +1,19 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! The tunnels, the replica-list follower and the accounting feed as Prometheus metrics (SDD 4.6;
-//! SDD 3.5, D-PXY-01, D-PXY-05, D-PXY-15; SDD 3.7, D-DSC-03, D-DSC-04; SDD 5, D-DEP-12). SRD
-//! OBS-11, MDL-16, PXY-07.
+//! The tunnels, the replica-list follower, the accounting feed and the tunnel handler's refusals
+//! as Prometheus metrics (SDD 4.6, D-OBS-04; SDD 3.5, D-PXY-01, D-PXY-03, D-PXY-05, D-PXY-15;
+//! SDD 3.2, D-SG-03; SDD 3.7, D-DSC-03, D-DSC-04; SDD 5, D-DEP-12). SRD OBS-04, OBS-11, MDL-16,
+//! PXY-04, PXY-07, ING-09.
 //!
 //! Registered into the HTTP service's registry when the L2 tunnels start, so a frontend without
 //! L2 exposes none of them (D-PXY-13); the discovery series only with a discovery seed, the feed
 //! series only with a feed. Labels are bounded: the `state` of `l2_stargate_replicas` takes four
 //! values and its `refusal` pool-link's seven refusal codes (with `state="not_member"` only;
 //! empty otherwise), the `state` of `l2_tunnels` the ten tunnel states, `status` the six
-//! `DiscoveryStatus` kinds, the feed's `event` five values; no series carries a Stargate ID, a
-//! region, a relay replica or a model.
+//! `DiscoveryStatus` kinds, the feed's `event` five values, the refusals' `reason` pool-link's
+//! ten retry reasons and their `status` the few statuses the frontend refuses with (six series
+//! in practice); no series carries a Stargate ID, a region, a relay replica or a model.
 //!
 //! Since the separate relay (SDD 0.68, D-PRL-09, D-DEP-12) membership, refusals of the pool's
 //! announcement and withdrawal are the pool relay's (`l2_relay_*`, pool-link `relay::metrics`,
@@ -28,8 +30,10 @@
 //! | `dynamo_frontend_l2_discovery_listed_replicas` | gauge | none | Replicas in the followed list (`Discovery::list`) |
 //! | `dynamo_frontend_l2_feed_connections` | gauge | none | Pool relay connections to the feed port open now |
 //! | `dynamo_frontend_l2_feed_events_total` | counter | `event` | Feed events since start (`FeedServer::stats`): `accepted` and `refused` relay connections, `report` (whole accounting sent), `heartbeat` (time-only reports), `token_expiry` (connections ended when the relay's token expired) |
+//! | `dynamo_frontend_l2_refusals_total` | counter | `reason`, `status` | Refusals the tunnel handler sent to Stargate since start ([`TunnelRefusals`]): `draining` 503, `upstream_unavailable` 503, `upstream_overloaded` at the overload status, `queue_deadline` 429 (the frontend's own queue deadline) and 504 (Stargate's deadline passed, D-SG-03), `upstream_model_unregistered` 404 |
 //!
-//! All are read at scrape time; nothing is updated on the request path.
+//! All are read at scrape time. Only the refusal counts are written on the request path, by the
+//! tunnel handler when it refuses; a served request writes nothing here.
 
 use dynamo_metrics::prometheus_names::{frontend_service, labels, name_prefix};
 use dynamo_pool_link::client::ReplicaStatus;
@@ -41,6 +45,7 @@ use prometheus::proto::MetricFamily;
 use prometheus::{IntCounterVec, IntGauge, IntGaugeVec, Opts, Registry};
 
 use super::start::L2Links;
+use crate::http::service::l2_tunnel::TunnelRefusals;
 
 /// The `state` label values of `l2_stargate_replicas`.
 pub const MEMBER_STATES: [&str; 4] = ["joining", "member", "not_member", "unresponsive"];
@@ -182,6 +187,7 @@ struct FeedMetrics {
 struct Families {
     replicas: IntGaugeVec,
     tunnels: IntGaugeVec,
+    refusals: IntCounterVec,
     discovery: Option<DiscoveryMetrics>,
     feed: Option<FeedMetrics>,
 }
@@ -211,6 +217,16 @@ impl Families {
         for state in TUNNEL_STATES {
             tunnels.with_label_values(&[state]);
         }
+        // D-PXY-03 (SRD PXY-04), D-SG-03 (SRD ING-09): the handler's refusals; its series are
+        // the counts' own (seeded at zero by the handler), added at scrape time.
+        let refusals = IntCounterVec::new(
+            Opts::new(
+                metric_name(frontend_service::L2_REFUSALS_TOTAL),
+                "Refusals this L2 pool proxy replica sent to Stargate over its tunnels, by retry \
+                 reason and HTTP status",
+            ),
+            &[labels::L2_RETRY_REASON, labels::L2_REFUSAL_STATUS],
+        )?;
         let discovery = if with_discovery {
             let status = IntGaugeVec::new(
                 Opts::new(
@@ -255,6 +271,7 @@ impl Families {
         Ok(Self {
             replicas,
             tunnels,
+            refusals,
             discovery,
             feed,
         })
@@ -263,6 +280,7 @@ impl Families {
     fn desc(&self) -> Vec<&Desc> {
         let mut descs = self.replicas.desc();
         descs.extend(self.tunnels.desc());
+        descs.extend(self.refusals.desc());
         if let Some(discovery) = &self.discovery {
             descs.extend(discovery.status.desc());
             descs.extend(discovery.listed.desc());
@@ -277,6 +295,7 @@ impl Families {
     fn collect(&self) -> Vec<MetricFamily> {
         let mut families = self.replicas.collect();
         families.extend(self.tunnels.collect());
+        families.extend(self.refusals.collect());
         if let Some(discovery) = &self.discovery {
             families.extend(discovery.status.collect());
             families.extend(discovery.listed.collect());
@@ -290,14 +309,17 @@ impl Families {
 }
 
 // D-PXY-01 (SRD PXY-01), D-PXY-05 (SRD PXY-08), D-DSC-03 (SRD PRL-05), D-DSC-04 (SRD DSC-09),
-// D-PXY-15 (SRD PXY-07): the tunnels', the follower's and the feed's state, observable.
-/// Prometheus collector reading the [`L2Links`] and the feed at scrape time.
+// D-PXY-15 (SRD PXY-07), D-PXY-03 (SRD PXY-04, OVL-03): the tunnels', the follower's, the feed's
+// and the tunnel handler's state, observable.
+/// Prometheus collector reading the [`L2Links`], the feed and the tunnel handler's
+/// [`TunnelRefusals`] at scrape time.
 ///
 /// Every scrape builds its families afresh, so the collector keeps no state of its own:
-/// concurrent scrapes cannot add an increment twice, and a counter always equals the feed's.
+/// concurrent scrapes cannot add an increment twice, and a counter always equals its source's.
 pub struct L2Metrics {
     links: L2Links,
     feed: Option<FeedServer>,
+    refusals: TunnelRefusals,
     /// The families' descriptions, for registration.
     template: Families,
 }
@@ -309,25 +331,32 @@ impl std::fmt::Debug for L2Metrics {
 }
 
 impl L2Metrics {
-    /// A collector for `links` and `feed`; every series exists, at zero, from the start (the
+    /// A collector for `links`, `feed` and the tunnel handler's `refusals`
+    /// (`FrontendTunnelHandler::refusals`); every series exists, at zero, from the start (the
     /// discovery series only when `links` follows a replica list, the feed series only with a
-    /// feed).
-    pub fn new(links: L2Links, feed: Option<FeedServer>) -> prometheus::Result<Self> {
+    /// feed, the refusal series those the handler seeded).
+    pub fn new(
+        links: L2Links,
+        feed: Option<FeedServer>,
+        refusals: TunnelRefusals,
+    ) -> prometheus::Result<Self> {
         let template = Families::new(links.discovery().is_some(), feed.is_some())?;
         Ok(Self {
             links,
             feed,
+            refusals,
             template,
         })
     }
 
-    /// Registers a collector for `links` and `feed` into `registry`.
+    /// Registers a collector for `links`, `feed` and `refusals` into `registry`.
     pub fn register(
         registry: &Registry,
         links: L2Links,
         feed: Option<FeedServer>,
+        refusals: TunnelRefusals,
     ) -> prometheus::Result<()> {
-        registry.register(Box::new(Self::new(links, feed)?))
+        registry.register(Box::new(Self::new(links, feed, refusals)?))
     }
 
     /// This scrape's families.
@@ -373,6 +402,12 @@ impl L2Metrics {
                     .set(i64::from(value == current));
             }
             metrics.listed.set(gauge_count(discovery.list().len()));
+        }
+        for (reason, status, count) in self.refusals.counts() {
+            families
+                .refusals
+                .with_label_values(&[reason, &status.to_string()])
+                .inc_by(count);
         }
         if let (Some(metrics), Some(feed)) = (&families.feed, &self.feed) {
             let stats = feed.stats();

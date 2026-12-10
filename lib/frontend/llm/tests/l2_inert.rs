@@ -49,7 +49,7 @@ use serial_test::serial;
 use tokio_util::sync::CancellationToken;
 
 /// Every L2 variable (`dynamo_llm::l2::config::L2_ENV_VARS`, which exists only in `l2` builds).
-const L2_ENV_VARS: [&str; 13] = [
+const L2_ENV_VARS: [&str; 14] = [
     "DYN_L2_DISCOVERY_SEED",
     "DYN_L2_SEED",
     "DYN_L2_POOL_CONFIG",
@@ -63,6 +63,7 @@ const L2_ENV_VARS: [&str; 13] = [
     "DYN_L2_FEED_CERT_PATH",
     "DYN_L2_FEED_KEY_PATH",
     "DYN_L2_FEED_RELAY_ACCOUNT",
+    "DYN_L2_PRODUCTION_CONFIG_CHECK",
 ];
 
 /// Name fragments no metric of a frontend without L2 may carry.
