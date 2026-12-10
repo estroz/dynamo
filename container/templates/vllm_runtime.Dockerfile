@@ -223,6 +223,11 @@ RUN apt-get update && \
 # Copy attribution files and wheels
 COPY --chmod=664 --chown=dynamo:0 LICENSE /workspace/
 COPY --chmod=775 --chown=dynamo:0 --from=wheel_builder /opt/dynamo/dist/*.whl /opt/dynamo/wheelhouse/
+{% if target not in ("dev", "local-dev") %}
+# The L2 pool relay binary, run by the Dynamo operator as `<dgd>-l2-relay` (D-PRL-09); a graph whose
+# frontend uses this image can then run the relay from it.
+COPY --chmod=755 --from=wheel_builder /opt/dynamo/dist/bin/dynamo-l2-relay /usr/local/bin/dynamo-l2-relay
+{% endif %}
 
 {% set pip_target = "--system" if device == "cuda" else "--python /opt/venv/bin/python" %}
 {% set python_executable = "python3" if device == "cuda" else "/opt/venv/bin/python" %}

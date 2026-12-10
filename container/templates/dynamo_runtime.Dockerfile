@@ -47,8 +47,13 @@ ENV PROTOC=/usr/local/bin/protoc
 RUN protoc --version && test -f /usr/local/include/google/protobuf/struct.proto
 
 COPY --chown=dynamo: --from=wheel_builder /opt/dynamo/dist/*.whl /opt/dynamo/wheelhouse/
+{% if target not in ("dev", "local-dev") %}
 # The L2 pool relay binary, run by the Dynamo operator as `<dgd>-l2-relay` (D-PRL-09).
+# wheel_builder builds it only outside the dev targets, so the copy is guarded the same way.
 COPY --from=wheel_builder /opt/dynamo/dist/bin/dynamo-l2-relay /usr/local/bin/dynamo-l2-relay
+# Smoke check: a missing shared library fails the image build, not the relay Pod.
+RUN dynamo-l2-relay --help > /dev/null
+{% endif %}
 
 # Install Python for framework=none runtime (cuda-dl-base doesn't include Python)
 # This is needed to create venv and install dynamo packages

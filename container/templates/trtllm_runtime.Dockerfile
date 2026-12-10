@@ -306,6 +306,11 @@ ENV VIRTUAL_ENV=/opt/dynamo/venv \
 # Place wheels in /opt/dynamo/wheelhouse unconditionally — dev/local-dev images
 # install from source and skip the pip install RUN below.
 COPY --chmod=775 --chown=dynamo:0 --from=wheel_builder /opt/dynamo/dist/*.whl /opt/dynamo/wheelhouse/
+{% if target not in ("dev", "local-dev") %}
+# The L2 pool relay binary, run by the Dynamo operator as `<dgd>-l2-relay` (D-PRL-09); a graph whose
+# frontend uses this image can then run the relay from it.
+COPY --chmod=755 --from=wheel_builder /opt/dynamo/dist/bin/dynamo-l2-relay /usr/local/bin/dynamo-l2-relay
+{% endif %}
 
 {% if target not in ("dev", "local-dev") %}
 RUN --mount=type=cache,id=uv-root-{{ context.dynamo.uv_version }},target=/root/.cache/uv,sharing=locked \

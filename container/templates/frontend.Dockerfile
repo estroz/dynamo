@@ -154,6 +154,8 @@ ENV PATH=/opt/uv/bin:${PATH}
 COPY --chown=dynamo: --from=wheel_builder /opt/dynamo/dist/*.whl /opt/dynamo/wheelhouse/
 # The L2 pool relay binary, run by the Dynamo operator as `<dgd>-l2-relay` (D-PRL-09).
 COPY --from=wheel_builder /opt/dynamo/dist/bin/dynamo-l2-relay /usr/local/bin/dynamo-l2-relay
+# Smoke check: a missing shared library fails the image build, not the relay Pod.
+RUN dynamo-l2-relay --help > /dev/null
 # crick wheel pre-built in the crick_builder stage; see comment near the top.
 COPY --chown=dynamo: --from=crick_builder /wheels/ /opt/dynamo/wheelhouse/extra/
 
