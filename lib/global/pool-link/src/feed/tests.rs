@@ -6,6 +6,7 @@
 //! validator ([`StaticTokenValidator`]) in place of the TokenReview API.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::future::IntoFuture as _;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -503,4 +504,142 @@ fn building_validates_and_opens_nothing() {
     assert!(FeedClient::new(client_config.clone()).is_err());
     client_config.relay_replica_id = "relay-uid-1".to_owned();
     assert!(FeedClient::new(client_config).is_ok());
+}
+
+// D-PXY-06 (SRD PXY-09, MDL-09), D-PXY-15 (SRD PXY-07, PRL-10): the proxy learns that its draining
+// report left: `await_reported` returns once every relay connection wrote a report that reflects
+// the drain, and at once without connections.
+#[tokio::test]
+async fn await_reported_resolves_once_the_report_left() {
+    let (tls, trust) = certificate();
+    let proxy = proxy_with(tls, validator(), |config| {
+        config.coalesce = Duration::from_millis(100);
+        config.heartbeat = Duration::from_secs(30);
+    });
+    assert!(
+        proxy.server.await_reported(Duration::from_millis(10)).await,
+        "no relay connection: nothing to wait for"
+    );
+    let mut reader = read(client(trust, RELAY_TOKEN), Some(vec![endpoint(&proxy)]));
+    reader.whole_report().await;
+
+    proxy.server.set_draining(true);
+    let started = tokio::time::Instant::now();
+    assert!(proxy.server.await_reported(Duration::from_secs(5)).await);
+    let models = reader.whole_report().await;
+    assert!(
+        models
+            .iter()
+            .all(|model| model.status == Some(ModelStatus::Draining)),
+        "the report it waited for is the draining one"
+    );
+    assert!(started.elapsed() < Duration::from_secs(2));
+    // Nothing changed since: it returns at once.
+    assert!(proxy.server.await_reported(Duration::from_millis(50)).await);
+
+    reader.shutdown.cancel();
+    within(reader.running).await.unwrap();
+    proxy.shutdown.cancel();
+}
+
+/// A QUIC connection to the feed port that completes the TLS handshake and sends nothing.
+async fn silent_peer(
+    addr: std::net::SocketAddr,
+    trust: &TlsTrust,
+) -> (quinn::Endpoint, quinn::Connection) {
+    let quic = crate::client::build_quic_client_config_with_alpn(
+        trust,
+        &crate::client::QuicTransportSettings::default(),
+        vec![FEED_ALPN.to_vec()],
+    )
+    .unwrap();
+    let endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+    let connection = within(
+        endpoint
+            .connect_with(quic, addr, SERVER_NAME)
+            .unwrap()
+            .into_future(),
+    )
+    .await
+    .unwrap();
+    (endpoint, connection)
+}
+
+// D-SG-17 (SRD SEC-L2-08), D-PXY-15 (SRD PXY-07): peers that cannot authenticate hold only pending
+// slots, never the relay's: with one relay slot, silent peers do not lock the relay out, and a
+// second authenticated relay is refused with a reason. A silent peer is dropped at the open
+// timeout.
+#[tokio::test]
+async fn unauthenticated_peers_cannot_lock_out_the_relay() {
+    let (tls, trust) = certificate();
+    let proxy = proxy_with(tls, validator(), |config| {
+        config.max_connections = 1;
+        config.max_pending_opens = 4;
+        config.open_timeout = Duration::from_millis(500);
+    });
+    let mut silent = Vec::new();
+    for _ in 0..3 {
+        silent.push(silent_peer(proxy.addr, &trust).await);
+    }
+    let mut reader = read(
+        client(trust.clone(), RELAY_TOKEN),
+        Some(vec![endpoint(&proxy)]),
+    );
+    assert_eq!(reader.state().await, FeedState::Connected);
+    reader.whole_report().await;
+
+    // A second relay replica (same account) finds the one relay slot taken.
+    let mut second = read(client(trust, RELAY_TOKEN), Some(vec![endpoint(&proxy)]));
+    match second.state().await {
+        FeedState::Refused { reason } => {
+            assert!(reason.contains("too many relay connections"), "{reason}")
+        }
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+    // The silent peers were dropped at the open timeout.
+    for (_, connection) in &silent {
+        within(connection.closed()).await;
+    }
+    second.shutdown.cancel();
+    within(second.running).await.unwrap();
+    reader.shutdown.cancel();
+    within(reader.running).await.unwrap();
+    proxy.shutdown.cancel();
+}
+
+// D-SEC-02 (SRD SEC-L2-02, PSA-01): the feed token never goes to an unverified peer by default:
+// insecure trust is refused unless the development flag is set.
+#[test]
+fn insecure_trust_needs_the_development_flag() {
+    let mut config = FeedClientConfig::new(
+        "relay-uid-1",
+        TokenProvider::Static(RELAY_TOKEN.to_owned()),
+        TlsTrust::InsecureSkipVerify,
+    );
+    match FeedClient::new(config.clone()) {
+        Err(FeedError::Config(message)) => assert!(message.contains("allow_insecure_trust")),
+        other => panic!("expected a configuration error, got {other:?}"),
+    }
+    config.allow_insecure_trust = true;
+    assert!(FeedClient::new(config).is_ok());
+}
+
+// D-PXY-15 (SRD PXY-07): a validated token whose `exp` is too far away to represent is read as no
+// expiry, never a panic in the connection's task.
+#[tokio::test]
+async fn a_far_token_expiry_is_no_expiry() {
+    let (tls, trust) = certificate();
+    let far = jwt(UNIX_EPOCH + Duration::from_secs(1_000_000_000_000_000));
+    let proxy = proxy_with(
+        tls,
+        StaticTokenValidator::new().with_token(far.clone(), relay_account()),
+        |_| {},
+    );
+    let mut reader = read(client(trust, &far), Some(vec![endpoint(&proxy)]));
+    assert_eq!(reader.state().await, FeedState::Connected);
+    reader.whole_report().await;
+    assert_eq!(reader.report().await.models, None, "a heartbeat follows");
+    reader.shutdown.cancel();
+    within(reader.running).await.unwrap();
+    proxy.shutdown.cancel();
 }

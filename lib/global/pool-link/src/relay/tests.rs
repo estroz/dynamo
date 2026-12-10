@@ -3939,3 +3939,51 @@ async fn relay_reads_a_proxy_feed_end_to_end() {
     proxy_shutdown.cancel();
     within(proxy).await.unwrap();
 }
+
+// D-SG-17 (SRD SEC-L2-08), D-PRL-09 (SRD PRL-04): valid inputs never make the publication fail. A
+// proxy replica's state over the control-frame cap (here 60 labels of 5 KB, each list within its
+// limit) is dropped from the publication, logged and counted, with the pool-level entry whose
+// total carries the same labels; the stream stays up and publishes the rest, now and later.
+#[tokio::test]
+async fn an_entry_over_the_frame_cap_is_dropped_not_fatal() {
+    let harness = harness();
+    let (mut acceptor, shutdown, serving) = open(&harness, ack_with_heartbeat(60_000)).await;
+    opening(&mut acceptor).await;
+
+    let mut huge = share(MODEL_A, 5, 5);
+    huge.stats.as_mut().unwrap().stats_sources = Some(
+        (0..60)
+            .map(|index| format!("{index}-{}", "x".repeat(5_000)))
+            .collect(),
+    );
+    harness.load.sink().report(
+        PROXY,
+        ProxyReport {
+            incarnation: Some(7),
+            sequence: 1_000,
+            observed_at_unix_ms: Some(now_unix_ms()),
+            received_at: Instant::now(),
+            models: Some(vec![huge, share(MODEL_B, 2, 2)]),
+        },
+    );
+    let changed = next_report_of(&mut acceptor, MODEL_B).await;
+    assert_eq!(changed.total.unwrap().queue_size, Some(2));
+    let role = harness.role.clone();
+    wait_until("the dropped entries counted", move || {
+        role.stats().dropped_entries >= 2
+    })
+    .await;
+    assert!(!serving.is_finished(), "the stream and its tunnel stay up");
+
+    // Later changes still go out.
+    harness.load.set(MODEL_B, 4, 4);
+    let later = next_report_of(&mut acceptor, MODEL_B).await;
+    assert_eq!(later.total.unwrap().queue_size, Some(4));
+    assert_eq!(
+        harness.role.status(),
+        member_of(STARGATE_ID, MemberState::Member)
+    );
+
+    shutdown.cancel();
+    within(serving).await.unwrap();
+}

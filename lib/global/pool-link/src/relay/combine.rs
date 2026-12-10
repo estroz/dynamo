@@ -16,9 +16,10 @@
 //! A pool total is never a partial sum. Field by field:
 //!
 //! - the summed proxy accounting (the `ModelStats` fields Stargate sums across a pool's
-//!   backends, `cluster_snapshots.rs` `backend_aggregate`) is set only when the roster is known,
-//!   every proxy replica in it has a report received within [`Combiner`]'s freshness window, and
-//!   every one of those reports gives the field for the model; an empty roster sums to zero;
+//!   backends, `cluster_snapshots.rs` `backend_aggregate`) is set only when the roster is known
+//!   and not empty, every proxy replica in it has a report received within [`Combiner`]'s
+//!   freshness window and stamped with its sample time, and every one of those reports gives the
+//!   field for the model;
 //! - the maxima Stargate takes (`max_output_tps`, `max_input_tps`, `stats_observed_at_unix_ms`)
 //!   follow the same rule, as the maximum; the label lists are the union;
 //! - the engine values (KV capacity, use and free, max concurrency) come from the pool state
@@ -27,6 +28,17 @@
 //!
 //! The total's observation time is the oldest among its sources (the proxies' sample times and
 //! the engine state's), so Stargate ages the total out as soon as any part of it would be stale.
+//! A source without an observation time cannot be aged, so it never enters a total: a proxy
+//! report without its sample time makes the summed fields absent, and engine or role state
+//! without `observed_at_unix_ms` is absent (a role is then reported without stats). A total is
+//! therefore never sent without a time, and a full refresh never makes stale values look fresh.
+//!
+//! Bounds (D-SG-17): a combined label list (`stats_capabilities`, `stats_sources`) over the
+//! wire's `MAX_STATS_LABELS` is left absent in the total; a roster over `MAX_POOL_PROXIES` is
+//! cut to its first entries in sorted order ([`PoolView::roster_truncated`]), the proxy replicas
+//! beyond it are left out, and the totals' proxy fields are absent (logged at `warn` when the
+//! roster changes); roles beyond `MAX_ROLES_PER_MODEL` are left out, in name order, the decode
+//! role kept.
 //!
 //! Design note (D-PRL-09): a proxy's own `max_engine_concurrency` and KV values ("max concurrency
 //! as the proxy sees it") stay in its own entry and are not summed into the total: every proxy of
@@ -39,7 +51,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use tokio::sync::watch;
 use tokio::time::Instant;
@@ -48,7 +60,9 @@ use crate::feed::{FeedSink, FeedState, ProxyReport};
 use crate::names::ROLE_DECODE;
 use crate::relay::sources::{EngineState, ModelReadiness, PoolSnapshot};
 use crate::state::{ModelState, ModelStats, ModelStatus, same_model_values};
-use crate::wire::control::{PoolModelState, RoleState};
+use crate::wire::control::{
+    MAX_POOL_PROXIES, MAX_ROLES_PER_MODEL, MAX_STATS_LABELS, PoolModelState, RoleState,
+};
 
 /// The newest report of one proxy replica.
 #[derive(Debug, Clone)]
@@ -104,17 +118,26 @@ pub struct PoolView {
     pub proxies: BTreeMap<String, ProxyView>,
     /// Per declared model: status, total, roles.
     pub models: BTreeMap<String, PoolModelState>,
+    /// The roster had more than `MAX_POOL_PROXIES` proxy replicas: [`Self::roster`] holds the
+    /// first ones in sorted order, the others are left out, and the totals' proxy fields are
+    /// absent.
+    pub roster_truncated: bool,
 }
 
 impl PoolView {
-    /// Whether every proxy replica in the roster has a fresh report: the condition for a total's
-    /// proxy fields (false while the roster is unknown).
+    /// Whether every proxy replica in the roster has a fresh report stamped with its sample
+    /// time: the condition for a total's proxy fields (false while the roster is unknown, empty or
+    /// truncated).
     pub fn proxies_complete(&self) -> bool {
-        self.roster.as_ref().is_some_and(|roster| {
-            roster
-                .iter()
-                .all(|id| self.proxies.get(id).is_some_and(|proxy| proxy.fresh))
-        })
+        !self.roster_truncated
+            && self.roster.as_ref().is_some_and(|roster| {
+                !roster.is_empty()
+                    && roster.iter().all(|id| {
+                        self.proxies
+                            .get(id)
+                            .is_some_and(|proxy| proxy.fresh && proxy.observed_at_unix_ms.is_some())
+                    })
+            })
     }
 }
 
@@ -128,12 +151,6 @@ pub struct ProxyCoverage {
     pub connected: usize,
     /// Of those, the ones with a report within the freshness window.
     pub fresh: usize,
-}
-
-fn unix_ms(time: SystemTime) -> u64 {
-    time.duration_since(UNIX_EPOCH)
-        .map(|elapsed| u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX))
-        .unwrap_or(0)
 }
 
 impl Combiner {
@@ -222,20 +239,29 @@ impl Combiner {
                 )
             })
             .collect();
+        // D-SG-17 (SRD SEC-L2-08): the roster a frame can carry.
+        let roster_truncated = state
+            .roster
+            .as_ref()
+            .is_some_and(|roster| roster.len() > MAX_POOL_PROXIES);
         let roster: Option<Vec<String>> = state
             .roster
             .as_ref()
-            .map(|roster| roster.iter().cloned().collect());
+            .map(|roster| roster.iter().take(MAX_POOL_PROXIES).cloned().collect());
         drop(state);
+        let mut proxies = proxies;
+        if let Some(roster) = roster.as_ref().filter(|_| roster_truncated) {
+            proxies.retain(|id, _| roster.binary_search(id).is_ok());
+        }
         let mut view = PoolView {
             roster,
             proxies,
             models: BTreeMap::new(),
+            roster_truncated,
         };
         let complete = view.proxies_complete();
-        let now_ms = unix_ms(SystemTime::now());
         for model in models {
-            let entry = model_state(model, &view, complete, snapshot, now_ms);
+            let entry = model_state(model, &view, complete, snapshot);
             view.models.insert(model.clone(), entry);
         }
         view
@@ -248,7 +274,6 @@ fn model_state(
     view: &PoolView,
     proxies_complete: bool,
     snapshot: &PoolSnapshot,
-    now_ms: u64,
 ) -> PoolModelState {
     let source = snapshot.models.get(model);
     // D-PRL-09 (SRD PRL-01): unknown is absent, not ready is inactive, ready is active.
@@ -262,19 +287,26 @@ fn model_state(
         .is_some()
         .then(|| source.and_then(|source| source.readiness_observed_at_unix_ms))
         .flatten();
+    // D-SG-17 (SRD SEC-L2-08): at most MAX_ROLES_PER_MODEL roles, the decode role always kept.
     let roles: Vec<RoleState> = source
         .map(|source| {
-            source
+            let mut kept: Vec<_> = source
                 .roles
                 .iter()
+                .filter(|(role, _)| role.as_str() != ROLE_DECODE)
+                .take(MAX_ROLES_PER_MODEL - usize::from(source.roles.contains_key(ROLE_DECODE)))
+                .chain(source.roles.get_key_value(ROLE_DECODE))
                 .map(|(role, engine)| RoleState {
                     role: role.clone(),
                     stats: engine.as_ref().and_then(engine_stats),
                     observed_at_unix_ms: engine
                         .as_ref()
-                        .and_then(|engine| engine.observed_at_unix_ms),
+                        .and_then(|engine| engine.observed_at_unix_ms)
+                        .filter(|_| engine.as_ref().and_then(engine_stats).is_some()),
                 })
-                .collect()
+                .collect();
+            kept.sort_by(|a, b| a.role.cmp(&b.role));
+            kept
         })
         .unwrap_or_default();
     // D-PRL-09 (SRD PRL-07): the engine values of a disaggregated pool are the decode role's.
@@ -285,9 +317,7 @@ fn model_state(
             source.roles.get(ROLE_DECODE).and_then(Option::as_ref)
         }
     });
-    let summed = proxies_complete
-        .then(|| sum_proxies(model, view, now_ms))
-        .flatten();
+    let summed = proxies_complete.then(|| sum_proxies(model, view)).flatten();
     let (total, total_observed_at_unix_ms) = total(summed, engine);
     PoolModelState {
         model: model.to_owned(),
@@ -299,8 +329,12 @@ fn model_state(
     }
 }
 
-/// The engine values as `ModelStats`; `None` when none is known.
+// D-PRL-09 (SRD PRL-07, PRL-10), D-SG-07 (SRD SEL-04): engine values without a time cannot age, so
+// they are absent.
+/// The engine values as `ModelStats`; `None` when none is known, or when the state carries no
+/// observation time.
 fn engine_stats(engine: &EngineState) -> Option<ModelStats> {
+    engine.observed_at_unix_ms?;
     let stats = ModelStats {
         kv_cache_capacity_tokens: engine.kv_cache_capacity_tokens,
         kv_cache_used_tokens: engine.kv_cache_used_tokens,
@@ -336,12 +370,15 @@ fn total(
     if total == ModelStats::default() {
         return (None, None);
     }
-    // The oldest time; an unknown time among the parts leaves the total's time unknown.
-    let observed = times
+    // The oldest time. Every part carries one (a timeless part never gets here); should one not,
+    // the whole total is absent rather than timeless.
+    match times
         .into_iter()
         .try_fold(u64::MAX, |oldest, time| time.map(|time| oldest.min(time)))
-        .filter(|time| *time != u64::MAX);
-    (Some(total), observed)
+    {
+        Some(observed) if observed != u64::MAX => (Some(total), Some(observed)),
+        _ => (None, None),
+    }
 }
 
 /// Sums `field` over `stats`: `Some` only when every element has it.
@@ -369,6 +406,9 @@ fn max_f64(stats: &[&ModelStats], field: impl Fn(&ModelStats) -> Option<f64>) ->
     })
 }
 
+// D-SG-17 (SRD SEC-L2-08): a union the wire cannot carry is absent, never cut.
+/// The union of `field` over `stats`: `Some` only when every element has it and the union fits
+/// the wire's `MAX_STATS_LABELS`.
 fn union(
     stats: &[&ModelStats],
     field: impl Fn(&ModelStats) -> Option<&Vec<String>>,
@@ -380,25 +420,22 @@ fn union(
     for stats in stats {
         labels.extend(field(stats)?.iter().cloned());
     }
-    Some(labels.into_iter().collect())
+    (labels.len() <= MAX_STATS_LABELS).then(|| labels.into_iter().collect())
 }
 
 // D-PRL-09 (SRD PRL-04, PRL-07), D-SG-07 (SRD SEL-04): the summed proxy accounting, complete or
 // absent field by field, as Stargate's backend aggregation sums it.
 /// The proxy fields of the total for `model` and the oldest sample time among the reports, when
-/// the caller found the roster complete. `None` when no field is known.
-fn sum_proxies(model: &str, view: &PoolView, now_ms: u64) -> Option<(ModelStats, Option<u64>)> {
-    let roster = view.roster.as_ref()?;
+/// the caller found the roster complete (not empty, every report fresh and stamped). `None` when
+/// no field is known.
+fn sum_proxies(model: &str, view: &PoolView) -> Option<(ModelStats, Option<u64>)> {
+    let roster = view.roster.as_ref().filter(|roster| !roster.is_empty())?;
     let mut stats: Vec<&ModelStats> = Vec::with_capacity(roster.len());
     let empty = ModelStats::default();
-    let mut oldest: Option<u64> = None;
+    let mut oldest = u64::MAX;
     for id in roster {
         let proxy = view.proxies.get(id)?;
-        oldest = match (oldest, proxy.observed_at_unix_ms) {
-            (Some(oldest), Some(time)) => Some(oldest.min(time)),
-            (None, time) => time,
-            (oldest, None) => oldest,
-        };
+        oldest = oldest.min(proxy.observed_at_unix_ms?);
         // A proxy that does not list the model, or lists it without stats, knows none of its
         // fields: every summed field is then absent.
         let entry = proxy
@@ -437,15 +474,7 @@ fn sum_proxies(model: &str, view: &PoolView, now_ms: u64) -> Option<(ModelStats,
     if total == ModelStats::default() {
         return None;
     }
-    // An empty roster has no sample: the sum (zero) is current now.
-    Some((
-        total,
-        if roster.is_empty() {
-            Some(now_ms)
-        } else {
-            oldest
-        },
-    ))
+    Some((total, Some(oldest)))
 }
 
 // D-PXY-15 (SRD PXY-07, PRL-07): the feed client's reports land here.
@@ -455,6 +484,17 @@ impl FeedSink for Combiner {
         let mut state = self.lock();
         if state.roster == replicas {
             return;
+        }
+        if let Some(roster) = replicas
+            .as_ref()
+            .filter(|roster| roster.len() > MAX_POOL_PROXIES)
+        {
+            tracing::warn!(
+                proxies = roster.len(),
+                limit = MAX_POOL_PROXIES,
+                "the proxy roster is larger than a pool state can carry: the first proxy replicas \
+                 by ID are published, and the pool totals are absent"
+            );
         }
         if let Some(roster) = &replicas {
             state.proxies.retain(|id, _| roster.contains(id));
@@ -694,7 +734,8 @@ mod tests {
 
     // D-PXY-15 (SRD PXY-07): roster join and leave: a proxy joining makes the total absent until
     // it reports; one leaving is dropped, with its report; reports from outside the roster are
-    // ignored; an empty roster sums to zero.
+    // ignored; an empty roster gives no proxy fields (SEL-04: absent, not an idle zero that a
+    // stalled endpoint watch would keep fresh).
     #[test]
     fn roster_join_and_leave() {
         let combiner = Combiner::new(Duration::from_secs(5));
@@ -729,11 +770,138 @@ mod tests {
 
         combiner.roster(roster(&[]));
         let view = combiner.view(now, &snapshot, &models());
-        let total = total_of(&view).unwrap();
-        assert_eq!(total.queue_size, Some(0));
-        assert_eq!(total.num_running_queries, Some(0));
-        assert_eq!(total.max_input_tps, None);
-        assert!(view.models[MODEL].total_observed_at_unix_ms.is_some());
+        assert!(!view.proxies_complete());
+        assert_eq!(total_of(&view), None);
+        assert_eq!(view.models[MODEL].total_observed_at_unix_ms, None);
+    }
+
+    // D-PRL-09 (SRD PRL-07, PRL-10), D-SG-07 (SRD SEL-04): a source without an observation time
+    // cannot be aged, so it never enters a total: engine or role state without a time is absent,
+    // and a proxy report without its sample time makes the summed fields absent. No total is
+    // ever sent without a time.
+    #[test]
+    fn timeless_sources_never_enter_a_total() {
+        let combiner = Combiner::new(Duration::from_secs(5));
+        let now = Instant::now();
+        let timeless = EngineState {
+            kv_cache_capacity_tokens: Some(1_000),
+            kv_cache_used_tokens: Some(10),
+            max_engine_concurrency: Some(8),
+            observed_at_unix_ms: None,
+        };
+        let snapshot = PoolSnapshot {
+            models: BTreeMap::from([
+                (
+                    MODEL.to_owned(),
+                    ModelSnapshot {
+                        readiness: Some(ModelReadiness::Ready),
+                        engine: Some(timeless.clone()),
+                        ..ModelSnapshot::default()
+                    },
+                ),
+                (
+                    "disaggregated".to_owned(),
+                    ModelSnapshot {
+                        roles: BTreeMap::from([(ROLE_DECODE.to_owned(), Some(timeless))]),
+                        ..ModelSnapshot::default()
+                    },
+                ),
+            ]),
+        };
+        let both = vec![MODEL.to_owned(), "disaggregated".to_owned()];
+        let view = combiner.view(now, &snapshot, &both);
+        assert_eq!(total_of(&view), None, "timeless engine state is absent");
+        let role = &view.models["disaggregated"].roles[0];
+        assert_eq!(
+            (role.stats.as_ref(), role.observed_at_unix_ms),
+            (None, None)
+        );
+        assert_eq!(view.models["disaggregated"].total, None);
+
+        combiner.roster(roster(&["p1"]));
+        combiner.report(
+            "p1",
+            ProxyReport {
+                observed_at_unix_ms: None,
+                ..report(0, now, Some(vec![state(MODEL, Some(stats(1, 2)))]))
+            },
+        );
+        let view = combiner.view(now, &snapshot, &both);
+        assert!(
+            !view.proxies_complete(),
+            "an unstamped report does not count"
+        );
+        assert_eq!(total_of(&view), None);
+        for model in view.models.values() {
+            assert_eq!(
+                model.total.is_some(),
+                model.total_observed_at_unix_ms.is_some()
+            );
+        }
+    }
+
+    // D-SG-17 (SRD SEC-L2-08), D-PRL-09 (SRD PRL-04): bounds the wire cannot exceed. A combined
+    // label list over MAX_STATS_LABELS is absent; a roster over MAX_POOL_PROXIES is cut, with
+    // the proxies beyond it left out and the totals' proxy fields absent; roles beyond
+    // MAX_ROLES_PER_MODEL are left out, the decode role kept.
+    #[test]
+    fn combined_values_stay_within_the_wire_limits() {
+        let combiner = Combiner::new(Duration::from_secs(5));
+        let now = Instant::now();
+        let labels = |prefix: &str| {
+            Some(
+                (0..40)
+                    .map(|index| format!("{prefix}-{index}"))
+                    .collect::<Vec<_>>(),
+            )
+        };
+        combiner.roster(roster(&["p1", "p2"]));
+        for (id, prefix) in [("p1", "a"), ("p2", "b")] {
+            let mut stats = stats(1, 2);
+            stats.stats_sources = labels(prefix);
+            combiner.report(id, report(1, now, Some(vec![state(MODEL, Some(stats))])));
+        }
+        let total = total_of(&combiner.view(now, &PoolSnapshot::default(), &models())).unwrap();
+        assert_eq!(total.stats_sources, None, "80 labels do not fit; absent");
+        assert_eq!(total.queue_size, Some(2), "the other fields stay");
+
+        let ids: Vec<String> = (0..=MAX_POOL_PROXIES).map(|i| format!("p{i:04}")).collect();
+        combiner.roster(Some(ids.iter().cloned().collect()));
+        for id in &ids {
+            combiner.report(
+                id,
+                report(1, now, Some(vec![state(MODEL, Some(stats(1, 1)))])),
+            );
+        }
+        let view = combiner.view(now, &PoolSnapshot::default(), &models());
+        assert!(view.roster_truncated);
+        assert_eq!(view.roster.as_ref().unwrap().len(), MAX_POOL_PROXIES);
+        assert_eq!(view.proxies.len(), MAX_POOL_PROXIES);
+        assert!(!view.proxies.contains_key(&ids[MAX_POOL_PROXIES]));
+        assert_eq!(total_of(&view), None);
+
+        let engine = Some(EngineState {
+            max_engine_concurrency: Some(1),
+            observed_at_unix_ms: Some(1),
+            ..EngineState::default()
+        });
+        let mut roles: BTreeMap<String, Option<EngineState>> = (0..12)
+            .map(|index| (format!("a-role-{index:02}"), engine.clone()))
+            .collect();
+        roles.insert(ROLE_DECODE.to_owned(), engine.clone());
+        let snapshot = PoolSnapshot {
+            models: BTreeMap::from([(
+                MODEL.to_owned(),
+                ModelSnapshot {
+                    roles,
+                    ..ModelSnapshot::default()
+                },
+            )]),
+        };
+        let view = combiner.view(now, &snapshot, &models());
+        let roles = &view.models[MODEL].roles;
+        assert_eq!(roles.len(), MAX_ROLES_PER_MODEL);
+        assert!(roles.iter().any(|role| role.role == ROLE_DECODE));
     }
 
     // D-PRL-04 (SRD PRL-04): the newest report replaces the proxy's state whole; a time-only one

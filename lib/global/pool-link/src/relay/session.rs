@@ -903,11 +903,10 @@ impl Session {
 
         // D-PXY-15 (SRD PXY-07): the roster; a proxy replica that left it is dropped at Stargate.
         let roster = view.roster.clone().unwrap_or_default();
-        let send_roster = if full {
-            true
-        } else {
-            view.roster.is_some() && self.published.roster.as_ref() != Some(&roster)
-        };
+        // An unknown roster is never sent (null is "unchanged"): the combiner holds no proxy
+        // replica without a roster, so Stargate holds none from this relay either.
+        let send_roster =
+            view.roster.is_some() && (full || self.published.roster.as_ref() != Some(&roster));
 
         // D-PRL-04 (SRD PRL-04): each proxy replica's state, whole, or its time alone.
         let mut proxies = Vec::new();
@@ -978,7 +977,10 @@ impl Session {
         if let Some(roster) = &roster {
             self.published.roster = Some(roster.clone());
         }
-        let mut frames = chunk(roster, proxies, models, now_ms);
+        let mut frames = Vec::new();
+        for frame in chunk(roster, proxies, models, now_ms) {
+            self.fit(frame, &mut frames);
+        }
         if frames.is_empty() {
             if !refresh {
                 return Ok(());
@@ -1011,6 +1013,91 @@ impl Session {
             self.full_refresh_at = Some(now + self.shared.timing.full_refresh);
         }
         Ok(())
+    }
+
+    // D-SG-17 (SRD SEC-L2-08), D-PRL-09 (SRD PRL-04): every frame the relay writes fits the
+    // reader's limits, so no input can make the stream fail and the tunnel redial in a loop.
+    /// Adds `frame` to `frames` when it encodes within the control-frame cap; otherwise splits it
+    /// in two (the roster with the first half) and tries each. An entry that does not fit a frame
+    /// on its own (a proxy replica's whole state, or a model's pool-level state, over the byte
+    /// cap) is dropped: logged at `error` and counted ([`crate::relay::RelayStats::dropped_entries`]);
+    /// Stargate keeps its previous value for it, which ages out.
+    fn fit(&self, frame: PoolState, frames: &mut Vec<PoolState>) {
+        let error = match crate::wire::encode_control_frame(&ControlFrame::PoolState(frame.clone()))
+        {
+            Ok(_) => {
+                frames.push(frame);
+                return;
+            }
+            Err(error) => error,
+        };
+        let entries = frame.proxies.len() + frame.models.len();
+        if entries > 1 {
+            let PoolState {
+                revision,
+                observed_at_unix_ms,
+                roster,
+                mut proxies,
+                mut models,
+            } = frame;
+            let (rest_proxies, rest_models) = if proxies.len() > 1 {
+                (proxies.split_off(proxies.len() / 2), Vec::new())
+            } else if proxies.len() == 1 && !models.is_empty() {
+                (Vec::new(), std::mem::take(&mut models))
+            } else {
+                (Vec::new(), models.split_off(models.len() / 2))
+            };
+            self.fit(
+                PoolState {
+                    revision,
+                    observed_at_unix_ms,
+                    roster,
+                    proxies,
+                    models,
+                },
+                frames,
+            );
+            self.fit(
+                PoolState {
+                    revision,
+                    observed_at_unix_ms,
+                    roster: None,
+                    proxies: rest_proxies,
+                    models: rest_models,
+                },
+                frames,
+            );
+            return;
+        }
+        let dropped = frame
+            .proxies
+            .first()
+            .map(|proxy| format!("proxy replica {}", proxy.replica_id))
+            .or_else(|| {
+                frame
+                    .models
+                    .first()
+                    .map(|model| format!("model {}", model.model))
+            })
+            .unwrap_or_else(|| "roster".to_owned());
+        Counters::bump(&self.shared.counters.dropped_entries);
+        tracing::error!(
+            stargate_id = %self.stargate,
+            entry = %dropped,
+            %error,
+            "a pool state entry does not fit a control frame; dropping it"
+        );
+        if entries == 1 && frame.roster.is_some() {
+            // The roster on its own (at most MAX_POOL_PROXIES IDs) fits.
+            self.fit(
+                PoolState {
+                    proxies: Vec::new(),
+                    models: Vec::new(),
+                    ..frame
+                },
+                frames,
+            );
+        }
     }
 
     fn on_phase(&mut self) {

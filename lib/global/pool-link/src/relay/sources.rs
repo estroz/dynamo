@@ -104,7 +104,9 @@ pub struct EngineState {
     /// Maximum concurrent requests, summed over the engine ranks.
     pub max_engine_concurrency: Option<u64>,
     /// When the oldest of the summed values was observed, Unix milliseconds; governs the values'
-    /// freshness at Stargate. `None` when unknown.
+    /// freshness at Stargate. Required: state without it cannot be aged, so the relay treats it
+    /// as absent (it enters no total, and a role is reported without stats). Stamp it when the
+    /// engine values were sampled, not when the snapshot is built.
     pub observed_at_unix_ms: Option<u64>,
 }
 

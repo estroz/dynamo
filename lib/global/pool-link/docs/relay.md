@@ -43,7 +43,9 @@ The crate version stays the workspace version: the wire contract's identity is
   - `revision`: as `stateUpdate`'s (shared with `poolHello`; apply only newer ones; a heartbeat,
     `PoolState::is_heartbeat`, may repeat the current one).
   - `roster: Option<Vec<String>>`: `Some` is the complete set of proxy replica IDs this relay
-    expects; drop this relay's entries of every other proxy replica. `None`: unchanged.
+    expects; drop this relay's entries of every other proxy replica. `None`: unchanged, or not
+    known yet (a relay never sends a roster it does not know). At most `MAX_POOL_PROXIES`; a
+    larger roster is cut by the relay, which then sends no total proxy fields.
   - `proxies: Vec<ProxyState>`: each entry with `models: Some(..)` replaces what this relay said
     about that proxy replica, whole (a model not listed is unknown for it); `models: None` only
     advances `observed_at_unix_ms` (every value of the last whole entry is current as of it).
@@ -51,18 +53,40 @@ The crate version stays the workspace version: the wire contract's identity is
     incarnation. Join with live tunnels: a proxy replica with no tunnel to this Stargate replica
     is never chosen. Across relay replicas keep, per proxy replica, the entry with the newest
     `observed_at_unix_ms` within freshness, whole (never mix fields).
+  - Freshness of an idle proxy's values (rule): the group times inside an entry's `ModelState`s
+    (`state_observed_at_unix_ms`, `stats_observed_at_unix_ms`) are those of the last whole
+    report; the relay re-sends a whole entry only when a value changes, and otherwise only
+    advances the entry's `observed_at_unix_ms`. So a value's age is measured from the later of
+    its own group time and the entry's newest `observed_at_unix_ms`. Do not apply the
+    `stateUpdate` order (group time first) to `poolState`: every idle proxy's values would age
+    out after the freshness window. An entry without `observed_at_unix_ms` has no age: treat its
+    values as stale.
+  - Incarnation mismatch (rule): compare an entry's `incarnation` with the live tunnel's
+    incarnation for the same replica ID. Equal: use the entry. Lower: the entry describes an
+    earlier process of that replica; ignore it (the relay's next report from the new process
+    replaces it). Higher: the tunnel belongs to an earlier process that is going away; do not
+    route on that tunnel with this state (wait for the new process's tunnel). An entry without
+    an incarnation matches by replica ID alone.
   - `models: Vec<PoolModelState>`: each replaces this relay's pool-level state of that model:
     `status` (readiness; `draining` while this Stargate replica drains the pool), `total`
     (complete or absent, field by field; `total_observed_at_unix_ms` is the oldest source time:
     age it out by that), `roles` (prefill, decode; take concurrency and KV capacity from
     `names::ROLE_DECODE`; the relay already put the decode role's engine values in `total`).
+    The relay never sends a total or role stats without a time (sources without one are absent),
+    so a periodic full refresh never refreshes old values; a total with time 0 (no writer sends
+    one) is stale, never "use the receipt time". An empty roster gives no proxy fields.
   - No implicit refresh: unlike `stateUpdate`, the update's own `observed_at_unix_ms` refreshes
     nothing. Each entry carries its own times.
   - Limits checked on read: `MAX_POOL_PROXIES` (roster), `MAX_PROXY_STATES_PER_FRAME`,
     `MAX_ROLES_PER_MODEL`, and `MAX_STATE_ENTRIES_PER_FRAME` across all lists of one frame.
 - Shutdown (D-SG-21): send `goAway` on relay control streams as before; for every tunnel it
   leaves, stop opening streams, finish the in-flight ones, then close the connection with
-  `StreamStopCode::GoAway` (the proxies read that code as their go-away signal).
+  `StreamStopCode::GoAway` (the proxies read that code as their go-away signal,
+  `client::is_go_away_close`). A version 4 Stargate must use that code on every serve-only
+  tunnel it closes after draining: nvcf closes the endpoint with code 0 today
+  (`tunnel/reverse.rs:360`; only a control session's end uses `GoAway`,
+  `tunnel/reverse/control.rs:1355`), and with code 0 the proxies keep redialing a replica that is
+  leaving.
 
 ## Pool proxies (Dynamo frontend, Pylon)
 
@@ -91,6 +115,9 @@ requests only.
    server.load_changed();
    // on SIGTERM, before draining the tunnels:
    server.set_draining(true);
+   server.await_reported(Duration::from_secs(2)).await;      // written to every relay connection
+   tokio::time::sleep(dynamo_pool_link::feed::RELAY_PUBLISH_GRACE).await; // relays publish it (1 s)
+   // then drain the tunnels (they refuse new streams with a retryable refusal)
    ```
 
    - `feed::LoadSource` is the trait the embedded role read (`fn shares(&self) -> Vec<PoolShare>`),
@@ -98,7 +125,15 @@ requests only.
      (`queue_size`, `queued_input_size`, `num_running_queries`, the phase counts, queue time by
      priority, token rates, `max_engine_concurrency` as the proxy sees it). The Dynamo frontend's
      `FrontendLoadFrame` conversion (`state`, feature `dynamo`) is unchanged.
-   - Defaults: report coalescing 50 ms, heartbeat 1 s, at most 16 relay connections.
+   - Defaults: report coalescing 50 ms, heartbeat 1 s, at most 16 authenticated relay
+     connections (`max_connections`), and at most 64 connections not authenticated yet
+     (`max_pending_opens`), each for at most the 5 s open timeout (QUIC handshake, `open` and
+     token check together), so peers that cannot authenticate never take a relay's slot.
+   - `await_reported(timeout)` returns once every relay connection wrote a report reflecting the
+     latest `load_changed`/`set_draining` (true at once without connections). After it, allow
+     `RELAY_PUBLISH_GRACE` (1 s: the relay's coalescing, ack pacing and one heartbeat at most)
+     for the relays to publish to Stargate. A shorter wait costs retries, never failures:
+     admission at the proxy stays final.
 3. Token validation (`feed::FeedTokenValidator`): implement it with the Kubernetes TokenReview
    API using the binary's own client: POST `feed::token_review::request(token)` to
    `feed::token_review::PATH` and read the answer with `feed::token_review::identity(&json)`.
@@ -165,6 +200,9 @@ let tunnels = TunnelSet::new(client, discovery.subscribe());
 
 // The feed: dial every proxy in the roster.
 let feed = FeedClient::new(FeedClientConfig::new(relay_pod_uid, feed_token /* audience l2-feed */, proxy_trust))?;
+// `proxy_trust` must verify the proxies' certificates: `TlsTrust::InsecureSkipVerify` is refused
+// unless `FeedClientConfig::allow_insecure_trust` is set (development only; warned once), since the
+// feed token would go to any peer at the dial address.
 
 tokio::join!(
     discovery.run(shutdown.clone()),
@@ -211,6 +249,7 @@ Both relay binaries register the same names, read at scrape time:
 |---|---|---|
 | `l2_relay_stargate_replicas` | `state` (`MEMBER_STATES`), `refusal` (`control::REFUSAL_CODES` with `not_member`) | `Relay::status`, `MemberState::refusal_code`, `metrics::member_state_label` |
 | `l2_relay_events_total` | `event` (`RELAY_EVENTS`) | `metrics::relay_event_values(&relay.stats())` |
+| `l2_relay_dropped_entries_total` | none | `relay.stats().dropped_entries`: pool state entries over the control-frame cap, dropped and logged at `error` (should stay 0) |
 | `l2_relay_withdrawn` | `cause` (`deleted`, `refused`, `undeclared`) | `Relay::withdrawal`, `WithdrawalCause::label` |
 | `l2_relay_withdrawn_generation` | none | `Relay::withdrawal` |
 | `l2_relay_ready` | none | readiness above |

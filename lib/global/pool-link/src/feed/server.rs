@@ -4,9 +4,12 @@
 //! The proxy side of the accounting feed: the feed port, the relay's token check, and the
 //! reports (SDD 3.5, D-PXY-15, D-PXY-06; SDD 3.6, D-PRL-05; SDD 4.7, D-SEC-02, D-SEC-10).
 //!
-//! One task per relay connection: it reads the relay's `open` within
-//! [`FeedServerConfig::open_timeout`], asks the [`FeedTokenValidator`] who the token belongs to,
-//! accepts only [`FeedServerConfig::relay_account`], and then reports. A report samples the
+//! One task per relay connection. Until it is authenticated, a connection holds one of
+//! [`FeedServerConfig::max_pending_opens`] slots, for at most [`FeedServerConfig::open_timeout`]
+//! in all: the QUIC handshake, the relay's `open`, and the [`FeedTokenValidator`]'s answer. Only
+//! [`FeedServerConfig::relay_account`] is accepted, and only then does the connection take one of
+//! [`FeedServerConfig::max_connections`] relay slots, so unauthenticated peers can never hold the
+//! slots the relay needs (D-SG-17). Then it reports. A report samples the
 //! [`LoadSource`]; it carries the whole accounting when a value changed since the last whole
 //! report on that connection, and otherwise, at the heartbeat, nothing but its time. Changes
 //! signalled with [`FeedServer::load_changed`] go out at most once per coalescing window, the first
@@ -23,7 +26,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use quinn::{Endpoint, VarInt};
 use rustls::pki_types::pem::PemObject as _;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
-use tokio::sync::{Semaphore, watch};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
@@ -31,8 +34,7 @@ use tracing::{debug, info, warn};
 use crate::auth::PoolToken;
 use crate::feed::{
     DEFAULT_FEED_COALESCE, DEFAULT_FEED_HEARTBEAT, FEED_ALPN, FEED_CLOSE_DONE, FEED_CLOSE_REFUSED,
-    FEED_CLOSE_TOKEN_EXPIRED, FeedAuthError, FeedError, FeedTokenValidator, LoadSource,
-    ServiceAccountName,
+    FEED_CLOSE_TOKEN_EXPIRED, FeedError, FeedTokenValidator, LoadSource, ServiceAccountName,
 };
 use crate::state::{ModelState, ModelStatus, same_model_values};
 use crate::wire::ProtocolError;
@@ -45,9 +47,12 @@ use crate::wire::feed::{
 pub const DEFAULT_FEED_OPEN_TIMEOUT: Duration = Duration::from_secs(5);
 /// Default bound on writing one report (5 s); a write that takes longer ends the connection.
 pub const DEFAULT_FEED_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
-/// Default bound on concurrent relay connections (16): a pool has a few relay replicas, and each
-/// holds one connection.
+/// Default bound on concurrent authenticated relay connections (16): a pool has a few relay
+/// replicas, and each holds one connection.
 pub const DEFAULT_FEED_MAX_CONNECTIONS: usize = 16;
+/// Default bound on connections not authenticated yet (64), each held for at most the open
+/// timeout.
+pub const DEFAULT_FEED_MAX_PENDING_OPENS: usize = 64;
 
 // D-SEC-02 (SRD SEC-L2-02, PSA-01): the proxy's certificate on the feed port.
 /// The feed port's certificate chain and private key.
@@ -108,12 +113,17 @@ pub struct FeedServerConfig {
     pub heartbeat: Duration,
     /// Least time between change-driven reports (default [`DEFAULT_FEED_COALESCE`]).
     pub coalesce: Duration,
-    /// Bound on reading the relay's `open` and checking its token.
+    /// Bound on everything before a connection is authenticated: the QUIC handshake, reading the
+    /// relay's `open`, checking its token, and answering a refusal.
     pub open_timeout: Duration,
     /// Bound on writing one frame.
     pub write_timeout: Duration,
-    /// Most relay connections at once; more are refused at the QUIC handshake.
+    /// Most authenticated relay connections at once; another authenticated relay is refused
+    /// (`too many relay connections`).
     pub max_connections: usize,
+    /// Most connections not authenticated yet; more are refused at the QUIC handshake. Kept apart
+    /// from [`Self::max_connections`], so peers that cannot authenticate never take a relay's slot.
+    pub max_pending_opens: usize,
 }
 
 impl FeedServerConfig {
@@ -137,6 +147,7 @@ impl FeedServerConfig {
             open_timeout: DEFAULT_FEED_OPEN_TIMEOUT,
             write_timeout: DEFAULT_FEED_WRITE_TIMEOUT,
             max_connections: DEFAULT_FEED_MAX_CONNECTIONS,
+            max_pending_opens: DEFAULT_FEED_MAX_PENDING_OPENS,
         }
     }
 
@@ -152,9 +163,12 @@ impl FeedServerConfig {
             || self.open_timeout.is_zero()
             || self.write_timeout.is_zero()
             || self.max_connections == 0
+            || self.max_pending_opens == 0
         {
             return Err(FeedError::Config(
-                "heartbeat, coalesce, timeouts and max_connections must be non-zero".to_owned(),
+                "heartbeat, coalesce, timeouts, max_connections and max_pending_opens must be \
+                 non-zero"
+                    .to_owned(),
             ));
         }
         if self.coalesce >= self.heartbeat {
@@ -236,6 +250,10 @@ struct Shared {
     load_version: watch::Sender<u64>,
     draining: AtomicBool,
     counters: Counters,
+    /// Per authenticated relay connection, the `load_version` its latest report reflects
+    /// ([`FeedServer::await_reported`]).
+    reported: watch::Sender<BTreeMap<u64, u64>>,
+    next_connection: AtomicU64,
 }
 
 // D-PXY-15 (SRD PXY-07, PRL-07, PRL-10): the proxy's feed port.
@@ -276,6 +294,8 @@ impl FeedServer {
                 load_version: watch::Sender::new(0),
                 draining: AtomicBool::new(false),
                 counters: Counters::default(),
+                reported: watch::Sender::new(BTreeMap::new()),
+                next_connection: AtomicU64::new(0),
             }),
         })
     }
@@ -302,6 +322,29 @@ impl FeedServer {
     /// Whether [`Self::set_draining`] set this replica draining.
     pub fn is_draining(&self) -> bool {
         self.shared.draining.load(Ordering::Relaxed)
+    }
+
+    // D-PXY-06 (SRD PXY-09, MDL-09), D-PXY-15 (SRD PXY-07, PRL-10): the proxy knows its report
+    // left.
+    /// Waits, up to `timeout`, until every authenticated relay connection has written a report
+    /// that reflects the latest [`Self::load_changed`] or [`Self::set_draining`] (or found
+    /// nothing changed since its last report, which the relay holds already); returns whether
+    /// they all did. `true` at once without relay connections.
+    ///
+    /// On SIGTERM: `set_draining(true)`, then `await_reported(timeout)` (2 s is ample: a report
+    /// goes out within the coalescing window, 50 ms), then wait [`crate::feed::RELAY_PUBLISH_GRACE`]
+    /// for the relays to publish it to Stargate, then drain the tunnels. Admission at the proxy
+    /// stays final meanwhile, and a draining tunnel refuses new streams with a retryable refusal,
+    /// so a shorter wait costs retries, never failures.
+    pub async fn await_reported(&self, timeout: Duration) -> bool {
+        let target = *self.shared.load_version.borrow();
+        let mut reported = self.shared.reported.subscribe();
+        tokio::time::timeout(
+            timeout,
+            reported.wait_for(|connections| connections.values().all(|version| *version >= target)),
+        )
+        .await
+        .is_ok_and(|result| result.is_ok())
     }
 
     /// Counters since the server was built.
@@ -357,7 +400,8 @@ impl BoundFeedServer {
     /// (finishing its stream) and closes the port.
     pub async fn serve(self, shutdown: CancellationToken) {
         let shared = self.server.shared.clone();
-        let permits = Arc::new(Semaphore::new(shared.config.max_connections));
+        let pending = Arc::new(Semaphore::new(shared.config.max_pending_opens));
+        let relays = Arc::new(Semaphore::new(shared.config.max_connections));
         let mut connections = tokio::task::JoinSet::new();
         loop {
             while connections.try_join_next().is_some() {}
@@ -366,21 +410,22 @@ impl BoundFeedServer {
                 () = shutdown.cancelled() => break,
                 incoming = self.endpoint.accept() => {
                     let Some(incoming) = incoming else { break };
-                    // D-SG-17 (SRD SEC-L2-08): a bounded number of relay connections.
-                    let Ok(permit) = permits.clone().try_acquire_owned() else {
+                    // D-SG-17 (SRD SEC-L2-08): unauthenticated peers hold pending slots only, each
+                    // for at most the open timeout.
+                    let Ok(permit) = pending.clone().try_acquire_owned() else {
                         bump(&shared.counters.refused);
                         warn!(
                             remote_addr = %incoming.remote_address(),
-                            "refusing a feed connection: too many relay connections"
+                            "refusing a feed connection: too many connections opening"
                         );
                         incoming.refuse();
                         continue;
                     };
                     let shared = shared.clone();
                     let shutdown = shutdown.clone();
+                    let relays = relays.clone();
                     connections.spawn(async move {
-                        let _permit = permit;
-                        serve_connection(shared, incoming, shutdown).await;
+                        serve_connection(shared, incoming, permit, relays, shutdown).await;
                     });
                 }
                 Some(_) = connections.join_next(), if !connections.is_empty() => {}
@@ -412,63 +457,130 @@ impl Drop for OpenCount<'_> {
     }
 }
 
-// D-PXY-15 (SRD PXY-07), D-SEC-05 (SRD PSA-10): only the pool's relay reads the feed.
-async fn serve_connection(
-    shared: Arc<Shared>,
-    incoming: quinn::Incoming,
-    shutdown: CancellationToken,
-) {
-    let remote_addr = incoming.remote_address();
+/// How a connection's unauthenticated phase ended.
+enum Opening {
+    /// The configured relay, authenticated.
+    Accepted {
+        connection: quinn::Connection,
+        send: quinn::SendStream,
+        open: FeedOpen,
+        token_expires_at: Option<SystemTime>,
+    },
+    /// Refused with `reason`, answered on `send`.
+    Refused {
+        connection: quinn::Connection,
+        send: quinn::SendStream,
+        reason: String,
+        relay_replica_id: Option<String>,
+    },
+    /// Nothing to answer on.
+    Lost(String),
+}
+
+// D-PXY-15 (SRD PXY-07), D-SEC-05 (SRD PSA-10): the QUIC handshake, the `open`, and the token's
+// identity.
+async fn open_connection(shared: &Shared, incoming: quinn::Incoming) -> Opening {
     let connection = match incoming.await {
         Ok(connection) => connection,
-        Err(error) => {
-            debug!(%remote_addr, %error, "feed connection failed before it opened");
-            return;
-        }
+        Err(error) => return Opening::Lost(format!("handshake failed: {error}")),
     };
-    let config = &shared.config;
-    let opened = tokio::time::timeout(config.open_timeout, async {
-        let (send, mut recv) = connection.accept_bi().await.ok()?;
-        let frame = read_feed_frame(&mut recv).await;
-        Some((send, recv, frame))
-    })
-    .await;
-    let Ok(Some((mut send, _recv, frame))) = opened else {
-        bump(&shared.counters.refused);
-        debug!(%remote_addr, "feed connection sent no open in time");
-        connection.close(VarInt::from_u32(FEED_CLOSE_REFUSED), b"no feed open");
-        return;
+    let (send, mut recv) = match connection.accept_bi().await {
+        Ok(streams) => streams,
+        Err(error) => return Opening::Lost(format!("no feed stream: {error}")),
     };
-    let open = match frame {
+    let open = match read_feed_frame(&mut recv).await {
         Ok(Some(FeedFrame::Open(open))) => open,
         Ok(other) => {
             let what = other.map_or("the end of the stream".to_owned(), |frame| {
                 frame.to_string()
             });
-            let reason = format!("expected an open frame, got {what}");
-            refuse(&shared, &connection, &mut send, reason).await;
-            return;
+            return Opening::Refused {
+                connection,
+                send,
+                reason: format!("expected an open frame, got {what}"),
+                relay_replica_id: None,
+            };
         }
         Err(error) => {
-            let reason = format!("unreadable open frame: {error}");
-            refuse(&shared, &connection, &mut send, reason).await;
-            return;
+            return Opening::Refused {
+                connection,
+                send,
+                reason: format!("unreadable open frame: {error}"),
+                relay_replica_id: None,
+            };
         }
     };
-    let relay_replica_id = open.relay_replica_id.clone();
-    let token_expires_at = match check_open(&shared, &open).await {
-        Ok(expires_at) => expires_at,
-        Err(reason) => {
+    match check_open(shared, &open).await {
+        Ok(token_expires_at) => Opening::Accepted {
+            connection,
+            send,
+            open,
+            token_expires_at,
+        },
+        Err(reason) => Opening::Refused {
+            connection,
+            send,
+            reason,
+            relay_replica_id: Some(open.relay_replica_id),
+        },
+    }
+}
+
+// D-PXY-15 (SRD PXY-07), D-SEC-05 (SRD PSA-10): only the pool's relay reads the feed.
+// D-SG-17 (SRD SEC-L2-08): an unauthenticated peer holds a pending slot only, for at most the
+// open timeout; a relay slot is taken once the relay is authenticated.
+async fn serve_connection(
+    shared: Arc<Shared>,
+    incoming: quinn::Incoming,
+    pending: OwnedSemaphorePermit,
+    relays: Arc<Semaphore>,
+    shutdown: CancellationToken,
+) {
+    let remote_addr = incoming.remote_address();
+    let config = &shared.config;
+    let opening = tokio::time::timeout(config.open_timeout, open_connection(&shared, incoming))
+        .await
+        .unwrap_or_else(|_| Opening::Lost("no authenticated open in time".to_owned()));
+    let (connection, mut send, open, token_expires_at) = match opening {
+        Opening::Accepted {
+            connection,
+            send,
+            open,
+            token_expires_at,
+        } => (connection, send, open, token_expires_at),
+        Opening::Refused {
+            connection,
+            mut send,
+            reason,
+            relay_replica_id,
+        } => {
             warn!(
                 %remote_addr,
-                relay_replica_id = %relay_replica_id,
+                relay_replica_id = ?relay_replica_id,
                 reason = %reason,
                 "refusing a relay's feed connection"
             );
             refuse(&shared, &connection, &mut send, reason).await;
             return;
         }
+        Opening::Lost(reason) => {
+            bump(&shared.counters.refused);
+            debug!(%remote_addr, reason, "feed connection ended before it was authenticated");
+            return;
+        }
     };
+    let relay_replica_id = open.relay_replica_id.clone();
+    let Ok(_relay_slot) = relays.try_acquire_owned() else {
+        warn!(
+            %remote_addr,
+            relay_replica_id = %relay_replica_id,
+            "refusing a relay's feed connection: too many relay connections"
+        );
+        let reason = "too many relay connections".to_owned();
+        refuse(&shared, &connection, &mut send, reason).await;
+        return;
+    };
+    drop(pending);
     let version = open.version.min(FEED_PROTOCOL_VERSION);
     let accept = FeedFrame::Accept(FeedAccept {
         accepted: true,
@@ -530,17 +642,8 @@ async fn check_open(shared: &Shared, open: &FeedOpen) -> Result<Option<SystemTim
     if open.token.is_empty() {
         return Err("no feed token".to_owned());
     }
-    let validated = tokio::time::timeout(
-        shared.config.open_timeout,
-        shared.validator.validate(&open.token),
-    )
-    .await
-    .unwrap_or_else(|_| {
-        Err(FeedAuthError::Unavailable(
-            "the token check timed out".to_owned(),
-        ))
-    });
-    match validated {
+    // Bounded by the open timeout of the whole unauthenticated phase.
+    match shared.validator.validate(&open.token).await {
         Ok(account) if account == shared.config.relay_account => {
             let expires_at = PoolToken::new(open.token.clone()).expires_at();
             // A token past its `exp` would be closed at once; refusing it makes the relay back
@@ -577,7 +680,8 @@ async fn refuse(
         let _ = send.stopped().await;
         Ok::<(), ProtocolError>(())
     };
-    let _ = tokio::time::timeout(shared.config.write_timeout, delivered).await;
+    // Still unauthenticated: bounded like the rest of the opening.
+    let _ = tokio::time::timeout(shared.config.open_timeout, delivered).await;
     connection.close(VarInt::from_u32(FEED_CLOSE_REFUSED), b"feed refused");
 }
 
@@ -597,6 +701,8 @@ async fn sleep_until_or_pending(at: Option<Instant>) {
 /// One relay connection's reports.
 struct Reporter {
     shared: Arc<Shared>,
+    /// This connection's key in `Shared::reported`.
+    id: u64,
     send: quinn::SendStream,
     sequence: u64,
     /// The last whole accounting sent on this connection.
@@ -607,8 +713,13 @@ struct Reporter {
 
 impl Reporter {
     fn new(shared: Arc<Shared>, send: quinn::SendStream) -> Self {
+        let id = shared.next_connection.fetch_add(1, Ordering::Relaxed);
+        shared.reported.send_modify(|reported| {
+            reported.insert(id, 0);
+        });
         Self {
             shared,
+            id,
             send,
             sequence: 0,
             sent: None,
@@ -627,11 +738,13 @@ impl Reporter {
     ) -> ReportEnd {
         let mut load = self.shared.load_version.subscribe();
         load.mark_unchanged();
-        let expiry = token_expires_at.map(|expires_at| {
-            Instant::now()
-                + expires_at
+        // An expiry too far away to represent is no expiry.
+        let expiry = token_expires_at.and_then(|expires_at| {
+            Instant::now().checked_add(
+                expires_at
                     .duration_since(SystemTime::now())
-                    .unwrap_or(Duration::ZERO)
+                    .unwrap_or(Duration::ZERO),
+            )
         });
         if let Err(end) = self.report(true).await {
             return end;
@@ -697,6 +810,8 @@ impl Reporter {
     /// Sends the whole accounting when a value changed since the last whole report; else, when
     /// `heartbeat`, a report that only advances the time; else nothing.
     async fn report(&mut self, heartbeat: bool) -> Result<(), ReportEnd> {
+        // Read before sampling: the sample reflects at least this version.
+        let version = *self.shared.load_version.borrow();
         let now_ms = unix_ms(SystemTime::now());
         let models = self.sample(now_ms);
         let changed = self
@@ -704,6 +819,8 @@ impl Reporter {
             .as_ref()
             .is_none_or(|sent| !same_model_values(sent, &models));
         if !changed && !heartbeat {
+            // The relay holds these values already.
+            self.mark_reported(version);
             return Ok(());
         }
         self.sequence += 1;
@@ -729,6 +846,27 @@ impl Reporter {
             bump(&self.shared.counters.heartbeats);
         }
         self.last_report_at = Instant::now();
+        self.mark_reported(version);
         Ok(())
+    }
+
+    fn mark_reported(&self, version: u64) {
+        self.shared
+            .reported
+            .send_if_modified(|reported| match reported.get_mut(&self.id) {
+                Some(current) if *current < version => {
+                    *current = version;
+                    true
+                }
+                _ => false,
+            });
+    }
+}
+
+impl Drop for Reporter {
+    fn drop(&mut self) {
+        self.shared.reported.send_modify(|reported| {
+            reported.remove(&self.id);
+        });
     }
 }

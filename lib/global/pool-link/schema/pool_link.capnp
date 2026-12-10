@@ -22,7 +22,9 @@
 #     in the fleet decodes it, and gate the writer on the peer's negotiated protocol version.
 #  5. A change that alters the meaning of an existing field needs a new field, not a new meaning.
 #  6. Bump PROTOCOL_VERSION (src/wire.rs) when writers start sending something a reader must
-#     understand; readers accept the current and the two previous versions (SVC-04).
+#     understand; readers accept the current and the two previous versions (SVC-04), except
+#     where a version says otherwise: version 4 (the separate relay) refuses 2 and 3 and keeps
+#     the legacy 1 (see "Versions" in src/wire.rs).
 
 @0xcccc1d2d6dc1a2ac;
 
@@ -315,9 +317,10 @@ struct PoolState {
     observedAtUnixMs @1 :UInt64;
     # When the relay sampled this update. Informational. 0 means not sent.
     roster           @2 :List(Text);
-    # Null: unchanged. Otherwise the complete set of proxy replica IDs this relay replica
-    # expects (the proxy Service's endpoints): Stargate drops this relay's entries of every
-    # other proxy replica. Sent with every full state and whenever the roster changes.
+    # Null: unchanged (or not known yet). Otherwise the complete set of proxy replica IDs this
+    # relay replica expects (the proxy Service's endpoints, at most MAX_POOL_PROXIES): Stargate
+    # drops this relay's entries of every other proxy replica. Sent with every full state and
+    # whenever the roster changes, once the relay knows it.
     proxies          @3 :List(ProxyState);
     models           @4 :List(PoolModelState);
 }
@@ -331,8 +334,10 @@ struct ProxyState {
     observedAtUnixMs @2 :UInt64;
     # When the proxy sampled its newest report this relay holds. Every value of the proxy
     # replica's last whole entry from this relay is current as of the latest such time (as
-    # StateUpdate.observedAtUnixMs). Stargate keeps, per proxy replica, the entry with the newest
-    # time across the pool's relay replicas.
+    # StateUpdate.observedAtUnixMs): a value's freshness is the later of its own group time in
+    # ModelState and this. Stargate keeps, per proxy replica, the entry with the newest time
+    # across the pool's relay replicas. 0 means unknown: such an entry's values have no age and
+    # count as stale.
     models           @3 :List(ModelState);
     # Null: unchanged since this relay's last entry for the proxy replica; only
     # observedAtUnixMs advances (the proxy reported again, same values). Otherwise the proxy
@@ -354,7 +359,9 @@ struct PoolModelState {
     # Complete or absent: a field is set only when every expected source reported it within its
     # freshness window; null when no field is complete.
     totalObservedAtUnixMs  @4 :UInt64;
-    # The oldest observation time among the sources in `total`; governs its freshness.
+    # The oldest observation time among the sources in `total`; governs its freshness. A writer
+    # sends a total only with its time. 0 with a total set (no writer does) means stale: never
+    # use the receipt time for it, or a periodic full refresh would make old values look fresh.
     roles                  @5 :List(RoleState);
     # Disaggregated pools: the engine state per role. Empty for aggregated pools.
 }
@@ -365,7 +372,8 @@ struct RoleState {
     stats            @1 :ModelStats;
     # The role's engine state: KV capacity and use, max concurrency. Null when absent.
     observedAtUnixMs @2 :UInt64;
-    # When the relay's state source observed it. 0 means unknown.
+    # When the relay's state source observed it. A writer sends stats only with their time; 0
+    # with stats set (no writer does) means stale, never the receipt time.
 }
 
 # ---------------------------------------------------------------------------------------------

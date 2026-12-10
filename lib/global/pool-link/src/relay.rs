@@ -88,10 +88,16 @@
 //! - Design note (D-API-05): a stream that Stargate ends, that fails, or whose Stargate stops
 //!   answering drains its tunnel so the relay reconnects with a new control stream. A refused
 //!   hello does not: the stream retries transient refusals itself.
-//! - Design note (D-PRL-09): a full state larger than one frame goes out in consecutive frames
-//!   (each a valid delta, the roster in the first), which may exceed the ack window by the extra
-//!   frames; one proxy replica's entry is never split, so a proxy replica serving more than about
-//!   800 models with full stats would not fit one frame (outside the POC's scale envelope).
+//! - Design note (D-PRL-09, D-SG-17): a full state larger than one frame goes out in consecutive
+//!   frames (each a valid delta, the roster in the first), split by entry count and then by
+//!   encoded size, which may exceed the ack window by the extra frames. One proxy replica's entry
+//!   is never split; an entry that does not fit a frame on its own is dropped, logged at `error`
+//!   and counted (`RelayStats::dropped_entries`), so no input makes the stream fail and the
+//!   tunnel redial in a loop. Combined values stay within the wire's limits too (label unions,
+//!   the roster, roles; see the `combine` docs).
+//! - Design note (D-PRL-09, D-SG-07): values without an observation time never enter a total or
+//!   a role's stats: they cannot be aged, and a periodic full refresh would otherwise make them
+//!   look fresh at Stargate.
 
 mod combine;
 pub mod metrics;
