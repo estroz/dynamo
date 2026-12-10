@@ -57,6 +57,10 @@ L2_ENV_VARS = {
     "l2_tls_server_name": "DYN_L2_TLS_SERVER_NAME",
     "l2_tls_insecure": "DYN_L2_TLS_INSECURE",
     "l2_input_tps_capacity": "DYN_L2_INPUT_TPS_CAPACITY",
+    "l2_feed_listen": "DYN_L2_FEED_LISTEN",
+    "l2_feed_cert_path": "DYN_L2_FEED_CERT_PATH",
+    "l2_feed_key_path": "DYN_L2_FEED_KEY_PATH",
+    "l2_feed_relay_account": "DYN_L2_FEED_RELAY_ACCOUNT",
 }
 
 
@@ -293,6 +297,11 @@ class FrontendConfig(RouterConfigBase, KvRouterConfigBase, AisPerfConfigBase):
     l2_tls_server_name: Optional[str] = None
     l2_tls_insecure: bool = False
     l2_input_tps_capacity: Optional[float] = None
+    # The accounting feed the pool relay reads (SDD 3.5, D-PXY-15): all four or none.
+    l2_feed_listen: Optional[str] = None
+    l2_feed_cert_path: Optional[str] = None
+    l2_feed_key_path: Optional[str] = None
+    l2_feed_relay_account: Optional[str] = None
 
     _VALID_TOKENIZER_BACKENDS = {"default", "fastokens", "basetenkenizer"}
 
@@ -537,6 +546,20 @@ class FrontendConfig(RouterConfigBase, KvRouterConfigBase, AisPerfConfigBase):
             raise ValueError(
                 "L2 needs --l2-tls-ca-path, or --l2-tls-insecure for local development"
             )
+        feed = [
+            self.l2_feed_listen,
+            self.l2_feed_cert_path,
+            self.l2_feed_key_path,
+            self.l2_feed_relay_account,
+        ]
+        if any(self._l2_set(value) for value in feed) and not all(
+            self._l2_set(value) for value in feed
+        ):
+            raise ValueError(
+                "the L2 accounting feed needs all of --l2-feed-listen, "
+                "--l2-feed-cert-path, --l2-feed-key-path and --l2-feed-relay-account, "
+                "or none"
+            )
 
     def l2_args(self) -> Dict[str, Any]:
         """Keyword arguments of ``dynamo.llm.L2Args``: the parsed L2 settings, passed
@@ -552,6 +575,10 @@ class FrontendConfig(RouterConfigBase, KvRouterConfigBase, AisPerfConfigBase):
             "tls_server_name": self.l2_tls_server_name,
             "tls_insecure": bool(self.l2_tls_insecure),
             "input_tps_capacity": self.l2_input_tps_capacity,
+            "feed_listen": self.l2_feed_listen,
+            "feed_cert_path": self.l2_feed_cert_path,
+            "feed_key_path": self.l2_feed_key_path,
+            "feed_relay_account": self.l2_feed_relay_account,
         }
 
 
@@ -1290,14 +1317,14 @@ class FrontendArgGroup(ArgGroup):
             default=None,
             help=(
                 "Path of the L2 pool declaration file (JSON: models, features, "
-                "routing_key, weight). Every replica of the pool mounts "
-                "the same file. Removing the file withdraws the pool from Stargate; "
-                "with a ConfigMap mount, remove the key (deleting the whole ConfigMap "
-                "usually leaves the mounted file in place). The pool rejoins when the "
-                "file comes back with a higher generation (stamped by the automation). "
+                "routing_key, weight). Every replica of the pool and of its relay "
+                "mounts the same file; the frontend reads it for the models it "
+                "serves (the pool relay announces it). Removing the file closes the "
+                "frontend's tunnels (the relay withdraws the pool); with a ConfigMap "
+                "mount, remove the key. A valid file that appears again dials again. "
                 "A file missing at start, in a directory that exists (a ConfigMap "
-                "volume without the key), does not fail it: the frontend starts "
-                "withdrawn, serves direct clients, and joins when a valid file appears. "
+                "volume without the key), does not fail it: the frontend dials "
+                "nothing, serves direct clients, and dials when a valid file appears. "
                 "If the file's directory does not exist either, startup fails."
             ),
             env=self.env,
@@ -1375,6 +1402,52 @@ class FrontendArgGroup(ArgGroup):
                 "--initial-input-tps. Unset: unknown, and Stargate weighs the pool by "
                 "the median of the others until its input rate is first measured, then "
                 "by that live rate, which moves with load; set it next to Pylon pools."
+            ),
+            env=self.env,
+        )
+        add_argument(
+            l2,
+            flag_name="--l2-feed-listen",
+            env_var="DYN_L2_FEED_LISTEN",
+            default=None,
+            help=(
+                "Where the L2 accounting feed listens (QUIC over UDP): a port, bound "
+                "on 0.0.0.0, or a socket address such as [::]:4434. The pool relay's "
+                "replicas dial it to read this replica's accounting. Needs the other "
+                "--l2-feed-* settings; without any, no relay can read this replica."
+            ),
+            env=self.env,
+        )
+        add_argument(
+            l2,
+            flag_name="--l2-feed-cert-path",
+            env_var="DYN_L2_FEED_CERT_PATH",
+            default=None,
+            help=(
+                "PEM certificate chain of the feed port, for the frontend Service's "
+                "DNS name (<service>.<namespace>.svc), which the pool relay verifies."
+            ),
+            env=self.env,
+        )
+        add_argument(
+            l2,
+            flag_name="--l2-feed-key-path",
+            env_var="DYN_L2_FEED_KEY_PATH",
+            default=None,
+            help="PEM private key of the feed port's certificate.",
+            env=self.env,
+        )
+        add_argument(
+            l2,
+            flag_name="--l2-feed-relay-account",
+            env_var="DYN_L2_FEED_RELAY_ACCOUNT",
+            default=None,
+            help=(
+                "The pool relay's service account, <namespace>/<name>: the only "
+                "identity allowed to read the feed. Its projected token (audience "
+                "'l2-feed') is checked with the Kubernetes TokenReview API, so the "
+                "frontend's service account needs create on tokenreviews "
+                "(system:auth-delegator)."
             ),
             env=self.env,
         )

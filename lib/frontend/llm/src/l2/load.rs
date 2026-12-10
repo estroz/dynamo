@@ -1,8 +1,9 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! The frontend's load source for the L2 relay role: this replica's share of each model, built
-//! from the frontend's own accounting (SDD 3.6, D-PRL-05, D-PRL-08; SDD 3.5, D-PXY-04, D-PXY-05).
+//! The frontend's load source for the L2 accounting feed: this replica's share of each model,
+//! built from the frontend's own accounting (SDD 3.6, D-PRL-05, D-PRL-08; SDD 3.5, D-PXY-04,
+//! D-PXY-05, D-PXY-15).
 //!
 //! Implements:
 //! - SDD 3.6, D-PRL-05 (SRD PRL-07, PRL-09): the load is the proxy's own accounting.
@@ -51,26 +52,27 @@
 //!   under the model it serves (`committed_model_views`).
 //!
 //! D-PXY-13 (SRD PXY-12, PRC-03): constructing a source reads nothing and starts nothing, and only
-//! the relay role calls it. The existing `frontend_load` publisher and the Pool Relay are not
-//! touched: the snapshot does not advance the frame `sequence`, so the publisher's first frame is
-//! still sequence 1, which the Pool Relay reads as counting from zero.
+//! the feed calls it. The snapshot does not advance the frame `sequence` of the `frontend_load`
+//! publisher, which an L2 frontend does not run (D-PXY-15: one load path per pool; the HTTP
+//! entrypoint turns it off when L2 is configured) and every other frontend runs unchanged.
 //!
 //! Design note (D-PRL-01, D-PRL-08): an alias and the model it resolves to, both declared, report
 //! the same counters under two names; the frontend does not split load by the requested name.
 //!
-//! # The relay role's load source
+//! # The feed's load source
 //!
-//! [`FrontendLoadSource`] implements pool-link's `control::LoadSource` (re-exported here as
-//! [`LoadSource`]) and is handed to the relay role by `super::start`. That task calls
+//! [`FrontendLoadSource`] implements pool-link's `feed::LoadSource` (re-exported here as
+//! [`LoadSource`]; the trait the embedded relay role read, moved unchanged) and is handed to the
+//! feed port (`feed::FeedServer`) by `super::start`. That task calls
 //! [`FrontendLoadSource::refresh`] on a short tick and when the model watcher reports an update,
-//! and `RelayRole::load_changed` when the shares changed (or at once on an update), so changes
-//! reach Stargate within that tick or at once.
+//! and `FeedServer::load_changed` when the shares changed (or at once on an update), so changes
+//! reach the relay replicas within that tick plus the feed's coalescing window (50 ms).
 //!
-//! Design note (D-PRL-03, PRL-10): once refreshed, the source answers every control stream from
-//! the refreshed shares, so one snapshot of the accounting per tick serves every Stargate replica,
-//! and an idle frontend computes one snapshot per tick and wakes no stream. Without a refresh
-//! (and after [`FrontendLoadSource::uncache`], during the drain) every read takes a fresh
-//! snapshot.
+//! Design note (D-PRL-03, D-PXY-15, PRL-10): once refreshed, the source answers every relay
+//! connection from the refreshed shares, so one snapshot of the accounting per tick serves every
+//! relay replica, and an idle frontend computes one snapshot per tick and wakes no connection.
+//! Without a refresh (and after [`FrontendLoadSource::uncache`], during the drain) every read
+//! takes a fresh snapshot.
 //!
 //! Design note (D-PRL-08, D-PXY-03): the admission state is set only when it is known: `HardFull`
 //! from draining on (the frontend refuses every new request then, `track_inflight_inference` and
@@ -92,8 +94,8 @@ use parking_lot::Mutex;
 use crate::http::service::l2_tunnel::DeclaredModels;
 use crate::http::service::service_v2::State;
 
-/// Re-exported: the relay role's load source trait (pool-link `control`).
-pub use dynamo_pool_link::control::LoadSource;
+/// Re-exported: the feed's load source trait (pool-link `feed`).
+pub use dynamo_pool_link::feed::LoadSource;
 
 // D-PRL-05 (SRD PRL-07, PRL-09), D-PXY-04 (SRD PXY-07): the frontend's accounting as pool state.
 /// The Dynamo frontend's [`LoadSource`]: its `frontend_load` frame, converted by pool-link, with
@@ -103,7 +105,7 @@ pub struct FrontendLoadSource {
     frontend_instance_id: u64,
     /// The pool's declared model names; `None` emits one share per committed model.
     declared: Option<DeclaredModels>,
-    /// Rate baselines for `output_tps`; shared by every control stream that reads this source.
+    /// Rate baselines for `output_tps`; shared by every relay connection that reads this source.
     baseline: Mutex<RateBaseline>,
     /// The shares of the last [`Self::refresh`], answered to every reader until the next one.
     cached: Mutex<Option<Vec<PoolShare>>>,
@@ -232,10 +234,11 @@ impl FrontendLoadSource {
         self
     }
 
-    // D-PRL-03 (SRD PRL-03, PRL-10): one snapshot per tick for every control stream.
+    // D-PRL-03 (SRD PRL-03, PRL-10), D-PXY-15 (SRD PRL-10): one snapshot per tick for every relay
+    // connection.
     /// Takes a snapshot of the shares and answers every read with it until the next refresh;
     /// returns whether the shares changed since the last refresh (timestamps aside), that is,
-    /// whether the relay role should be told the load changed.
+    /// whether the feed should be told the load changed.
     pub fn refresh(&self) -> bool {
         let shares = self.snapshot();
         let mut cached = self.cached.lock();

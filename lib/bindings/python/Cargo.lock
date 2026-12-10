@@ -2598,6 +2598,7 @@ dependencies = [
  "half",
  "http-body-util",
  "image",
+ "kube",
  "mime",
  "oneshot",
  "parking_lot",

@@ -944,6 +944,12 @@ pub struct HttpServiceConfig {
     #[builder(default = "None")]
     namespace: Option<String>,
 
+    /// Whether to publish the 1 s `frontend_load` event when a runtime is set (and
+    /// `DYN_SERVING_LOAD_PUBLISH` allows it). An L2 pool proxy turns it off: its accounting
+    /// reaches the pool relay over its feed, one load path per pool (SDD 3.5, D-PXY-15).
+    #[builder(default = "true")]
+    publish_frontend_load: bool,
+
     /// Interval for SSE comment frames while a streaming response is idle.
     /// Defaults to `DYN_HTTP_SSE_KEEP_ALIVE_INTERVAL_MS` when not set explicitly.
     #[builder(setter(strip_option), default = "sse_keep_alive_from_env()")]
@@ -1698,10 +1704,13 @@ impl HttpServiceConfigBuilder {
             rl_router,
             rl_port: config.rl_port,
             admin,
-            frontend_load_target: config.runtime.map(|runtime| FrontendLoadTarget {
-                runtime,
-                namespace: crate::frontend_load::frontend_load_namespace(config.namespace),
-            }),
+            // D-PXY-15 (SRD PXY-07, PRL-07): an L2 frontend's load goes over its feed only.
+            frontend_load_target: config.runtime.filter(|_| config.publish_frontend_load).map(
+                |runtime| FrontendLoadTarget {
+                    runtime,
+                    namespace: crate::frontend_load::frontend_load_namespace(config.namespace),
+                },
+            ),
             prometheus_registry: registry,
             _drt_metrics_attachment: drt_metrics_attachment,
         })

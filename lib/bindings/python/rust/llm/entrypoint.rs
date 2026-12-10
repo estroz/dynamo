@@ -756,13 +756,17 @@ pub(crate) struct L2Args {
     tls_insecure: bool,
     discovery_seed: Option<String>,
     input_tps_capacity: Option<f64>,
+    feed_listen: Option<String>,
+    feed_cert_path: Option<PathBuf>,
+    feed_key_path: Option<PathBuf>,
+    feed_relay_account: Option<String>,
 }
 
 #[pymethods]
 impl L2Args {
     #[allow(clippy::too_many_arguments)]
     #[new]
-    #[pyo3(signature = (seed=None, pool_config=None, token_file=None, replica_id=None, tls_ca_path=None, tls_server_name=None, tls_insecure=false, discovery_seed=None, input_tps_capacity=None))]
+    #[pyo3(signature = (seed=None, pool_config=None, token_file=None, replica_id=None, tls_ca_path=None, tls_server_name=None, tls_insecure=false, discovery_seed=None, input_tps_capacity=None, feed_listen=None, feed_cert_path=None, feed_key_path=None, feed_relay_account=None))]
     fn new(
         seed: Option<String>,
         pool_config: Option<PathBuf>,
@@ -773,6 +777,10 @@ impl L2Args {
         tls_insecure: bool,
         discovery_seed: Option<String>,
         input_tps_capacity: Option<f64>,
+        feed_listen: Option<String>,
+        feed_cert_path: Option<PathBuf>,
+        feed_key_path: Option<PathBuf>,
+        feed_relay_account: Option<String>,
     ) -> Self {
         Self {
             seed,
@@ -784,6 +792,10 @@ impl L2Args {
             tls_insecure,
             discovery_seed,
             input_tps_capacity,
+            feed_listen,
+            feed_cert_path,
+            feed_key_path,
+            feed_relay_account,
         }
     }
 }
@@ -809,6 +821,10 @@ impl L2Args {
             tls_server_name: self.tls_server_name.clone(),
             tls_insecure: self.tls_insecure,
             input_tps_capacity: self.input_tps_capacity,
+            feed_listen: self.feed_listen.clone(),
+            feed_cert_path: self.feed_cert_path.clone(),
+            feed_key_path: self.feed_key_path.clone(),
+            feed_relay_account: self.feed_relay_account.clone(),
         }
         .normalized()
     }
