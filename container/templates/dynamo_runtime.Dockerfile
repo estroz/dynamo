@@ -47,6 +47,8 @@ ENV PROTOC=/usr/local/bin/protoc
 RUN protoc --version && test -f /usr/local/include/google/protobuf/struct.proto
 
 COPY --chown=dynamo: --from=wheel_builder /opt/dynamo/dist/*.whl /opt/dynamo/wheelhouse/
+# The L2 pool relay binary, run by the Dynamo operator as `<dgd>-l2-relay` (D-PRL-09).
+COPY --from=wheel_builder /opt/dynamo/dist/bin/dynamo-l2-relay /usr/local/bin/dynamo-l2-relay
 
 # Install Python for framework=none runtime (cuda-dl-base doesn't include Python)
 # This is needed to create venv and install dynamo packages
