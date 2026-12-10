@@ -27,7 +27,12 @@
 //! - SDD 3.5, D-PXY-06 (SRD PXY-09, MDL-09): a replica's own drain ([`FeedServer::set_draining`])
 //!   reports every model as draining over the feed; the relay forwards it.
 //! - SDD 4.7, D-SEC-02 (SRD SEC-L2-02, PSA-01): the feed runs over TLS 1.3; the relay verifies the
-//!   proxy's certificate against [`FeedClientConfig::trust`] and the endpoint's server name.
+//!   proxy's certificate against [`FeedClientConfig::trust`] and the endpoint's server name, so
+//!   its token goes only to a verified proxy. Insecure trust is refused unless
+//!   [`FeedClientConfig::allow_insecure_trust`] is set (development only; logged once at `warn`).
+//! - SDD 3.4, D-SG-17 (SRD SEC-L2-08): a peer that has not authenticated holds only one of
+//!   [`FeedServerConfig::max_pending_opens`] slots, for at most the open timeout; the relay slots
+//!   ([`FeedServerConfig::max_connections`]) are taken after authentication.
 //! - SDD 4.7, D-SEC-10 (SRD SEC-L2-06, OBS-06): the relay's token is never logged; refusals log
 //!   the relay replica ID and the identity the validator returned, never the token.
 //! - SDD 3.5, D-PXY-13 (SRD PXY-12, PRC-03): building a [`FeedServer`] or a [`FeedClient`] opens
@@ -54,6 +59,9 @@
 //! server.load_changed();
 //! // on SIGTERM, before draining the tunnels:
 //! server.set_draining(true);
+//! server.await_reported(Duration::from_secs(2)).await;   // the report left for every relay
+//! tokio::time::sleep(RELAY_PUBLISH_GRACE).await;         // the relays publish it to Stargate
+//! // now drain the tunnels
 //! ```
 //!
 //! # Design notes
@@ -92,7 +100,11 @@ pub use client::{
     DEFAULT_FEED_IDLE_TIMEOUT, FeedClient, FeedClientConfig, FeedSink, FeedState, ProxyEndpoint,
     ProxyReport,
 };
-pub use server::{BoundFeedServer, FeedServer, FeedServerConfig, FeedServerStats, FeedServerTls};
+pub use server::{
+    BoundFeedServer, DEFAULT_FEED_MAX_CONNECTIONS, DEFAULT_FEED_MAX_PENDING_OPENS,
+    DEFAULT_FEED_OPEN_TIMEOUT, DEFAULT_FEED_WRITE_TIMEOUT, FeedServer, FeedServerConfig,
+    FeedServerStats, FeedServerTls,
+};
 
 use crate::state::PoolShare;
 
@@ -110,6 +122,14 @@ pub const DEFAULT_FEED_HEARTBEAT: Duration = Duration::from_secs(1);
 
 /// Default coalescing window of change-driven reports (50 ms, within the SDD's 10 to 100 ms).
 pub const DEFAULT_FEED_COALESCE: Duration = Duration::from_millis(50);
+
+// D-PXY-06 (SRD PXY-09, MDL-09), D-PRL-03 (SRD PRL-03, PRL-10): how long a draining report takes
+// from the relay to Stargate.
+/// How long a proxy waits, after [`FeedServer::await_reported`] returned, before it drains its
+/// tunnels on SIGTERM (1 s): the relay publishes a change within its coalescing window (10 ms) once
+/// its ack window has room, and every heartbeat (1 s) at the latest. Waiting less costs retries
+/// (a draining tunnel refuses new streams with a retryable refusal), never failures.
+pub const RELAY_PUBLISH_GRACE: Duration = Duration::from_secs(1);
 
 /// The QUIC close code of a normal end (a shutdown on either side).
 pub const FEED_CLOSE_DONE: u32 = 0;

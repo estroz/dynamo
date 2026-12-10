@@ -20,6 +20,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use quinn::VarInt;
@@ -165,6 +166,12 @@ pub struct FeedClientConfig {
     /// Silence after which a connection is redialed: the larger of this and three of the proxy's
     /// heartbeats.
     pub idle_timeout: Duration,
+    // D-SEC-02 (SRD SEC-L2-02, PSA-01): the token goes only to a verified proxy.
+    /// Allow [`TlsTrust::InsecureSkipVerify`], for local development only (default `false`):
+    /// without verification the relay's feed token goes to whatever answers at the dial address.
+    /// [`FeedClient::new`] refuses insecure trust unless this is set, and logs a warning once when
+    /// it is used. Production configuration checks must keep it off (D-SEC-02).
+    pub allow_insecure_trust: bool,
 }
 
 impl FeedClientConfig {
@@ -178,6 +185,7 @@ impl FeedClientConfig {
             connect_timeout: DEFAULT_FEED_CONNECT_TIMEOUT,
             backoff: BackoffConfig::default(),
             idle_timeout: DEFAULT_FEED_IDLE_TIMEOUT,
+            allow_insecure_trust: false,
         }
     }
 
@@ -185,6 +193,13 @@ impl FeedClientConfig {
         if self.relay_replica_id.is_empty() {
             return Err(FeedError::Config(
                 "relay_replica_id must not be empty".to_owned(),
+            ));
+        }
+        if matches!(self.trust, TlsTrust::InsecureSkipVerify) && !self.allow_insecure_trust {
+            return Err(FeedError::Config(
+                "insecure trust would send the feed token to an unverified peer; set \
+                 allow_insecure_trust for local development only"
+                    .to_owned(),
             ));
         }
         if self.connect_timeout.is_zero()
@@ -218,16 +233,36 @@ impl FeedClientConfig {
 #[derive(Debug, Clone)]
 pub struct FeedClient {
     config: Arc<FeedClientConfig>,
+    /// Set once the insecure-trust warning was logged.
+    insecure_warned: Arc<AtomicBool>,
 }
 
 impl FeedClient {
-    /// A client for `config`. Validates it and builds a trial QUIC configuration; opens nothing.
+    /// A client for `config`. Validates it (insecure trust is refused unless
+    /// [`FeedClientConfig::allow_insecure_trust`]) and builds a trial QUIC configuration; opens
+    /// nothing.
     pub fn new(config: FeedClientConfig) -> Result<Self, FeedError> {
         config.validate()?;
         config.quic()?;
         Ok(Self {
             config: Arc::new(config),
+            insecure_warned: Arc::default(),
         })
+    }
+
+    // D-SEC-02 (SRD SEC-L2-02, PSA-01): say so when the token goes to an unverified peer.
+    /// Logs once per client, without the token, that the feed token goes to proxies whose
+    /// certificate is not verified (as the tunnel client does for the pool token).
+    fn warn_if_unverified(&self) {
+        if matches!(self.config.trust, TlsTrust::InsecureSkipVerify)
+            && !self.insecure_warned.swap(true, Ordering::Relaxed)
+        {
+            warn!(
+                relay_replica_id = %self.config.relay_replica_id,
+                "feed token sent without proxy certificate verification \
+                 (TlsTrust::InsecureSkipVerify); for development only"
+            );
+        }
     }
 
     /// The configuration.
@@ -246,6 +281,7 @@ impl FeedClient {
         sink: Arc<dyn FeedSink>,
         shutdown: CancellationToken,
     ) {
+        self.warn_if_unverified();
         let mut feeds: BTreeMap<String, (ProxyEndpoint, CancellationToken)> = BTreeMap::new();
         let mut tasks = tokio::task::JoinSet::new();
         let mut roster_open = true;

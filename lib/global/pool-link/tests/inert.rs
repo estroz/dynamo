@@ -413,12 +413,17 @@ mod construction {
         server.load_changed();
         server.set_draining(true);
         assert_eq!(server.stats().open_connections, 0);
-        let client = FeedClient::new(FeedClientConfig::new(
+        let mut config = FeedClientConfig::new(
             "relay-uid",
             TokenProvider::File("/nonexistent/feed-token".into()),
             TlsTrust::InsecureSkipVerify,
-        ))
-        .unwrap();
+        );
+        assert!(
+            FeedClient::new(config.clone()).is_err(),
+            "insecure trust is refused by default"
+        );
+        config.allow_insecure_trust = true;
+        let client = FeedClient::new(config).unwrap();
         drop((server, client));
     }
 
