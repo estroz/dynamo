@@ -48,7 +48,7 @@ use tokio::sync::{Semaphore, oneshot};
 use tokio::task::{JoinError, JoinHandle, JoinSet};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 use crate::client::{
     MAX_CONCURRENT_HEAD_READS, RequestBody, RequestHead, StreamError, TunnelClient,
@@ -87,19 +87,20 @@ pub fn draining_refusal() -> Refusal {
         .with_retry_after_ms(Some(DRAINING_RETRY_AFTER_MS))
 }
 
-// D-API-05 (SRD PRL-01, PRL-03, DSC-07): where the relay role (D-PRL-01..06) plugs in.
+// D-API-05 (SRD PRL-01, PRL-03, DSC-07): where the relay (D-PRL-01..04, D-PRL-09) plugs in.
 /// Runs the control stream of one tunnel connection.
 ///
-/// Without a hook a tunnel carries request streams only, as a v1 tunnel does. The relay role
-/// (`crate::control::RelayRole`) implements it: it opens the control stream with `open_bi` on
+/// Without a hook a tunnel carries request streams only, as a v1 tunnel does, and as every pool
+/// proxy's tunnel does from protocol version 4. The pool relay (`crate::relay::Relay`)
+/// implements it: it opens the control stream with `open_bi` on
 /// [`ControlContext::connection`] (the first stream this client opens after the handshake),
-/// sends `poolHello` and state, `tokenRefresh` before the token expires (D-SEC-03), cancels
+/// sends `poolHello` and the pool's state, `tokenRefresh` before the token expires (D-SEC-03), cancels
 /// [`ControlContext::drain`] on `goAway` (D-SG-21), and finishes the stream when
 /// [`ControlContext::closing`] is cancelled.
 ///
 /// [`TunnelConnection::serve`] calls [`Self::run`] once, after the handshake and before it
-/// accepts the first request stream, only when the session negotiated protocol version 2 or
-/// later ([`TunnelSession::control_stream_negotiated`]). The future runs in its own task beside
+/// accepts the first request stream, only when the session is not a legacy v1 session
+/// ([`TunnelSession::control_stream_negotiated`]). The future runs in its own task beside
 /// the request streams; when serving ends the client cancels `closing`, waits up to the close
 /// linger for the future, then cancels it.
 pub trait ControlStreamHook: Send + Sync + 'static {
@@ -140,7 +141,8 @@ pub struct ControlContext {
     /// reconnects. Cancelled too when the client shuts down.
     pub drain: CancellationToken,
     /// Cancel, together with [`Self::drain`], when Stargate sent `goAway` (D-SG-21). It is
-    /// [`TunnelConnection::go_away_signal`]: a replica tunnel built with
+    /// [`TunnelConnection::go_away_signal`], which the connection also cancels when Stargate
+    /// closes it with the GoAway code ([`is_go_away_close`]): a replica tunnel built with
     /// [`crate::client::ReplicaTunnel::stop_after_go_away`] then stops after the drain instead
     /// of redialing, and the replica list decides whether to dial that replica again.
     pub go_away: CancellationToken,
@@ -220,8 +222,10 @@ impl<H: TunnelHandler> TunnelConnection<H> {
 
     // D-SG-21 (SRD RES-08, DSC-03, SVC-03): tells the caller that the drain was Stargate's.
     /// Cancelled when the control-stream hook reports Stargate's `goAway`
-    /// ([`ControlContext::go_away`]). Take it before [`Self::serve`]; after a
-    /// [`ConnectionEnd::Drained`] it tells whether Stargate is leaving.
+    /// ([`ControlContext::go_away`]), and when Stargate closes the connection with the GoAway
+    /// code ([`is_go_away_close`]; a pool proxy of protocol version 4 has no control stream).
+    /// Take it before [`Self::serve`]; after a [`ConnectionEnd::Drained`] or
+    /// [`ConnectionEnd::Closed`] it tells whether Stargate is leaving.
     pub fn go_away_signal(&self) -> CancellationToken {
         self.go_away.clone()
     }
@@ -284,7 +288,18 @@ impl<H: TunnelHandler> TunnelConnection<H> {
         let end = match lost {
             Some(error) => {
                 cancel_all(&mut handlers).await;
-                debug!(stargate_id = ?self.session.stargate_id, %error, "tunnel connection closed");
+                // D-SG-21 (SRD RES-08, DSC-03, SVC-03): from protocol version 4 a proxy has no
+                // control stream to hear `goAway` on; Stargate's close with the GoAway code says
+                // the replica is leaving, so a tunnel that follows the list does not redial it.
+                if is_go_away_close(&error) {
+                    info!(
+                        stargate_id = ?self.session.stargate_id,
+                        "Stargate replica closed the tunnel going away"
+                    );
+                    self.go_away.cancel();
+                } else {
+                    debug!(stargate_id = ?self.session.stargate_id, %error, "tunnel connection closed");
+                }
                 ConnectionEnd::Closed(error)
             }
             None => {
@@ -422,6 +437,20 @@ impl<H: TunnelHandler> TunnelConnection<H> {
             go_away: self.go_away.clone(),
         })))
     }
+}
+
+// D-SG-21 (SRD RES-08, DSC-03, SVC-03): tunnel shutdown without a proxy control stream.
+/// Whether Stargate closed the connection because it is going away: an application close with
+/// [`StreamStopCode::GoAway`] (D-SG-21: Stargate stops opening streams on a tunnel it leaves,
+/// finishes the in-flight ones, then closes it with that code). From protocol version 4 this is
+/// how a pool proxy, which opens no control stream, learns that a Stargate replica left; a relay
+/// hears `goAway` on its control stream as well.
+pub fn is_go_away_close(error: &quinn::ConnectionError) -> bool {
+    matches!(
+        error,
+        quinn::ConnectionError::ApplicationClosed(close)
+            if close.error_code == VarInt::from(StreamStopCode::GoAway)
+    )
 }
 
 fn log_join(joined: Result<(), JoinError>) {

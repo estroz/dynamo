@@ -1,8 +1,10 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-# L2 tunnel schema: request-stream frames, handshake v2 and control-stream frames.
-# SDD 3.8, D-API-04 (tunnel wire protocol v2) and D-API-05 (control stream); SRD PXY-01, SVC-04.
+# L2 tunnel schema: request-stream frames, handshake v2, control-stream frames, and the
+# accounting feed from a pool proxy to its pool relay.
+# SDD 3.8, D-API-04 (tunnel wire protocol v2) and D-API-05 (control stream); SDD 3.6, D-PRL-09
+# (the relay's pool state) and SDD 3.5, D-PXY-15 (the feed); SRD PXY-01, SVC-04, PRL-03, PXY-07.
 #
 # Compatibility: this file is the continuation of Stargate's `quic.capnp` (NVIDIA/nvcf,
 # crates/protocol). It keeps that file's ID and every released struct, field name, ordinal and
@@ -20,7 +22,9 @@
 #     in the fleet decodes it, and gate the writer on the peer's negotiated protocol version.
 #  5. A change that alters the meaning of an existing field needs a new field, not a new meaning.
 #  6. Bump PROTOCOL_VERSION (src/wire.rs) when writers start sending something a reader must
-#     understand; readers accept the current and the two previous versions (SVC-04).
+#     understand; readers accept the current and the two previous versions (SVC-04), except
+#     where a version says otherwise: version 4 (the separate relay) refuses 2 and 3 and keeps
+#     the legacy 1 (see "Versions" in src/wire.rs).
 
 @0xcccc1d2d6dc1a2ac;
 
@@ -94,21 +98,29 @@ struct HandshakeAck {
 }
 
 # ---------------------------------------------------------------------------------------------
-# Control stream (D-API-05). The first bidirectional stream the pool proxy opens after an
-# accepted v2 handshake. Each frame is one Cap'n Proto message, size-capped before decoding,
-# and every list has an element limit checked before decoding (src/wire/control.rs).
+# Control stream (D-API-05). The first bidirectional stream the sender opens after an accepted
+# v2 or later handshake. Each frame is one Cap'n Proto message, size-capped before decoding, and
+# every list has an element limit checked before decoding (src/wire/control.rs).
+#
+# Senders: from protocol version 4 a pool relay replica (D-PRL-09); pool proxies open no
+# control stream, and their tunnels carry requests only. In versions 2 and 3 every pool proxy
+# replica ran the relay role and sent the frames marked "relay" below.
 # ---------------------------------------------------------------------------------------------
 
 struct ControlFrame {
     union {
-        poolHello    @0 :PoolHello;     # proxy -> Stargate
-        stateUpdate  @1 :StateUpdate;   # proxy -> Stargate
-        withdraw     @2 :Withdraw;      # proxy -> Stargate
-        tokenRefresh @3 :TokenRefresh;  # proxy -> Stargate
-        ack          @4 :Ack;           # Stargate -> proxy
-        goAway       @5 :GoAway;        # Stargate -> proxy
-        drain        @6 :Drain;         # Stargate -> proxy, protocol version 3 and later
+        poolHello    @0 :PoolHello;     # relay -> Stargate
+        stateUpdate  @1 :StateUpdate;   # proxy -> Stargate, versions 2 and 3 only (see below)
+        withdraw     @2 :Withdraw;      # relay -> Stargate
+        tokenRefresh @3 :TokenRefresh;  # relay -> Stargate
+        ack          @4 :Ack;           # Stargate -> relay
+        goAway       @5 :GoAway;        # Stargate -> relay
+        drain        @6 :Drain;         # Stargate -> relay, protocol version 3 and later
+        poolState    @7 :PoolState;     # relay -> Stargate, protocol version 4 and later
     }
+    # Version 4 replaces stateUpdate (one proxy replica's own share) with poolState (the whole
+    # pool keyed by proxy replica, from a relay); stateUpdate stays so older frames decode
+    # (rule 1), and no version 4 writer sends it.
 }
 
 enum DesiredState {
@@ -257,6 +269,12 @@ struct Ack {
     # Highest revision Stargate has applied from this replica's current incarnation.
     rejectedReason   @1 :Text;
     # Null when the frame was accepted; otherwise why it was rejected.
+    joined           @2 :Bool;
+    # Protocol version 4 (D-PRL-03, Q-12). On the ack of an accepted poolHello: true when
+    # Stargate admitted a member it held no state for (a new member, or one it dropped and
+    # admitted again at the same generation); the sender then sends its full state at once.
+    # False on every other ack and from older writers; a reader that ignores it keeps its
+    # behaviour (rule 2).
 }
 
 struct GoAway {
@@ -279,4 +297,134 @@ struct Drain {
     names          @2 :List(Text);
     # Names of the drain entries that select the pool, for logs; at most 64 (MAX_DRAIN_NAMES),
     # each at most 253 bytes (MAX_DRAIN_NAME_BYTES, the longest ConfigMap key).
+}
+
+# ---------------------------------------------------------------------------------------------
+# Pool state from a pool relay (protocol version 4; SDD 3.6, D-PRL-09, D-PRL-04, D-PRL-03).
+# Only a relay replica (an identity with the `publish` right) sends it, after its poolHello. The
+# relay reports the whole pool keyed by proxy replica; Stargate joins it with its live tunnels
+# and keeps, per proxy replica, the state of the newest fresh relay entry (never mixing fields).
+# ---------------------------------------------------------------------------------------------
+
+struct PoolState {
+    # A delta: each listed proxy entry replaces what this relay replica said about that proxy
+    # replica, as a whole; each listed model entry replaces this relay replica's pool-level state
+    # of that model, as a whole; what is not listed keeps its last state. An update that lists
+    # nothing (roster null, no entries) is a heartbeat. Entries carry their own observation
+    # times; unlike StateUpdate, an update's time refreshes nothing.
+    revision         @0 :UInt64;
+    # Monotonic within the relay replica's incarnation, shared with poolHello.
+    observedAtUnixMs @1 :UInt64;
+    # When the relay sampled this update. Informational. 0 means not sent.
+    roster           @2 :List(Text);
+    # Null: unchanged (or not known yet). Otherwise the complete set of proxy replica IDs this
+    # relay replica expects (the proxy Service's endpoints, at most MAX_POOL_PROXIES): Stargate
+    # drops this relay's entries of every other proxy replica. Sent with every full state and
+    # whenever the roster changes, once the relay knows it.
+    proxies          @3 :List(ProxyState);
+    models           @4 :List(PoolModelState);
+}
+
+struct ProxyState {
+    # One proxy replica's accounting, as its feed reported it to this relay (D-PXY-15).
+    replicaId        @0 :Text;
+    # The proxy replica's ID, as it sends it in its tunnel handshake (pod UID).
+    incarnation      @1 :UInt64;
+    # The proxy replica's incarnation, from its feed. 0 means unknown.
+    observedAtUnixMs @2 :UInt64;
+    # When the proxy sampled its newest report this relay holds. Every value of the proxy
+    # replica's last whole entry from this relay is current as of the latest such time (as
+    # StateUpdate.observedAtUnixMs): a value's freshness is the later of its own group time in
+    # ModelState and this. Stargate keeps, per proxy replica, the entry with the newest time
+    # across the pool's relay replicas. 0 means unknown: such an entry's values have no age and
+    # count as stale.
+    models           @3 :List(ModelState);
+    # Null: unchanged since this relay's last entry for the proxy replica; only
+    # observedAtUnixMs advances (the proxy reported again, same values). Otherwise the proxy
+    # replica's whole state: a model not listed is unknown for it.
+}
+
+struct PoolModelState {
+    # One model's pool-level state (D-PRL-09).
+    model                  @0 :Text;
+    status                 @1 :ModelStatus;
+    # Pool-level readiness from the relay's state source (unknown when not known, inactive when
+    # not ready, active when ready), or draining while the receiving Stargate replica drains the
+    # pool (D-SG-23).
+    statusObservedAtUnixMs @2 :UInt64;
+    # When the status was observed. 0 means unknown (use the receipt time).
+    total                  @3 :ModelStats;
+    # The pool total: summed proxy accounting (ModelStats fields as Stargate sums them), engine
+    # KV capacity and use, and max concurrency (from the decode role in a disaggregated pool).
+    # Complete or absent: a field is set only when every expected source reported it within its
+    # freshness window; null when no field is complete.
+    totalObservedAtUnixMs  @4 :UInt64;
+    # The oldest observation time among the sources in `total`; governs its freshness. A writer
+    # sends a total only with its time. 0 with a total set (no writer does) means stale: never
+    # use the receipt time for it, or a periodic full refresh would make old values look fresh.
+    roles                  @5 :List(RoleState);
+    # Disaggregated pools: the engine state per role. Empty for aggregated pools.
+}
+
+struct RoleState {
+    role             @0 :Text;
+    # A role name from pool-link `names` (`prefill`, `decode`).
+    stats            @1 :ModelStats;
+    # The role's engine state: KV capacity and use, max concurrency. Null when absent.
+    observedAtUnixMs @2 :UInt64;
+    # When the relay's state source observed it. A writer sends stats only with their time; 0
+    # with stats set (no writer does) means stale, never the receipt time.
+}
+
+# ---------------------------------------------------------------------------------------------
+# Accounting feed (SDD 3.5, D-PXY-15): one QUIC connection over TLS from each pool relay replica
+# to each pool proxy replica in its roster, one bidirectional stream, framed as the control
+# stream (one Cap'n Proto message per frame, size-capped before decoding). The relay dials and
+# sends `open` with its projected service-account token; the proxy answers `accept` and then
+# sends `report`s, change-driven and coalesced, with a heartbeat. Versioned by `open` and
+# `accept` (FEED_PROTOCOL_VERSION); the same change rules as the rest of this file apply.
+# ---------------------------------------------------------------------------------------------
+
+struct FeedFrame {
+    union {
+        open   @0 :FeedOpen;     # relay -> proxy, first and only relay frame
+        accept @1 :FeedAccept;   # proxy -> relay, answers open
+        report @2 :FeedReport;   # proxy -> relay, after an accepted open
+    }
+}
+
+struct FeedOpen {
+    version        @0 :UInt16;
+    # The feed protocol version the relay speaks.
+    token          @1 :Text;
+    # The relay's projected service-account token, audience `l2-feed` (never logged).
+    relayReplicaId @2 :Text;
+    # The relay replica's ID (pod UID), for the proxy's logs.
+}
+
+struct FeedAccept {
+    accepted    @0 :Bool;
+    reason      @1 :Text;
+    # Why the open was refused; null when accepted.
+    version     @2 :UInt16;
+    # The feed version selected: the lower of the two.
+    replicaId   @3 :Text;
+    # The proxy replica's ID, as in its tunnel handshake (pod UID).
+    incarnation @4 :UInt64;
+    # The proxy replica's incarnation, as in its tunnel handshake.
+    heartbeatMs @5 :UInt32;
+    # The proxy sends a report at least this often. 0 means not sent.
+}
+
+struct FeedReport {
+    sequence         @0 :UInt64;
+    # Rises with every report on the stream.
+    observedAtUnixMs @1 :UInt64;
+    # When the proxy sampled this report. Every value of the last whole report is current as of
+    # this time.
+    models           @2 :List(ModelState);
+    # Null: unchanged since the previous report on this stream (a heartbeat). Otherwise the
+    # proxy replica's whole accounting, one entry per model it serves: status (readiness and its
+    # own drain), admission, and stats (in flight and queued by phase, queue time by priority,
+    # token rates, max concurrency as the proxy sees it).
 }

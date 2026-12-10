@@ -10,7 +10,7 @@
 
 [package]
 name = "dynamo-pool-link"
-description = "L2 pool link: tunnel wire format and client, control stream, pool state, refusal and header policy, conversation key"
+description = "L2 pool link: tunnel wire format and client, pool relay core and accounting feed, pool state, refusal and header policy, conversation key"
 # The workspace version, as every published Dynamo crate: the release scripts stage, check and
 # promote all of them at one version (.github/scripts/stage_crates.py, apply_dev_version.py).
 #

@@ -17,7 +17,7 @@
 //!   and this module never logs it. [`PoolToken::expose`] is the only way to read it.
 //!
 //! Not here: sending `tokenRefresh` on the control stream before expiry (D-SEC-03, second half)
-//! is the relay role's (`crate::control`). It schedules the refresh with [`refresh_time`] from the
+//! is the relay's (`crate::relay`). It schedules the refresh with [`refresh_time`] from the
 //! expiry of the token the handshake presented, and reads the successor from this provider.
 //!
 //! # Source
@@ -48,7 +48,8 @@
 //! already expired by its own clock.
 //!
 //! Design note (D-SEC-03, PSA-06): a connection presents its token in the handshake, and only the
-//! relay role's `tokenRefresh` renews it in band. Without the relay role, when that token expires
+//! relay's `tokenRefresh` renews it in band. A pool proxy has no control stream from protocol
+//! version 4, so when its token expires
 //! Stargate stops routing to the connection and closes it once idle or after its expiry grace (up
 //! to 5 min); a stream that outlives the grace is cut, and the replica tunnel then reconnects with
 //! the current token. Make-before-break reconnection is not used: today's Stargate allows one
@@ -189,7 +190,7 @@ impl PoolToken {
         self.expires_at.is_some_and(|expires_at| expires_at <= now)
     }
 
-    // D-SEC-03 (SRD PSA-06): when the relay role sends `tokenRefresh` for this token.
+    // D-SEC-03 (SRD PSA-06): when the relay sends `tokenRefresh` for this token.
     /// When to present this token's successor (`tokenRefresh`, D-SEC-03), judged at `now`: after
     /// [`REFRESH_AT_FRACTION`] of the lifetime remaining at `now`, but at least
     /// [`MIN_REFRESH_LEAD`] before expiry, and never before `now` (a token with less than the
@@ -206,7 +207,7 @@ impl PoolToken {
 
 // D-SEC-03 (SRD PSA-06): the refresh rule, for a known expiry.
 /// When to present the successor of a token that expires at `expires_at`, judged at `now`: the
-/// rule of [`PoolToken::refresh_at`]. The relay role applies it to the expiry the handshake
+/// rule of [`PoolToken::refresh_at`]. The relay applies it to the expiry the handshake
 /// presented (`crate::client::TunnelSession::token_expires_at`).
 pub fn refresh_time(expires_at: SystemTime, now: SystemTime) -> SystemTime {
     let remaining = expires_at.duration_since(now).unwrap_or(Duration::ZERO);
@@ -376,7 +377,7 @@ mod tests {
         assert_eq!(token.expose().len(), MAX_TOKEN_FILE_BYTES);
     }
 
-    // D-SEC-03 (SRD PSA-06): the expiry comes from the JWT `exp` claim; the relay role uses it
+    // D-SEC-03 (SRD PSA-06): the expiry comes from the JWT `exp` claim; the relay uses it
     // to refresh before expiry.
     #[test]
     fn jwt_expiry_is_read_from_the_exp_claim() {

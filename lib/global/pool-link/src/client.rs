@@ -29,16 +29,21 @@
 //!   receive windows ([`QuicTransportSettings::receive_window`], 64 MiB per tunnel), streams by
 //!   the 16,384 limit.
 //! - SDD 3.8, D-API-05 (SRD PRL-01, PRL-03): the hook that runs the control stream,
-//!   [`ControlStreamHook`]; the relay role (`crate::control::RelayRole`, D-PRL-01..06) implements
-//!   it. The client tells the hook when to finish the stream ([`ControlContext::closing`]) and
+//!   [`ControlStreamHook`]; the pool relay (`crate::relay::Relay`, D-PRL-01..04, D-PRL-09)
+//!   implements it. A pool proxy's client has none from protocol version 4: its tunnels carry
+//!   requests only. The client tells the hook when to finish the stream ([`ControlContext::closing`]) and
 //!   waits for it before it closes the connection.
 //! - SDD 3.7, D-DSC-05 (SRD DSC-05, OBS-11): every served connection adds its Stargate ID to the
-//!   client's [`ConnectedStargates`] for as long as it serves; the relay role announces the set.
+//!   client's [`ConnectedStargates`] for as long as it serves; the relay announces the set.
 //! - SDD 4.7, D-SEC-02 (SRD SEC-L2-02, PSA-01): Stargate's certificate is verified against the
 //!   configured trust anchors and the replica's name ([`TlsTrust`]).
 //! - SDD 4.7, D-SEC-03 (SRD PSA-02, PSA-06): the pool token is read from its provider
 //!   (`crate::auth`) for every handshake, and the session records the presented token's expiry
-//!   ([`TunnelSession::token_expires_at`]) for the relay role's `tokenRefresh`.
+//!   ([`TunnelSession::token_expires_at`]) for the relay's `tokenRefresh`.
+//! - SDD 3.3, D-SG-21 (SRD RES-08, DSC-03, SVC-03): a pool proxy, which has no control stream
+//!   from protocol version 4, learns that a Stargate replica leaves from the connection close
+//!   with the GoAway code ([`is_go_away_close`]); a replica tunnel built to stop after go-away
+//!   then stops instead of redialing.
 //! - SDD 4.7, D-SEC-10 (SRD SEC-L2-06, OBS-06): neither the token nor any body is logged; logs
 //!   carry stream IDs, request IDs, addresses and error messages only.
 //! - SDD 3.5, D-PXY-13 (SRD PXY-12, PRC-03): inert unless used. Constructing a [`TunnelClient`],
@@ -116,8 +121,15 @@
 //! # Deviations and design notes
 //!
 //! - D-PXY-01 says the client "opens the control stream" after the handshake. The client runs
-//!   whatever [`ControlStreamHook`] it is given (the relay role opens the stream); a v2 tunnel
-//!   without a hook carries request streams only.
+//!   whatever [`ControlStreamHook`] it is given (the relay opens the stream); a tunnel without a
+//!   hook (every pool proxy's, from protocol version 4) carries request streams only.
+//! - Design note (D-SG-21, D-PRL-09): tunnel shutdown without a proxy control stream. Stargate
+//!   stops opening streams on a tunnel it leaves, finishes the in-flight ones, then closes the
+//!   connection with application code `StreamStopCode::GoAway` (D-SG-21 already names that close).
+//!   The proxy reads the code ([`is_go_away_close`]) as the go-away signal. QUIC has no GOAWAY
+//!   frame of its own; an extra stream or a datagram to say it earlier would add wire for
+//!   nothing the proxy acts on: Stargate sends no new requests on the tunnel meanwhile, and the
+//!   proxy holds tunnels to every other listed replica already.
 //! - Design note (RES-07, D-PXY-01): "backoff with jitter from 1 s to 30 s" does not fix the
 //!   jitter. Each delay is uniform over the upper half of a doubling window, clamped to
 //!   `[1 s, 30 s]` (see [`ReplicaTunnel::run`]), so no delay is below 1 s and synchronized
@@ -142,8 +154,8 @@
 //!   engine never saw the request. The SDD's D-SG-04 should say Stargate changes that
 //!   classification; until then pool proxies must refuse with a response, never with a reset.
 //! - Design note (D-SEC-03, PSA-06): a connection presents its pool token in the handshake and
-//!   renews it in band only through the relay role's `tokenRefresh`. Without the relay role (or
-//!   against a v1 Stargate), Stargate's close of a connection whose token expired (when idle, or
+//!   renews it in band only through the relay's `tokenRefresh`. A pool proxy has no control
+//!   stream from protocol version 4 (nor against a v1 Stargate): Stargate's close of a connection whose token expired (when idle, or
 //!   after its grace of up to 5 min) cuts streams that outlive the grace; the replica tunnel then
 //!   reconnects with the current token. Make-before-break reconnection is not used: today's
 //!   Stargate NACKs a second tunnel for the same replica as `duplicate connection`.
@@ -170,6 +182,10 @@ pub use config::{
     FALLBACK_SERVER_NAME, MAX_CONCURRENT_HEAD_READS, MAX_CONCURRENT_TUNNEL_STREAMS,
     QuicTransportSettings, ReplicaTarget, TlsTrust, TunnelClientConfig, build_quic_client_config,
 };
+pub(crate) use config::{
+    build_quic_client_config_with_alpn, crypto_provider as config_crypto_provider,
+};
+pub(crate) use connect::dial;
 pub use connect::{TunnelClient, TunnelSession, ordered_dial_candidates};
 pub use error::{StreamError, TunnelError};
 pub use handler::{
@@ -177,11 +193,10 @@ pub use handler::{
     TunnelHandler, TunnelRequest, TunnelResponse,
 };
 pub use registry::{ConnectedGuard, ConnectedStargates, ConnectedStargatesWatch};
-#[cfg(feature = "discovery")]
 pub(crate) use replica::Backoff;
 pub use replica::{ReplicaEnd, ReplicaStatus, ReplicaTunnel};
 pub(crate) use replica::{jittered_delay, random_unit};
 pub use serve::{
     ConnectionEnd, ControlContext, ControlStreamHook, DRAINING_RETRY_AFTER_MS, DrainReport,
-    MAX_DISCARD_BYTES, MAX_DISCARD_DURATION, TunnelConnection, draining_refusal,
+    MAX_DISCARD_BYTES, MAX_DISCARD_DURATION, TunnelConnection, draining_refusal, is_go_away_close,
 };

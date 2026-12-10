@@ -102,7 +102,9 @@ impl<H: TunnelHandler> ReplicaTunnel<H> {
 
     // D-SG-21 (SRD RES-08, DSC-03), D-DSC-03 (SRD PRL-05): after goAway the replica list decides.
     /// Makes [`Self::run`] return [`ReplicaEnd::GoneAway`] when Stargate's `goAway` drained the
-    /// connection, instead of redialing a replica that is leaving. For a caller that follows
+    /// connection, or Stargate closed it with the GoAway code
+    /// ([`crate::client::is_go_away_close`]; a pool proxy of protocol version 4 has no control
+    /// stream), instead of redialing a replica that is leaving. For a caller that follows
     /// the replica list (`crate::discovery::TunnelSet`), which dials the replica again only
     /// when the list shows it back. Without it, the tunnel redials with backoff.
     pub fn stop_after_go_away(mut self) -> Self {
@@ -189,9 +191,10 @@ impl<H: TunnelHandler> ReplicaTunnel<H> {
                         }
                         match end {
                             ConnectionEnd::Shutdown(_) => break,
-                            // D-SG-21 (SRD RES-08, DSC-03): the replica is leaving; whoever
-                            // follows the replica list decides when to dial it again.
-                            ConnectionEnd::Drained(_)
+                            // D-SG-21 (SRD RES-08, DSC-03): the replica is leaving (its `goAway`
+                            // drained the tunnel, or it closed the tunnel with the GoAway code);
+                            // whoever follows the replica list decides when to dial it again.
+                            ConnectionEnd::Drained(_) | ConnectionEnd::Closed(_)
                                 if self.stop_after_go_away && went_away.is_cancelled() =>
                             {
                                 info!(
@@ -258,8 +261,8 @@ impl<H: TunnelHandler> ReplicaTunnel<H> {
 pub enum ReplicaEnd {
     /// `shutdown` was cancelled.
     Shutdown,
-    /// Stargate sent `goAway` and the tunnel drained; returned only by a tunnel built with
-    /// [`ReplicaTunnel::stop_after_go_away`].
+    /// Stargate sent `goAway` and the tunnel drained, or Stargate closed the tunnel with the
+    /// GoAway code; returned only by a tunnel built with [`ReplicaTunnel::stop_after_go_away`].
     GoneAway,
 }
 

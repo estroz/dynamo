@@ -70,7 +70,7 @@
 //!
 //! Status is `Inactive` when the frontend or the model is not ready, else `Draining` when the
 //! frontend drains, else `Active`. The admission state is not in the frame and stays `None` (the
-//! relay role sets it from its own admission, D-PXY-03).
+//! frontend's feed load source sets it from its own admission, D-PXY-03).
 //!
 //! Design note (D-PRL-08): the SDD lists "queued" and "awaiting first token" as separate counters.
 //! Neither Pylon's `ModelStats` nor the Dynamo frontend distinguishes them today (`queue_size`
@@ -205,6 +205,25 @@ fn non_empty<T>(values: Vec<T>) -> Option<Vec<T>> {
     (!values.is_empty()).then_some(values)
 }
 
+// D-PRL-03 (SRD PRL-03, PRL-06): a change is a change of value, not of observation time.
+/// Whether two model states report the same values: observation times aside (both group times
+/// and the engine's own `stats_observed_at_unix_ms`), which change with every sample and which
+/// heartbeats refresh anyway (D-SG-07). Stats with every field unknown equal no stats. The feed
+/// and the relay send an entry again only when this is false.
+pub fn same_values(a: &ModelState, b: &ModelState) -> bool {
+    let values = |state: &ModelState| {
+        let mut stats = state.stats.clone().unwrap_or_default();
+        stats.stats_observed_at_unix_ms = None;
+        (state.model.clone(), state.status, state.admission, stats)
+    };
+    values(a) == values(b)
+}
+
+/// [`same_values`] over two lists of model states, in order.
+pub fn same_model_values(a: &[ModelState], b: &[ModelState]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(a, b)| same_values(a, b))
+}
+
 impl PoolShare {
     /// An all-unknown share for `model`.
     pub fn unknown(model: impl Into<String>) -> Self {
@@ -325,7 +344,7 @@ mod dynamo_conversion {
 
     use super::{FRONTEND_LOAD_SOURCE, MIN_RATE_INTERVAL, ModelStats, ModelStatus, PoolShare};
 
-    /// The relay role's previous frame, for rates. It must be at least [`MIN_RATE_INTERVAL`]
+    /// The load source's previous frame, for rates. It must be at least [`MIN_RATE_INTERVAL`]
     /// old, so passing the immediately previous frame of a 10 ms coalescing loop gives no rate;
     /// [`RateBaseline`] keeps a suitable frame.
     #[derive(Clone, Copy, Debug)]
@@ -338,8 +357,8 @@ mod dynamo_conversion {
     }
 
     // D-PRL-08 (SRD PRL-07, SEL-04): rate baselines that are always at least MIN_RATE_INTERVAL old.
-    /// Keeps the baseline frames a relay role needs for `output_tps`, so every conversion after
-    /// the first [`MIN_RATE_INTERVAL`] or two gets a rate, however often the relay publishes.
+    /// Keeps the baseline frames a load source needs for `output_tps`, so every conversion after
+    /// the first [`MIN_RATE_INTERVAL`] or two gets a rate, however often the feed reports.
     ///
     /// It holds two frames: the newest baseline, which advances to the current frame only once
     /// it is [`MIN_RATE_INTERVAL`] old, and the baseline before it, which the rate is measured
@@ -396,13 +415,14 @@ mod dynamo_conversion {
     // D-PRL-08 (SRD PRL-07, SEL-04): FrontendLoadFrame -> PoolShare, unknown fields stay None.
     /// Convert the Dynamo frontend's load frame into one [`PoolShare`] per model.
     ///
-    /// `collected_at_unix_ms` is when the relay role read the frame (the share's state and stats
+    /// `collected_at_unix_ms` is when the load source read the frame (the share's state and stats
     /// observation times). `draining` is the frontend's own state (`ServiceStage::Draining`),
     /// which the frame does not carry. `previous` gives `output_tps` when it is from the same
     /// frontend instance and incarnation, at least [`MIN_RATE_INTERVAL`] old, and the model's
     /// output total did not go backwards; otherwise `output_tps` is `None`. The module docs list
-    /// which `ModelStats` fields this fills. Only the relay role calls this (D-PXY-13); the
-    /// existing `frontend_load` publisher is untouched.
+    /// which `ModelStats` fields this fills. Only the frontend's feed load source calls this
+    /// (`crate::feed::LoadSource`, D-PXY-15; inert otherwise, D-PXY-13); the existing
+    /// `frontend_load` publisher is untouched.
     pub fn pool_shares_from_frontend_load(
         frame: &FrontendLoadFrame,
         collected_at_unix_ms: u64,

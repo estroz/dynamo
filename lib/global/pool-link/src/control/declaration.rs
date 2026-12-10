@@ -5,10 +5,10 @@
 //! D-PRL-01; D-PRL-02 for its generation; SDD 2.1, D-DEP-01 for the one reader both proxies use).
 //! SRD PRL-01, DSC-04, MDL-10, PRL-02, DSC-07, PRC-03.
 //!
-//! Every replica of a pool reads the same declaration (the L2 pool chart's values or a field on
-//! the DGD's frontend, mounted as a file) and announces it on each control stream. The replica's
-//! own identity (replica ID, incarnation) and the connected Stargate replicas are added per stream
-//! by the relay role.
+//! Every relay replica of a pool reads the same declaration (the L2 pool chart's values or a field
+//! on the DGD, mounted as a file) and announces it on each control stream; the proxies read it for
+//! the models they serve. The relay replica's own identity (replica ID, incarnation) and the
+//! connected Stargate replicas are added per stream by the relay (`crate::relay`).
 //!
 //! The declaration carries no desired state (SDD 0.62: D-PRL-06 retired). Drains are managed
 //! top-down: Stargate holds them from the L2 control plane and tells the proxy with its `drain`
@@ -50,7 +50,7 @@
 //!   1 when the resource is recreated. Every replica sends it in `poolHello` and `withdraw`, so
 //!   Stargate can refuse a sibling's late announcement of a withdrawn declaration, and a
 //!   recreated declaration (a higher generation) rejoins without a restart
-//!   ([`crate::control::RelayRole::set_declaration`]).
+//!   ([`crate::relay::Relay::set_declaration`]).
 //! - Deprecated, accepted and ignored: `desired_state`, `drain_started_unix_ms` and
 //!   `drain_deadline_unix_ms`. Any JSON value is accepted for each (`null`, `"bogus"`, an object)
 //!   and dropped, unchecked: files rendered before drains moved top-down (D-SG-23) carry
@@ -144,9 +144,9 @@ pub struct ReadDeclaration {
 }
 
 // D-PRL-01 (SRD PRL-01, DSC-04, MDL-10), D-DEP-01 (SRD PRC-03): one bounded, strict reader for
-// both pool proxies, at startup and for their file watchers.
-/// Reads the declaration file at `path` for a proxy of `backend_kind` whose replica ID is
-/// `replica_id`: at most [`MAX_DECLARATION_FILE_BYTES`] (a file that grows past the cap is
+// both relay binaries and both pool proxies, at startup and for their file watchers.
+/// Reads the declaration file at `path` for a relay (or proxy) of `backend_kind` whose replica ID
+/// is `replica_id` (it announces the declaration under that ID): at most [`MAX_DECLARATION_FILE_BYTES`] (a file that grows past the cap is
 /// refused without being read whole), strictly UTF-8, parsed ([`PoolDeclaration::parse`]) and
 /// checked to fit one `poolHello` ([`PoolDeclaration::check_announcement_size`]). Errors name
 /// the file. Blocking: call it off the async runtime.
@@ -224,7 +224,7 @@ struct DeclarationFileModel {
 /// The pool's declaration: every field of `poolHello` that is the same on all of the pool's
 /// replicas.
 ///
-/// [`Self::validate`] states the rules; [`crate::control::RelayRole`] refuses a declaration that
+/// [`Self::validate`] states the rules; [`crate::relay::Relay`] refuses a declaration that
 /// breaks them, so Stargate never sees a frame it would refuse for its shape.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PoolDeclaration {

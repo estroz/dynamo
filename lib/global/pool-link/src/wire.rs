@@ -1,10 +1,12 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! L2 tunnel wire format: request-stream frames, handshake v2 and control-stream frames.
+//! L2 tunnel wire format: request-stream frames, handshake v2, control-stream frames, and the
+//! accounting feed from a pool proxy to its relay ([`feed`]).
 //!
-//! Implements SDD 3.8, D-API-04 (tunnel wire protocol v2) and D-API-05 (control stream), and is
-//! the `wire` row of the SDD 2.1 module table (D-DEP-07). Satisfies SRD PXY-01 (one tunnel format
+//! Implements SDD 3.8, D-API-04 (tunnel wire protocol v2) and D-API-05 (control stream), SDD 3.6,
+//! D-PRL-09 (the relay's `poolState`, protocol version 4) and SDD 3.5, D-PXY-15 (the feed's
+//! frames), and is the `wire` row of the SDD 2.1 module table (D-DEP-07). Satisfies SRD PXY-01 (one tunnel format
 //! for every pool proxy), SVC-04 (versioned interface, compatibility with released peers),
 //! DSC-13 (version rules) and SEC-L2-08 (size caps before parsing). The control frames carry
 //! the announcement and state of D-PRL-01..03 with the lease semantics of D-SG-08 (SDD 3.3, 3.6).
@@ -45,24 +47,29 @@
 //!
 //! # Versions (SVC-04, DSC-13)
 //!
-//! [`PROTOCOL_VERSION`] is 3. The handshake carries it both ways ([`HandshakeRequest`],
+//! [`PROTOCOL_VERSION`] is 4. The handshake carries it both ways ([`HandshakeRequest`],
 //! [`HandshakeAck`]); a peer that sends 0 (field absent) or 1 is a legacy v1 peer: request streams
-//! only, no control stream, membership through the gRPC registration path. A v2 or later
-//! Stargate answers with the lower of the two versions ([`negotiate_protocol_version`]), so each
-//! side knows whether the control stream exists and which frames it may carry. The control stream
-//! is versioned by the handshake; its frames carry no version of their own.
+//! only, no control stream, membership through the gRPC registration path (PSA-13). A version 4
+//! Stargate answers a version 4 offer with 4 and a legacy offer with 1
+//! ([`negotiate_protocol_version`]), so each side knows whether a control stream may exist and
+//! which frames it may carry. The control stream is versioned by the handshake; its frames carry
+//! no version of their own.
 //!
 //! | Version | Adds |
 //! |---|---|
 //! | 1 | Request streams (released v0.19.x) |
 //! | 2 | Handshake v2 fields and the control stream (D-API-04, D-API-05) |
 //! | 3 | The `drain` control frame, Stargate to proxy (D-SG-23, D-API-05); `PoolHello.desiredState` and `drainDeadlineUnixMs` deprecated |
+//! | 4 | The separate pool relay (D-PRL-09): only relay replicas open a control stream, and publish `poolState` (the pool keyed by proxy replica) instead of `stateUpdate`; the `poolHello` ack carries `joined` (D-PRL-03, Q-12); pool proxies open no control stream, their tunnels carry requests only, and Stargate ends a tunnel it leaves with a connection close carrying `StreamStopCode::GoAway` (D-SG-21) |
 //!
-//! A version 3 proxy and a version 2 Stargate negotiate 2: the proxy gets no `drain` (that
-//! Stargate does not send one), and announces no desired state either, which such a Stargate
-//! reads as "unknown" and keeps its last value for. A version 2 proxy and a version 3 Stargate
-//! negotiate 2 too, so Stargate does not send `drain` to a reader that cannot decode it
-//! ([`DRAIN_PROTOCOL_VERSION`]).
+//! Deviation (SVC-04, decided with the separate relay, SDD 0.68): version 4 does not accept
+//! versions 2 and 3. In those versions every pool proxy ran the relay role on its own control
+//! stream, which a version 4 Stargate refuses on a serving tunnel, and there are no released L2
+//! peers to stay compatible with (all L2 code is built together). So the oldest L2 version this
+//! build accepts is [`MIN_SUPPORTED_PROTOCOL_VERSION`] (4), and a handshake offering 2 or 3 is
+//! refused, by the acceptor ([`negotiate_protocol_version`]) and by the client (an ack selecting
+//! 2 or 3). The legacy version 1 (released Pylon sidecars on the registration path, PSA-13)
+//! stays accepted: [`negotiate_protocol_version`] still answers 1 to a legacy offer.
 //!
 //! # Incarnation (D-SG-08)
 //!
@@ -114,6 +121,7 @@ use serde::{Deserialize, Serialize};
 
 pub mod common;
 pub mod control;
+pub mod feed;
 pub mod protocol;
 pub mod stream;
 pub mod tunnel_contract;
@@ -130,6 +138,7 @@ pub use control::{
     ControlFrame, MAX_CONTROL_FRAME_BYTES, decode_control_frame, encode_control_frame,
     read_control_frame, write_control_frame,
 };
+pub use feed::{FEED_PROTOCOL_VERSION, FeedFrame, decode_feed_frame, encode_feed_frame};
 pub use protocol::{
     HandshakeAck, HandshakeRequest, StreamStopCode, new_incarnation_for_process_start,
     read_handshake, read_handshake_ack, write_handshake, write_handshake_ack,
@@ -149,27 +158,39 @@ pub use webtransport_http::{
 // D-API-04 (SRD SVC-04); D-DSC-06 (SRD DSC-13, SVC-04): the tunnel protocol version this build
 // speaks.
 /// Tunnel protocol version written by this build: 2 adds the handshake v2 fields and the control
-/// stream (D-API-04, D-API-05); 3 adds the `drain` control frame (D-SG-23, D-API-05).
+/// stream (D-API-04, D-API-05); 3 adds the `drain` control frame (D-SG-23, D-API-05); 4 moves the
+/// control stream to the separate pool relay (D-PRL-09): `poolState`, the `joined` ack, and
+/// proxies without a control stream.
 ///
-/// Bump only under the rules in the module docs. Readers accept every version from
-/// [`MIN_SUPPORTED_PROTOCOL_VERSION`] to this one.
-pub const PROTOCOL_VERSION: u16 = 3;
+/// Bump only under the rules in the module docs. Readers accept the legacy version 1 and every
+/// version from [`MIN_SUPPORTED_PROTOCOL_VERSION`] to this one.
+pub const PROTOCOL_VERSION: u16 = 4;
 
 // D-API-05 (SRD DSC-11), D-SG-23 (SRD MDL-07, DSC-11): the writer gate of the `drain` frame.
 /// The first protocol version whose readers decode [`control::ControlFrame::Drain`]: Stargate
 /// sends `drain` only on a tunnel whose negotiated version ([`negotiate_protocol_version`]) is at
-/// least this (rule 3 of the module docs). Below it a proxy would read the new union member as an
-/// unknown discriminant and fail its control stream.
+/// least this (rule 3 of the module docs). Below it a reader would read the new union member as
+/// an unknown discriminant and fail its control stream.
 pub const DRAIN_PROTOCOL_VERSION: u16 = 3;
+
+// D-PRL-09 (SRD PRL-01, PRL-03, PRL-04), D-API-05 (SRD PRL-01, PRL-03): the separate relay's
+// version.
+/// The first protocol version of the separate pool relay (D-PRL-09): only relay replicas open a
+/// control stream, they publish [`control::ControlFrame::PoolState`], and the `poolHello` ack
+/// carries [`control::Ack::joined`]. A relay writes `poolState` only on a control stream whose
+/// negotiated version is at least this.
+pub const RELAY_PROTOCOL_VERSION: u16 = 4;
 
 /// The released Stargate/Pylon tunnel protocol: request streams only, no control stream. A
 /// handshake whose `protocolVersion` is 0 (absent) is also version 1.
 pub const LEGACY_PROTOCOL_VERSION: u16 = 1;
 
-/// Oldest protocol version this build still accepts: SVC-04 asks for the current and the two
-/// previous versions, 1 to 3 with version 3. A later bump that moves this has the acceptor
-/// reject released v1 peers, so it is a fleet decision, not a side effect of the next version.
-pub const MIN_SUPPORTED_PROTOCOL_VERSION: u16 = LEGACY_PROTOCOL_VERSION;
+// D-API-04 (SRD SVC-04), D-PRL-09 (SRD PRL-01): versions 2 and 3 (the embedded relay role) are
+// no longer accepted.
+/// Oldest L2 protocol version (2 or later) this build accepts: 4, the separate relay. Versions 2
+/// and 3 ran the relay role in every pool proxy, which this version removed (see "Versions" in
+/// the module docs); the legacy version 1 ([`LEGACY_PROTOCOL_VERSION`]) is accepted besides.
+pub const MIN_SUPPORTED_PROTOCOL_VERSION: u16 = RELAY_PROTOCOL_VERSION;
 
 // D-API-04 (SRD SVC-04): legacy detection shared by both ends of the handshake.
 /// Whether a version read from a handshake or ack denotes a legacy v1 peer. 0 is what a v1
@@ -178,14 +199,25 @@ pub fn is_legacy_protocol_version(version: u16) -> bool {
     version <= LEGACY_PROTOCOL_VERSION
 }
 
+// D-API-04 (SRD SVC-04), D-PRL-09 (SRD PRL-01): which versions a handshake may select.
+/// Whether this build speaks `version` (as offered or selected): the legacy version (0 or 1), or
+/// [`MIN_SUPPORTED_PROTOCOL_VERSION`] to [`PROTOCOL_VERSION`]. Versions 2 and 3 are not.
+pub fn is_supported_protocol_version(version: u16) -> bool {
+    is_legacy_protocol_version(version)
+        || (MIN_SUPPORTED_PROTOCOL_VERSION..=PROTOCOL_VERSION).contains(&version)
+}
+
 // D-API-04 (SRD SVC-04): version selection on the accepting side.
-/// The version an accepting Stargate selects for a client that offered `offered`: the lower of
-/// the two, with 0 (absent) read as 1. The result is what the ack carries; both sides then open
-/// a control stream only when it is at least 2, and Stargate sends `drain` only when it is at
-/// least [`DRAIN_PROTOCOL_VERSION`]. `None` when the offer is older than
-/// [`MIN_SUPPORTED_PROTOCOL_VERSION`]: the acceptor rejects the handshake.
+/// The version an accepting Stargate selects for a client that offered `offered`: 1 for a legacy
+/// offer (0 or 1), else the lower of the offer and [`PROTOCOL_VERSION`]. The result is what the
+/// ack carries; a control stream may exist only when it is at least
+/// [`MIN_SUPPORTED_PROTOCOL_VERSION`], and Stargate sends `drain` only when it is at least
+/// [`DRAIN_PROTOCOL_VERSION`]. `None` when the offer is 2 or 3 (the embedded relay role, no
+/// longer accepted): the acceptor rejects the handshake.
 pub fn negotiate_protocol_version(offered: u16) -> Option<u16> {
-    let offered = offered.max(LEGACY_PROTOCOL_VERSION);
+    if is_legacy_protocol_version(offered) {
+        return Some(LEGACY_PROTOCOL_VERSION);
+    }
     (offered >= MIN_SUPPORTED_PROTOCOL_VERSION).then(|| offered.min(PROTOCOL_VERSION))
 }
 

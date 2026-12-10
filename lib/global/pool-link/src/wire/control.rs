@@ -3,20 +3,26 @@
 
 //! Control-stream frames (SDD 3.8, D-API-05; SRD PRL-01, PRL-03, DSC-04, DSC-07, DSC-11, DSC-12).
 //!
-//! The control stream is the first bidirectional stream a pool proxy opens after a handshake that
-//! negotiated protocol version 2 or later. It is framed like request streams: a sequence of
-//! Cap'n Proto messages, each one [`ControlFrame`]. The proxy sends [`PoolHello`] first and on any
-//! change of its announcement (D-PRL-01), then [`StateUpdate`]s, change-driven with a heartbeat
-//! (D-PRL-03), and [`Withdraw`] when its pool declaration is deleted (D-PRL-02). Stargate answers
-//! with [`Ack`], sends [`Drain`] with the pool's drain (D-SG-23, protocol version 3 and later),
-//! and, on shutdown, [`GoAway`] (D-SG-21). Membership rules are in SDD 3.3, D-SG-08.
-//! Incarnations are ordered (`wire` module docs, "Incarnation"): Stargate keeps the highest it has
-//! seen per replica ID and drops frames from lower ones. [`PoolHello`] must carry a replica ID and
-//! a non-zero incarnation.
+//! The control stream is the first bidirectional stream a pool relay replica opens after a
+//! handshake that negotiated protocol version 4 (SDD 3.6, D-PRL-09); pool proxies open none, and
+//! their tunnels carry requests only. It is framed like request streams: a sequence of Cap'n
+//! Proto messages, each one [`ControlFrame`]. The relay sends [`PoolHello`] first and on any change
+//! of its announcement (D-PRL-01), then [`PoolState`]s, change-driven with a heartbeat and a
+//! periodic full refresh (D-PRL-03, D-PRL-09), and [`Withdraw`] when its pool declaration is
+//! deleted (D-PRL-02). Stargate answers with [`Ack`] (with [`Ack::joined`] on a hello that admitted
+//! a member it held no state for), sends [`Drain`] with the pool's drain (D-SG-23), and, on
+//! shutdown, [`GoAway`] (D-SG-21). Membership rules are in SDD 3.3, D-SG-08. Incarnations are
+//! ordered (`wire` module docs, "Incarnation"): Stargate keeps the highest it has seen per replica
+//! ID and drops frames from lower ones. [`PoolHello`] must carry a replica ID and a non-zero
+//! incarnation.
 //!
-//! This module defines the frames and their codec only. The relay role that sends them
-//! (`control`, D-PRL-01..03) and the Stargate acceptor that consumes them live elsewhere, and the
-//! pool state type (`state`, D-PRL-08) maps to and from [`ModelStats`] in a later step.
+//! In protocol versions 2 and 3 every pool proxy replica ran the relay role and published its
+//! own share with [`StateUpdate`]. Version 4 replaces it with [`PoolState`]; [`StateUpdate`] stays
+//! in the codec so frames of older writers decode, and no version 4 writer sends it.
+//!
+//! This module defines the frames and their codec only. The relay that sends them
+//! (`crate::relay`, D-PRL-01..04, D-PRL-09) and the Stargate acceptor that consumes them live
+//! elsewhere; the pool state type (`crate::state`, D-PRL-08) maps to and from [`ModelState`].
 //!
 //! Size limits (SRD SEC-L2-08, D-SG-17), both checked by readers before the data they bound is
 //! allocated, and by writers before sending:
@@ -25,8 +31,10 @@
 //!   segment table (not the 1 GB request-stream limit);
 //! - every list has an element limit ([`MAX_MODELS_PER_FRAME`], [`MAX_FEATURES`],
 //!   [`MAX_CONNECTED_STARGATES`], [`MAX_METADATA_ENTRIES_PER_MODEL`], [`MAX_PRIORITIES`],
-//!   [`MAX_STATS_LABELS`], [`MAX_DRAIN_NAMES`]), checked from the list pointer before any element
-//!   is read; drain names, which proxies log, also have a length limit
+//!   [`MAX_STATS_LABELS`], [`MAX_DRAIN_NAMES`], [`MAX_POOL_PROXIES`],
+//!   [`MAX_PROXY_STATES_PER_FRAME`], [`MAX_ROLES_PER_MODEL`]), checked from the list pointer before
+//!   any element is read; a [`PoolState`] also bounds its model entries across all its lists
+//!   ([`MAX_STATE_ENTRIES_PER_FRAME`]); drain names, which proxies log, also have a length limit
 //!   ([`MAX_DRAIN_NAME_BYTES`]), checked before any is copied.
 //!
 //! The byte cap alone does not bound decoded memory: a list of zero-sized structs costs no bytes
@@ -34,15 +42,18 @@
 //! element limits, and the traversal limit of one word per element across all lists, a decoded
 //! frame stays under about 2 MiB.
 //!
-//! Freshness (D-SG-07, D-PRL-03, SEL-04). The observation time that governs a value's freshness
-//! is, in order: the group's own time in [`ModelState`] (`state_observed_at_unix_ms` for status
-//! and admission, `stats_observed_at_unix_ms` for stats) when present; else the update's
-//! [`StateUpdate::observed_at_unix_ms`]; else the time Stargate received the update. Every
-//! update, including an empty one (a heartbeat), also confirms that all values this replica
-//! incarnation reported earlier and did not list are still current as of the update's
-//! observation time, so they refresh to it. [`ModelStats::stats_observed_at_unix_ms`] (protobuf
-//! field 15) is the engine-reported time, carried for compatibility; it does not govern
-//! freshness.
+//! Freshness (D-SG-07, D-PRL-03, SEL-04). For [`StateUpdate`], the observation time that governs a
+//! value's freshness is, in order: the group's own time in [`ModelState`]
+//! (`state_observed_at_unix_ms` for status and admission, `stats_observed_at_unix_ms` for stats)
+//! when present; else the update's [`StateUpdate::observed_at_unix_ms`]; else the time Stargate
+//! received the update. Every update, including an empty one (a heartbeat), also confirms that all
+//! values this replica incarnation reported earlier and did not list are still current as of the
+//! update's observation time, so they refresh to it. [`PoolState`] has no such implicit refresh:
+//! each entry carries its own times ([`ProxyState::observed_at_unix_ms`], which a later entry for
+//! the same proxy replica advances; [`PoolModelState`]'s status and total times; [`RoleState`]'s),
+//! because a relay's heartbeat says nothing about whether a proxy or an engine still reports.
+//! [`ModelStats::stats_observed_at_unix_ms`] (protobuf field 15) is the engine-reported time,
+//! carried for compatibility; it does not govern freshness.
 //!
 //! Absent means unknown (SRD SEL-04): every optional value decodes to `None`, never to zero.
 //!
@@ -50,28 +61,42 @@
 //! - "Per-model metadata" in D-API-05 is not specified further; [`ModelAnnouncement::metadata`]
 //!   is a free-form string map until the SDD names its keys.
 //! - D-PRL-03 says heartbeats "carry changed values or nothing". This codec makes the unit of
-//!   change one model: each [`ModelState`] replaces that model's state as a whole, models not
-//!   listed are unchanged (and refreshed, see Freshness), and an empty update is a heartbeat.
-//!   Per-field deltas would make "absent" ambiguous between "unchanged" and "unknown", which
-//!   SEL-04 forbids.
+//!   change one model ([`StateUpdate`]) or one proxy replica ([`PoolState`]): each entry replaces
+//!   its subject's state as a whole, subjects not listed are unchanged, and an empty update is a
+//!   heartbeat. Per-field deltas would make "absent" ambiguous between "unchanged" and "unknown",
+//!   which SEL-04 forbids.
+//! - Design note (D-PRL-04, D-PRL-09): a [`ProxyState`] carries the proxy replica's whole state
+//!   rather than per-model deltas, so Stargate takes each proxy replica's state whole from one
+//!   relay entry and never mixes fields across relay replicas (D-PRL-04). A pool's proxies serve
+//!   few models each, so the cost is small; [`ProxyState::models`] `None` (null on the wire)
+//!   refreshes the time alone.
 //! - D-API-05 shows `withdraw` and `tokenRefresh` as `Text`; they are structs here so they can
 //!   gain fields compatibly.
 //!
 //! # Drains (protocol version 3; SDD 3.4, D-SG-23; SDD 3.5, D-PXY-06)
 //!
 //! Drains are managed top-down (SDD 0.62): Stargate holds each pool's drain from the L2 control
-//! plane and enforces it whatever the pool reports, and tells every connected proxy replica with
-//! [`ControlFrame::Drain`]: when the pool's control stream opens, and whenever the pool's drain
-//! changes (state or deadline). Stargate sends it only on a tunnel that negotiated
-//! [`crate::wire::DRAIN_PROTOCOL_VERSION`] (3) or later, so a proxy of protocol version 2 never
-//! sees the new union member (schema rule 4). The proxy acknowledges nothing: `ack` answers proxy
-//! frames only, and a proxy never sends `drain` (Stargate treats one as a protocol violation).
+//! plane and enforces it whatever the pool reports, and tells every control stream of the pool
+//! (from version 4 the relay's) with [`ControlFrame::Drain`]: when the pool's control stream
+//! opens, and whenever the pool's drain changes (state or deadline). Stargate sends it only on a
+//! stream that negotiated [`crate::wire::DRAIN_PROTOCOL_VERSION`] (3) or later (schema rule 4).
+//! The relay acknowledges nothing: `ack` answers sender frames only, and a relay never sends
+//! `drain` (Stargate treats one as a protocol violation).
 //!
 //! Deprecated since version 3: [`PoolHello::desired_state`], [`PoolHello::drain_deadline_unix_ms`]
 //! and [`DesiredState`], the bottom-up path in which the pool declaration's desired state was
 //! announced (D-PRL-06, retired). They stay in the schema and in this codec, so frames from older
 //! writers decode, but writers leave them `None` (on the wire `unknown` and 0) and Stargate
 //! ignores them.
+//!
+//! # Pool state (protocol version 4; SDD 3.6, D-PRL-09, D-PRL-04)
+//!
+//! [`ControlFrame::PoolState`] is the relay's publication: the pool's state keyed by proxy replica
+//! ID ([`ProxyState`], from each proxy's feed, D-PXY-15), the expected proxy replicas
+//! ([`PoolState::roster`]), and per model the pool-level status, the pool total (complete or
+//! absent) and, for disaggregated pools, the engine state per role ([`PoolModelState`],
+//! [`RoleState`]). Stargate sends version 4 frames only on a stream that negotiated
+//! [`crate::wire::RELAY_PROTOCOL_VERSION`], and a relay writes `poolState` only there.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -121,6 +146,19 @@ pub const MAX_DRAIN_NAMES: usize = 64;
 /// [`MAX_DRAIN_NAMES`] x 253 bytes of names per drain change.
 pub const MAX_DRAIN_NAME_BYTES: usize = 253;
 
+// D-SG-17 (SRD SEC-L2-08), D-PRL-09 (SRD PRL-04): the relay's pool state stays bounded.
+/// Most proxy replica IDs in [`PoolState::roster`] (1024): every proxy replica of one pool.
+pub const MAX_POOL_PROXIES: usize = 1024;
+/// Most [`ProxyState`] entries in one [`PoolState`] (256). A relay with more changed proxy
+/// replicas sends them in several frames.
+pub const MAX_PROXY_STATES_PER_FRAME: usize = 256;
+/// Most [`RoleState`] entries per [`PoolModelState`] (8); a disaggregated pool has two roles.
+pub const MAX_ROLES_PER_MODEL: usize = 8;
+/// Most model entries in one [`PoolState`], across every list: the proxies' [`ModelState`]s,
+/// the [`PoolModelState`]s and their [`RoleState`]s together (1024, as [`MAX_MODELS_PER_FRAME`]).
+/// Checked before each list is decoded.
+pub const MAX_STATE_ENTRIES_PER_FRAME: usize = 1024;
+
 const CAPNP_BYTES_PER_WORD: usize = 8;
 
 const CONTROL_READER_OPTIONS: capnp::message::ReaderOptions = capnp::message::ReaderOptions {
@@ -152,6 +190,9 @@ pub enum ControlFrame {
     /// Stargate to proxy: the pool's drain (D-SG-23). Protocol version 3 and later only
     /// ([`crate::wire::DRAIN_PROTOCOL_VERSION`]); not acknowledged.
     Drain(Drain),
+    /// Relay to Stargate: the pool's state keyed by proxy replica (D-PRL-09). Protocol version 4
+    /// and later only ([`crate::wire::RELAY_PROTOCOL_VERSION`]).
+    PoolState(PoolState),
 }
 
 impl fmt::Display for ControlFrame {
@@ -164,6 +205,7 @@ impl fmt::Display for ControlFrame {
             Self::Ack(_) => "Ack",
             Self::GoAway(_) => "GoAway",
             Self::Drain(_) => "Drain",
+            Self::PoolState(_) => "PoolState",
         })
     }
 }
@@ -390,7 +432,7 @@ impl fmt::Debug for TokenRefresh {
     }
 }
 
-/// Stargate's answer to a proxy frame.
+/// Stargate's answer to a sender frame.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Ack {
     /// Highest revision Stargate applied on this control stream from the replica's current
@@ -398,6 +440,12 @@ pub struct Ack {
     pub accepted_revision: u64,
     /// `None` when accepted; otherwise why the frame was rejected.
     pub rejected_reason: Option<String>,
+    // D-PRL-03 (SRD PRL-03, PRL-06, PRL-10): Q-12, the lost-state fix on re-admission.
+    /// Protocol version 4: on the ack of an accepted `poolHello`, Stargate admitted a member it
+    /// held no state for (a new member, or one it had dropped and admitted again at the same
+    /// generation). The sender then sends its full state at once. `false` on every other ack,
+    /// and from older writers (additive: a reader that ignores it behaves as before).
+    pub joined: bool,
 }
 
 // D-SG-21 (SRD RES-08, DSC-03, SVC-03): Stargate drain notice.
@@ -583,6 +631,7 @@ impl ControlFrame {
                 if let Some(reason) = &ack.rejected_reason {
                     out.set_rejected_reason(reason);
                 }
+                out.set_joined(ack.joined);
             }
             Self::GoAway(go_away) => {
                 let mut out = root.init_go_away();
@@ -608,6 +657,7 @@ impl ControlFrame {
                     "drain names",
                 )?;
             }
+            Self::PoolState(state) => state.write(root.init_pool_state())?,
         }
         Ok(builder)
     }
@@ -645,6 +695,7 @@ impl ControlFrame {
                         .has_rejected_reason()
                         .then(|| protocol_text(ack.get_rejected_reason()?, "ack rejected reason"))
                         .transpose()?,
+                    joined: ack.get_joined(),
                 })
             }
             Which::GoAway(go_away) => {
@@ -682,6 +733,7 @@ impl ControlFrame {
                     names: text_list(names, MAX_DRAIN_NAMES, "drain names")?,
                 })
             }
+            Which::PoolState(state) => Self::PoolState(PoolState::read(state?)?),
         })
     }
 }
@@ -831,75 +883,354 @@ impl StateUpdate {
     fn write(&self, mut out: schema::state_update::Builder<'_>) -> Result<(), ProtocolError> {
         out.set_revision(self.revision);
         out.set_observed_at_unix_ms(self.observed_at_unix_ms.unwrap_or(0));
-        let mut models =
-            out.init_models(list_len(self.models.len(), MAX_MODELS_PER_FRAME, "models")?);
-        for (index, state) in self.models.iter().enumerate() {
+        let models = out.init_models(list_len(self.models.len(), MAX_MODELS_PER_FRAME, "models")?);
+        write_model_states(models, &self.models)
+    }
+
+    fn read(update: schema::state_update::Reader<'_>) -> Result<Self, ProtocolError> {
+        let entries = update.get_models()?;
+        let mut budget = MAX_MODELS_PER_FRAME;
+        Ok(Self {
+            revision: update.get_revision(),
+            models: read_model_states(entries, &mut budget, "models")?,
+            observed_at_unix_ms: nonzero(update.get_observed_at_unix_ms()),
+        })
+    }
+}
+
+fn write_model_status(status: Option<ModelStatus>) -> schema::ModelStatus {
+    match status {
+        None => schema::ModelStatus::Unknown,
+        Some(ModelStatus::Active) => schema::ModelStatus::Active,
+        Some(ModelStatus::Inactive) => schema::ModelStatus::Inactive,
+        Some(ModelStatus::Draining) => schema::ModelStatus::Draining,
+    }
+}
+
+fn read_model_status(
+    status: Result<schema::ModelStatus, capnp::NotInSchema>,
+) -> Result<Option<ModelStatus>, ProtocolError> {
+    Ok(
+        match status.map_err(|error| violation(format!("unknown model status: {error}")))? {
+            schema::ModelStatus::Unknown => None,
+            schema::ModelStatus::Active => Some(ModelStatus::Active),
+            schema::ModelStatus::Inactive => Some(ModelStatus::Inactive),
+            schema::ModelStatus::Draining => Some(ModelStatus::Draining),
+        },
+    )
+}
+
+/// Writes `states` into a list already sized to `states.len()` (its length checked by the
+/// caller).
+pub(crate) fn write_model_states(
+    mut models: capnp::struct_list::Builder<'_, schema::model_state::Owned>,
+    states: &[ModelState],
+) -> Result<(), ProtocolError> {
+    for (index, state) in states.iter().enumerate() {
+        let mut entry = models.reborrow().get(list_index(index));
+        entry.set_model(&state.model);
+        entry.set_status(write_model_status(state.status));
+        entry.set_admission(match state.admission {
+            None => schema::Admission::Unknown,
+            Some(Admission::Open) => schema::Admission::Open,
+            Some(Admission::NewFull) => schema::Admission::NewFull,
+            Some(Admission::HardFull) => schema::Admission::HardFull,
+        });
+        entry.set_state_observed_at_unix_ms(state.state_observed_at_unix_ms.unwrap_or(0));
+        entry.set_stats_observed_at_unix_ms(state.stats_observed_at_unix_ms.unwrap_or(0));
+        if let Some(stats) = &state.stats {
+            stats.write(entry.init_stats())?;
+        }
+    }
+    Ok(())
+}
+
+// D-SG-17 (SRD SEC-L2-08): a list of model states is checked against what is left of its frame's
+// entry budget before any entry is decoded.
+/// Reads a list of model states, after taking its length from `budget` (a violation, naming
+/// `label`, when the list is longer than what is left).
+pub(crate) fn read_model_states(
+    entries: capnp::struct_list::Reader<'_, schema::model_state::Owned>,
+    budget: &mut usize,
+    label: &str,
+) -> Result<Vec<ModelState>, ProtocolError> {
+    let len = take_entries(budget, entries.len() as usize, label)?;
+    let mut models = Vec::with_capacity(len);
+    for entry in entries {
+        let admission = match entry
+            .get_admission()
+            .map_err(|error| violation(format!("unknown admission state: {error}")))?
+        {
+            schema::Admission::Unknown => None,
+            schema::Admission::Open => Some(Admission::Open),
+            schema::Admission::NewFull => Some(Admission::NewFull),
+            schema::Admission::HardFull => Some(Admission::HardFull),
+        };
+        models.push(ModelState {
+            model: protocol_text(entry.get_model()?, "state update model")?,
+            status: read_model_status(entry.get_status())?,
+            admission,
+            state_observed_at_unix_ms: nonzero(entry.get_state_observed_at_unix_ms()),
+            stats: entry
+                .has_stats()
+                .then(|| ModelStats::read(entry.get_stats()?))
+                .transpose()?,
+            stats_observed_at_unix_ms: nonzero(entry.get_stats_observed_at_unix_ms()),
+        });
+    }
+    Ok(models)
+}
+
+/// Takes `len` entries from `budget`, or fails naming `label` (the limit is the budget left).
+fn take_entries(budget: &mut usize, len: usize, label: &str) -> Result<usize, ProtocolError> {
+    match budget.checked_sub(len) {
+        Some(left) => {
+            *budget = left;
+            Ok(len)
+        }
+        None => Err(violation(format!(
+            "too many {label} in control frame: {len}, limit {budget}"
+        ))),
+    }
+}
+
+// D-PRL-09 (SRD PRL-01, PRL-03, PRL-04, PRL-07, PRL-10), D-PRL-04 (SRD PRL-04): the relay's
+// publication, keyed by proxy replica.
+/// The pool's state as one relay replica sees it (protocol version 4), as a delta: each listed
+/// [`ProxyState`] replaces what this relay said about that proxy replica, as a whole; each listed
+/// [`PoolModelState`] replaces this relay's pool-level state of that model, as a whole; what is
+/// not listed keeps its last state. An update that lists nothing is a heartbeat. See the module
+/// docs, "Pool state" and "Freshness".
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PoolState {
+    /// Revision within the relay replica's incarnation, shared with [`PoolHello::revision`];
+    /// Stargate acks the highest it applied. A heartbeat may repeat the current revision.
+    pub revision: u64,
+    /// When the relay sampled this update, Unix milliseconds; informational (entries carry their
+    /// own times).
+    pub observed_at_unix_ms: Option<u64>,
+    /// `None`: unchanged. Otherwise the complete set of proxy replica IDs this relay replica
+    /// expects (at most [`MAX_POOL_PROXIES`]); Stargate drops this relay's entries of every other
+    /// proxy replica. Sent with every full state and whenever the roster changes.
+    pub roster: Option<Vec<String>>,
+    /// Proxy replicas whose state changed, at most [`MAX_PROXY_STATES_PER_FRAME`].
+    pub proxies: Vec<ProxyState>,
+    /// Models whose pool-level state changed.
+    pub models: Vec<PoolModelState>,
+}
+
+impl PoolState {
+    /// Whether the update lists nothing: a heartbeat.
+    pub fn is_heartbeat(&self) -> bool {
+        self.roster.is_none() && self.proxies.is_empty() && self.models.is_empty()
+    }
+
+    /// The model entries the frame carries across its lists (proxies' models, pool models and
+    /// their roles), as [`MAX_STATE_ENTRIES_PER_FRAME`] counts them.
+    pub fn entry_count(&self) -> usize {
+        self.proxies
+            .iter()
+            .map(|proxy| proxy.models.as_ref().map_or(0, Vec::len))
+            .sum::<usize>()
+            + self
+                .models
+                .iter()
+                .map(|model| 1 + model.roles.len())
+                .sum::<usize>()
+    }
+
+    fn write(&self, mut out: schema::pool_state::Builder<'_>) -> Result<(), ProtocolError> {
+        if self.entry_count() > MAX_STATE_ENTRIES_PER_FRAME {
+            return Err(violation(format!(
+                "too many state entries in control frame: {}, limit {MAX_STATE_ENTRIES_PER_FRAME}",
+                self.entry_count()
+            )));
+        }
+        out.set_revision(self.revision);
+        out.set_observed_at_unix_ms(self.observed_at_unix_ms.unwrap_or(0));
+        if let Some(roster) = &self.roster {
+            init_text_list(
+                |len| out.reborrow().init_roster(len),
+                roster,
+                MAX_POOL_PROXIES,
+                "roster proxies",
+            )?;
+        }
+        let mut proxies = out.reborrow().init_proxies(list_len(
+            self.proxies.len(),
+            MAX_PROXY_STATES_PER_FRAME,
+            "proxy states",
+        )?);
+        for (index, proxy) in self.proxies.iter().enumerate() {
+            let mut entry = proxies.reborrow().get(list_index(index));
+            if proxy.replica_id.is_empty() {
+                return Err(violation("proxy state without replica_id"));
+            }
+            entry.set_replica_id(&proxy.replica_id);
+            entry.set_incarnation(proxy.incarnation.unwrap_or(0));
+            entry.set_observed_at_unix_ms(proxy.observed_at_unix_ms.unwrap_or(0));
+            if let Some(models) = &proxy.models {
+                let list = entry.init_models(list_len(
+                    models.len(),
+                    MAX_MODELS_PER_FRAME,
+                    "proxy models",
+                )?);
+                write_model_states(list, models)?;
+            }
+        }
+        let mut models = out.init_models(list_len(
+            self.models.len(),
+            MAX_MODELS_PER_FRAME,
+            "pool models",
+        )?);
+        for (index, model) in self.models.iter().enumerate() {
             let mut entry = models.reborrow().get(list_index(index));
-            entry.set_model(&state.model);
-            entry.set_status(match state.status {
-                None => schema::ModelStatus::Unknown,
-                Some(ModelStatus::Active) => schema::ModelStatus::Active,
-                Some(ModelStatus::Inactive) => schema::ModelStatus::Inactive,
-                Some(ModelStatus::Draining) => schema::ModelStatus::Draining,
-            });
-            entry.set_admission(match state.admission {
-                None => schema::Admission::Unknown,
-                Some(Admission::Open) => schema::Admission::Open,
-                Some(Admission::NewFull) => schema::Admission::NewFull,
-                Some(Admission::HardFull) => schema::Admission::HardFull,
-            });
-            entry.set_state_observed_at_unix_ms(state.state_observed_at_unix_ms.unwrap_or(0));
-            entry.set_stats_observed_at_unix_ms(state.stats_observed_at_unix_ms.unwrap_or(0));
-            if let Some(stats) = &state.stats {
-                stats.write(entry.init_stats())?;
+            entry.set_model(&model.model);
+            entry.set_status(write_model_status(model.status));
+            entry.set_status_observed_at_unix_ms(model.status_observed_at_unix_ms.unwrap_or(0));
+            entry.set_total_observed_at_unix_ms(model.total_observed_at_unix_ms.unwrap_or(0));
+            if let Some(total) = &model.total {
+                total.write(entry.reborrow().init_total())?;
+            }
+            let mut roles =
+                entry.init_roles(list_len(model.roles.len(), MAX_ROLES_PER_MODEL, "roles")?);
+            for (index, role) in model.roles.iter().enumerate() {
+                let mut out = roles.reborrow().get(list_index(index));
+                out.set_role(&role.role);
+                out.set_observed_at_unix_ms(role.observed_at_unix_ms.unwrap_or(0));
+                if let Some(stats) = &role.stats {
+                    stats.write(out.init_stats())?;
+                }
             }
         }
         Ok(())
     }
 
-    fn read(update: schema::state_update::Reader<'_>) -> Result<Self, ProtocolError> {
-        let entries = update.get_models()?;
-        let mut models =
-            Vec::with_capacity(
-                list_len(entries.len() as usize, MAX_MODELS_PER_FRAME, "models")? as usize,
-            );
-        for entry in entries {
-            let status = match entry
-                .get_status()
-                .map_err(|error| violation(format!("unknown model status: {error}")))?
-            {
-                schema::ModelStatus::Unknown => None,
-                schema::ModelStatus::Active => Some(ModelStatus::Active),
-                schema::ModelStatus::Inactive => Some(ModelStatus::Inactive),
-                schema::ModelStatus::Draining => Some(ModelStatus::Draining),
-            };
-            let admission = match entry
-                .get_admission()
-                .map_err(|error| violation(format!("unknown admission state: {error}")))?
-            {
-                schema::Admission::Unknown => None,
-                schema::Admission::Open => Some(Admission::Open),
-                schema::Admission::NewFull => Some(Admission::NewFull),
-                schema::Admission::HardFull => Some(Admission::HardFull),
-            };
-            models.push(ModelState {
-                model: protocol_text(entry.get_model()?, "state update model")?,
-                status,
-                admission,
-                state_observed_at_unix_ms: nonzero(entry.get_state_observed_at_unix_ms()),
-                stats: entry
-                    .has_stats()
-                    .then(|| ModelStats::read(entry.get_stats()?))
+    // D-SG-17 (SRD SEC-L2-08): every list is checked against its limit, and the model entries of
+    // the whole frame against one budget, before any entry is decoded.
+    fn read(state: schema::pool_state::Reader<'_>) -> Result<Self, ProtocolError> {
+        let mut budget = MAX_STATE_ENTRIES_PER_FRAME;
+        let roster = state
+            .has_roster()
+            .then(|| text_list(state.get_roster()?, MAX_POOL_PROXIES, "roster proxies"))
+            .transpose()?;
+        let proxy_list = state.get_proxies()?;
+        let mut proxies = Vec::with_capacity(list_len(
+            proxy_list.len() as usize,
+            MAX_PROXY_STATES_PER_FRAME,
+            "proxy states",
+        )? as usize);
+        for entry in proxy_list {
+            let replica_id = protocol_text(entry.get_replica_id()?, "proxy state replica_id")?;
+            if replica_id.is_empty() {
+                return Err(violation("proxy state without replica_id"));
+            }
+            let models = entry
+                .has_models()
+                .then(|| read_model_states(entry.get_models()?, &mut budget, "state entries"))
+                .transpose()?;
+            proxies.push(ProxyState {
+                replica_id,
+                incarnation: nonzero(entry.get_incarnation()),
+                observed_at_unix_ms: nonzero(entry.get_observed_at_unix_ms()),
+                models,
+            });
+        }
+        let model_list = state.get_models()?;
+        take_entries(&mut budget, model_list.len() as usize, "state entries")?;
+        let mut models = Vec::with_capacity(model_list.len() as usize);
+        for entry in model_list {
+            let role_list = entry.get_roles()?;
+            list_len(role_list.len() as usize, MAX_ROLES_PER_MODEL, "roles")?;
+            take_entries(&mut budget, role_list.len() as usize, "state entries")?;
+            let mut roles = Vec::with_capacity(role_list.len() as usize);
+            for role in role_list {
+                roles.push(RoleState {
+                    role: protocol_text(role.get_role()?, "role name")?,
+                    stats: role
+                        .has_stats()
+                        .then(|| ModelStats::read(role.get_stats()?))
+                        .transpose()?,
+                    observed_at_unix_ms: nonzero(role.get_observed_at_unix_ms()),
+                });
+            }
+            models.push(PoolModelState {
+                model: protocol_text(entry.get_model()?, "pool state model")?,
+                status: read_model_status(entry.get_status())?,
+                status_observed_at_unix_ms: nonzero(entry.get_status_observed_at_unix_ms()),
+                total: entry
+                    .has_total()
+                    .then(|| ModelStats::read(entry.get_total()?))
                     .transpose()?,
-                stats_observed_at_unix_ms: nonzero(entry.get_stats_observed_at_unix_ms()),
+                total_observed_at_unix_ms: nonzero(entry.get_total_observed_at_unix_ms()),
+                roles,
             });
         }
         Ok(Self {
-            revision: update.get_revision(),
+            revision: state.get_revision(),
+            observed_at_unix_ms: nonzero(state.get_observed_at_unix_ms()),
+            roster,
+            proxies,
             models,
-            observed_at_unix_ms: nonzero(update.get_observed_at_unix_ms()),
         })
     }
+}
+
+// D-PXY-15 (SRD PXY-07, PRL-07, PRL-10), D-PRL-04 (SRD PRL-04): one proxy replica's accounting,
+// whole, with the time its proxy sampled it.
+/// One proxy replica's state in a [`PoolState`], from its feed to the relay (D-PXY-15).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ProxyState {
+    /// The proxy replica's ID, as in its tunnel handshake (pod UID). Never empty.
+    pub replica_id: String,
+    /// The proxy replica's incarnation, from its feed; `None` when unknown (written as 0).
+    pub incarnation: Option<u64>,
+    /// When the proxy sampled its newest report this relay holds, Unix milliseconds. Every value
+    /// of the proxy replica's last whole entry from this relay is current as of the latest such
+    /// time, so a value's age runs from the later of its own group time and this; Stargate keeps,
+    /// per proxy replica, the entry with the newest time across the pool's relay replicas
+    /// (D-PRL-04). `None` (0 on the wire): the values have no age and count as stale.
+    pub observed_at_unix_ms: Option<u64>,
+    /// `None`: unchanged since this relay's last entry for the proxy replica (only the time
+    /// advances). Otherwise the proxy replica's whole state, one entry per model; a model not
+    /// listed is unknown for it.
+    pub models: Option<Vec<ModelState>>,
+}
+
+// D-PRL-09 (SRD PRL-03, PRL-04, PRL-07): pool-level state of one model: readiness, the complete
+// or absent total, the engine state per role.
+/// One model's pool-level state in a [`PoolState`].
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PoolModelState {
+    /// The model, as announced in [`PoolHello::models`].
+    pub model: String,
+    /// Pool-level readiness (unknown `None`, not ready `Inactive`, ready `Active`), or `Draining`
+    /// while the receiving Stargate replica drains the pool (D-SG-23).
+    pub status: Option<ModelStatus>,
+    /// When `status` was observed, Unix milliseconds; `None`: unknown (use the receipt time).
+    pub status_observed_at_unix_ms: Option<u64>,
+    /// The pool total, complete or absent field by field (D-PRL-09): summed proxy accounting,
+    /// engine KV capacity and use, max concurrency. `None` when no field is complete.
+    pub total: Option<ModelStats>,
+    /// The oldest observation among the sources in `total`, Unix milliseconds; governs its
+    /// freshness.
+    pub total_observed_at_unix_ms: Option<u64>,
+    /// Disaggregated pools: the engine state per role, at most [`MAX_ROLES_PER_MODEL`]; empty for
+    /// aggregated pools.
+    pub roles: Vec<RoleState>,
+}
+
+/// The engine state of one role of a disaggregated pool (D-PRL-09: Stargate takes concurrency
+/// and KV capacity from the decode role).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct RoleState {
+    /// A role name from `crate::names` ([`crate::names::ROLE_PREFILL`],
+    /// [`crate::names::ROLE_DECODE`]).
+    pub role: String,
+    /// KV capacity and use, max concurrency; `None` when absent.
+    pub stats: Option<ModelStats>,
+    /// When the relay's state source observed it, Unix milliseconds; `None` when unknown.
+    pub observed_at_unix_ms: Option<u64>,
 }
 
 /// Presence bit of ModelStats field `n` (bit n, matching the protobuf field number).
@@ -1219,10 +1550,19 @@ mod tests {
             ControlFrame::Ack(Ack {
                 accepted_revision: 9,
                 rejected_reason: None,
+                joined: false,
             }),
             ControlFrame::Ack(Ack {
                 accepted_revision: 7,
                 rejected_reason: Some("stale incarnation".to_owned()),
+                joined: false,
+            }),
+            // D-PRL-03 (SRD PRL-03): Q-12, the ack of a hello that admitted a member Stargate
+            // held no state for.
+            ControlFrame::Ack(Ack {
+                accepted_revision: 10,
+                rejected_reason: None,
+                joined: true,
             }),
             ControlFrame::GoAway(GoAway {
                 reason: "shutdown".to_owned(),
@@ -1245,7 +1585,92 @@ mod tests {
                 names: vec!["driver-upgrade-cluster-a".to_owned()],
             }),
             ControlFrame::Drain(Drain::default()),
+            // D-PRL-09 (SRD PRL-03, PRL-04): a full pool state, a delta and a heartbeat.
+            ControlFrame::PoolState(pool_state()),
+            ControlFrame::PoolState(PoolState {
+                revision: 12,
+                observed_at_unix_ms: Some(1_764_720_002_000),
+                roster: None,
+                proxies: vec![ProxyState {
+                    replica_id: "proxy-uid-2".to_owned(),
+                    incarnation: None,
+                    observed_at_unix_ms: Some(1_764_720_001_900),
+                    models: None,
+                }],
+                models: Vec::new(),
+            }),
+            ControlFrame::PoolState(PoolState::default()),
+            ControlFrame::PoolState(PoolState {
+                revision: 13,
+                roster: Some(Vec::new()),
+                ..PoolState::default()
+            }),
         ]
+    }
+
+    fn pool_state() -> PoolState {
+        PoolState {
+            revision: 11,
+            observed_at_unix_ms: Some(1_764_720_001_000),
+            roster: Some(vec!["proxy-uid-1".to_owned(), "proxy-uid-2".to_owned()]),
+            proxies: vec![
+                ProxyState {
+                    replica_id: "proxy-uid-1".to_owned(),
+                    incarnation: Some(0xfeed_0001),
+                    observed_at_unix_ms: Some(1_764_720_000_900),
+                    models: Some(vec![
+                        ModelState {
+                            model: "llama-3-70b".to_owned(),
+                            status: Some(ModelStatus::Active),
+                            admission: Some(Admission::Open),
+                            state_observed_at_unix_ms: Some(1_764_720_000_900),
+                            stats: Some(full_stats()),
+                            stats_observed_at_unix_ms: Some(1_764_720_000_800),
+                        },
+                        ModelState {
+                            model: "mistral".to_owned(),
+                            ..Default::default()
+                        },
+                    ]),
+                },
+                // A proxy replica that reported serving nothing: an empty whole state, not a
+                // time refresh.
+                ProxyState {
+                    replica_id: "proxy-uid-2".to_owned(),
+                    incarnation: Some(0xfeed_0002),
+                    observed_at_unix_ms: Some(1_764_720_000_950),
+                    models: Some(Vec::new()),
+                },
+            ],
+            models: vec![
+                PoolModelState {
+                    model: "llama-3-70b".to_owned(),
+                    status: Some(ModelStatus::Active),
+                    status_observed_at_unix_ms: Some(1_764_720_000_700),
+                    total: Some(full_stats()),
+                    total_observed_at_unix_ms: Some(1_764_720_000_800),
+                    roles: vec![
+                        RoleState {
+                            role: crate::names::ROLE_PREFILL.to_owned(),
+                            stats: Some(ModelStats {
+                                kv_cache_capacity_tokens: Some(500_000),
+                                ..ModelStats::default()
+                            }),
+                            observed_at_unix_ms: Some(1_764_720_000_600),
+                        },
+                        RoleState {
+                            role: crate::names::ROLE_DECODE.to_owned(),
+                            stats: None,
+                            observed_at_unix_ms: None,
+                        },
+                    ],
+                },
+                PoolModelState {
+                    model: "mistral".to_owned(),
+                    ..Default::default()
+                },
+            ],
+        }
     }
 
     fn assert_violation<T: fmt::Debug>(result: Result<T, ProtocolError>, expected: &str) {
@@ -1864,6 +2289,191 @@ mod tests {
         );
         assert!(!rendered.contains("secret-token"), "{rendered}");
         assert!(rendered.contains("<redacted>"));
+    }
+
+    // D-PRL-09 (SRD PRL-03, PRL-04), D-API-05 (SRD PRL-01, PRL-03): `poolState` is union member
+    // 7, as the schema numbers it; a reader of protocol version 3 does not know it, which is why
+    // a relay sends it only at version 4.
+    #[test]
+    fn pool_state_is_union_member_seven() {
+        let encoded = encode_control_frame(&ControlFrame::PoolState(PoolState::default())).unwrap();
+        assert_eq!(u16::from_le_bytes([encoded[16], encoded[17]]), 7);
+        assert_eq!(crate::wire::RELAY_PROTOCOL_VERSION, 4);
+        assert_eq!(
+            ControlFrame::PoolState(PoolState::default()).to_string(),
+            "PoolState"
+        );
+        assert!(PoolState::default().is_heartbeat());
+        assert!(
+            !PoolState {
+                roster: Some(Vec::new()),
+                ..PoolState::default()
+            }
+            .is_heartbeat()
+        );
+    }
+
+    /// An `ack` as the writer before `joined` encoded it (protocol version 3, pool-link at dynamo
+    /// l2-sdd-poc 3c6107005e): accepted revision 9, no rejection. One segment of five words: the
+    /// root pointer, the union's discriminant (4, `ack`), its pointer, and the `Ack` struct with
+    /// one data word and a null `rejectedReason`; no room for `joined`.
+    const PRE_JOINED_ACK: &str = concat!(
+        "0000000005000000",
+        "0000000001000100",
+        "0400000000000000",
+        "0000000001000100",
+        "0900000000000000",
+        "0000000000000000",
+    );
+
+    // D-PRL-03 (SRD PRL-03): Q-12. `joined` is additive (schema rule 2): an ack from an older
+    // writer decodes with `joined` false, and a reader that ignores the field reads the rest as
+    // before.
+    #[test]
+    fn an_ack_without_joined_decodes_as_not_joined() {
+        let decoded = decode_control_frame(&hex_bytes(PRE_JOINED_ACK)).unwrap();
+        assert_eq!(
+            decoded,
+            ControlFrame::Ack(Ack {
+                accepted_revision: 9,
+                rejected_reason: None,
+                joined: false,
+            })
+        );
+        let joined = ControlFrame::Ack(Ack {
+            accepted_revision: 9,
+            rejected_reason: None,
+            joined: true,
+        });
+        assert_eq!(
+            decode_control_frame(&encode_control_frame(&joined).unwrap()).unwrap(),
+            joined
+        );
+    }
+
+    // D-SG-17 (SRD SEC-L2-08), D-PRL-09 (SRD PRL-04): the pool state's lists are bounded on write
+    // and on read, the model entries of the whole frame by one budget, and a proxy entry always
+    // names its replica.
+    #[test]
+    fn pool_state_limits_are_enforced() {
+        let proxy = |models: usize| ProxyState {
+            replica_id: "p".to_owned(),
+            models: Some(vec![ModelState::default(); models]),
+            ..ProxyState::default()
+        };
+        let cases = [
+            (
+                PoolState {
+                    roster: Some(vec!["p".to_owned(); MAX_POOL_PROXIES + 1]),
+                    ..PoolState::default()
+                },
+                "too many roster proxies",
+            ),
+            (
+                PoolState {
+                    proxies: vec![proxy(0); MAX_PROXY_STATES_PER_FRAME + 1],
+                    ..PoolState::default()
+                },
+                "too many proxy states",
+            ),
+            (
+                PoolState {
+                    proxies: vec![proxy(600), proxy(600)],
+                    ..PoolState::default()
+                },
+                "too many state entries",
+            ),
+            (
+                PoolState {
+                    models: vec![PoolModelState {
+                        roles: vec![RoleState::default(); MAX_ROLES_PER_MODEL + 1],
+                        ..PoolModelState::default()
+                    }],
+                    ..PoolState::default()
+                },
+                "too many roles",
+            ),
+            (
+                PoolState {
+                    proxies: vec![ProxyState::default()],
+                    ..PoolState::default()
+                },
+                "proxy state without replica_id",
+            ),
+        ];
+        for (state, expected) in cases {
+            assert_violation(
+                encode_control_frame(&ControlFrame::PoolState(state)),
+                expected,
+            );
+        }
+
+        // Read side: two proxies whose models together exceed the frame's entry budget, each
+        // under its own list limit, written with the raw builder.
+        let mut builder = typed_builder::<schema::control_frame::Owned>();
+        {
+            let mut proxies = builder
+                .get_root()
+                .unwrap()
+                .init_pool_state()
+                .init_proxies(2);
+            for index in 0..2 {
+                let mut proxy = proxies.reborrow().get(index);
+                proxy.set_replica_id("p");
+                proxy.init_models(600);
+            }
+        }
+        let encoded = capnp::serialize::write_message_to_words(builder.borrow_inner());
+        assert_violation(decode_control_frame(&encoded), "too many state entries");
+
+        let mut builder = typed_builder::<schema::control_frame::Owned>();
+        builder
+            .get_root()
+            .unwrap()
+            .init_pool_state()
+            .init_proxies(1)
+            .get(0)
+            .init_models(1);
+        let encoded = capnp::serialize::write_message_to_words(builder.borrow_inner());
+        assert_violation(
+            decode_control_frame(&encoded),
+            "proxy state without replica_id",
+        );
+
+        // Exactly at the entry budget is accepted.
+        let at_budget = ControlFrame::PoolState(PoolState {
+            proxies: vec![proxy(512), proxy(512)],
+            ..PoolState::default()
+        });
+        assert_eq!(
+            decode_control_frame(&encode_control_frame(&at_budget).unwrap()).unwrap(),
+            at_budget
+        );
+    }
+
+    // D-PRL-04 (SRD PRL-04), D-SG-07 (SRD SEL-04): a proxy entry without models (a time refresh)
+    // stays distinct from one whose whole state is empty, and unknown stays unknown.
+    #[test]
+    fn a_time_refresh_differs_from_an_empty_proxy_state() {
+        for models in [None, Some(Vec::new())] {
+            let frame = ControlFrame::PoolState(PoolState {
+                revision: 1,
+                proxies: vec![ProxyState {
+                    replica_id: "p".to_owned(),
+                    incarnation: None,
+                    observed_at_unix_ms: Some(5),
+                    models: models.clone(),
+                }],
+                ..PoolState::default()
+            });
+            let ControlFrame::PoolState(decoded) =
+                decode_control_frame(&encode_control_frame(&frame).unwrap()).unwrap()
+            else {
+                panic!("expected poolState");
+            };
+            assert_eq!(decoded.proxies[0].models, models);
+            assert_eq!(decoded.proxies[0].incarnation, None);
+        }
     }
 
     // D-API-04, D-API-05 (SRD PXY-01, PRL-01): the v2 sequence over a real QUIC stream:

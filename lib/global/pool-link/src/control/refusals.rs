@@ -136,9 +136,9 @@ pub fn refusal_code(reason: &str) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::control::NO_DECLARATION;
-    use crate::control::session::{PERMANENT_HELLO_REFUSALS, POOL_WITHDRAWN};
     use crate::names::BackendKind;
+    use crate::relay::NO_DECLARATION;
+    use crate::relay::session::{PERMANENT_HELLO_REFUSALS, POOL_WITHDRAWN};
 
     // D-DEP-12 (SRD MDL-16, MDL-02, OBS-11): every reason Stargate sends on the control stream
     // (nvcf l2-sdd-poc 132fc11af), and the relay's own, maps to its code; the set stays bounded.

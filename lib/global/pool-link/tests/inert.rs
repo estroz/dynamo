@@ -11,16 +11,17 @@
 //! (`refusal::retry_after_millis` takes the current time as a parameter for this reason.)
 //!
 //! `lib.rs` is scanned too, so the crate root cannot start anything on load. The transport modules
-//! (`wire`, `client`, `auth`, and later `control`) do I/O by design and start only when the caller
-//! asks (D-PXY-13's flag gating, tested in the frontend, D-TST-02). The policy modules use
-//! `wire`'s plain data types and frame codec only.
+//! (`wire`, `client`, `auth`, `control`, `relay`, `feed`, `discovery`) do I/O by design and start
+//! only when the caller asks (D-PXY-13's flag gating, tested in the frontend, D-TST-02). The policy
+//! modules use `wire`'s plain data types and frame codec only.
 //!
-//! For `client`, `auth`, `control` and `discovery` this file checks the "only when the caller
-//! asks" half: building a `TunnelClient`, a `ReplicaTunnel`, a `TokenProvider`, a `RelayRole`, a
-//! `Discovery` or a `TunnelSet` works with no async runtime at all (so it cannot spawn a task or
-//! bind a socket), and their source starts tasks only at the three sites inside
-//! `TunnelConnection::serve` and the two inside `Discovery::run` and `TunnelSet::run`, and holds
-//! no process-wide lazy state.
+//! For `client`, `auth`, `control`, `relay`, `feed` and `discovery` this file checks the "only
+//! when the caller asks" half: building a `TunnelClient`, a `ReplicaTunnel`, a `TokenProvider`, a
+//! `Relay`, a `FeedServer`, a `FeedClient`, a `Discovery` or a `TunnelSet` works with no async
+//! runtime at all (so it cannot spawn a task or bind a socket), and their source starts tasks only
+//! at the three sites inside `TunnelConnection::serve`, the two inside `Discovery::run` and
+//! `TunnelSet::run`, the one inside `BoundFeedServer::serve` and the one inside `FeedClient::run`,
+//! and holds no process-wide lazy state.
 //!
 //! This is a source lint, not a proof: it catches the usual forms (`tokio::spawn`, `std::fs`,
 //! `.await`, `SystemTime::now`, grouped `std::{..}` imports, lazily initialized statics), after
@@ -186,7 +187,7 @@ fn policy_modules_spawn_no_tasks_and_do_no_io() {
 
 /// The tunnel client and token provider: they do I/O, but only from `connect`, `run`, `serve` and
 /// `token`.
-const TRANSPORT_MODULES: [(&str, &str); 18] = [
+const TRANSPORT_MODULES: [(&str, &str); 26] = [
     ("auth", include_str!("../src/auth.rs")),
     ("client", include_str!("../src/client.rs")),
     ("client/config", include_str!("../src/client/config.rs")),
@@ -196,14 +197,23 @@ const TRANSPORT_MODULES: [(&str, &str); 18] = [
     ("client/registry", include_str!("../src/client/registry.rs")),
     ("client/replica", include_str!("../src/client/replica.rs")),
     ("client/serve", include_str!("../src/client/serve.rs")),
-    // The relay role spawns nothing: each control stream runs in the task the client starts.
     ("control", include_str!("../src/control.rs")),
     (
         "control/declaration",
         include_str!("../src/control/declaration.rs"),
     ),
-    ("control/role", include_str!("../src/control/role.rs")),
-    ("control/session", include_str!("../src/control/session.rs")),
+    // The relay spawns nothing: each control stream runs in the task the client starts.
+    ("relay", include_str!("../src/relay.rs")),
+    ("relay/combine", include_str!("../src/relay/combine.rs")),
+    ("relay/metrics", include_str!("../src/relay/metrics.rs")),
+    ("relay/role", include_str!("../src/relay/role.rs")),
+    ("relay/session", include_str!("../src/relay/session.rs")),
+    ("relay/sources", include_str!("../src/relay/sources.rs")),
+    // The feed: tasks only inside `BoundFeedServer::serve` and `FeedClient::run`.
+    ("feed", include_str!("../src/feed.rs")),
+    ("feed/auth", include_str!("../src/feed/auth.rs")),
+    ("feed/client", include_str!("../src/feed/client.rs")),
+    ("feed/server", include_str!("../src/feed/server.rs")),
     // The replica-list follower (feature `discovery`) and its generated client stub.
     ("discovery", include_str!("../src/discovery.rs")),
     (
@@ -238,8 +248,10 @@ const TRANSPORT_FORBIDDEN: [&str; 9] = [
 /// The only places the transport modules start tasks: inside `TunnelConnection::serve`, one per
 /// accepted request stream, one per stream refused during a drain, and one for the control-stream
 /// hook; inside `Discovery::run`, one per followed source (the seed, and the URLs a v1 server
-/// hands out); inside `TunnelSet::run`, one per listed replica's tunnel.
-const TRANSPORT_ALLOWED: [(&str, &str); 5] = [
+/// hands out); inside `TunnelSet::run`, one per listed replica's tunnel; inside
+/// `BoundFeedServer::serve`, one per relay connection; inside `FeedClient::run`, one per proxy
+/// replica in the roster.
+const TRANSPORT_ALLOWED: [(&str, &str); 7] = [
     ("client/serve", "handlers.spawn(dispatch_stream("),
     (
         "client/serve",
@@ -254,6 +266,8 @@ const TRANSPORT_ALLOWED: [(&str, &str); 5] = [
         "discovery/tunnels",
         "let task = tunnels.set.spawn(tunnel.run(run_until));",
     ),
+    ("feed/server", "connections.spawn(async move {"),
+    ("feed/client", "tasks.spawn(follow_proxy("),
 ];
 
 // D-PXY-13 (SRD PXY-12, PRC-03): the tunnel client starts tasks only while serving a connection,
@@ -298,8 +312,13 @@ mod construction {
         ConnectedStargates, HandlerError, ReplicaStatus, ReplicaTarget, TlsTrust, TunnelClient,
         TunnelClientConfig, TunnelHandler, TunnelRequest, TunnelResponse,
     };
-    use dynamo_pool_link::control::{LoadSource, PoolDeclaration, RelayRole, RolePhase};
+    use dynamo_pool_link::control::PoolDeclaration;
+    use dynamo_pool_link::feed::{
+        FeedClient, FeedClientConfig, FeedServer, FeedServerConfig, FeedServerTls, LoadSource,
+        ServiceAccountName, StaticTokenValidator,
+    };
     use dynamo_pool_link::names::BackendKind;
+    use dynamo_pool_link::relay::{InMemoryPoolState, NoRequests, Relay, RelayPhase};
     use dynamo_pool_link::state::PoolShare;
 
     struct NoLoad;
@@ -340,30 +359,72 @@ mod construction {
         assert_eq!(*status.borrow(), ReplicaStatus::Idle);
     }
 
-    // D-PXY-13 (SRD PXY-12, PRC-03): building the relay role and wiring it into the client opens
-    // and starts nothing; its control streams run only inside a served connection.
+    // D-PXY-13 (SRD PXY-12, PRC-03), D-PRL-09 (SRD PRL-01): building the relay and wiring it into
+    // its tunnel client opens and starts nothing; its control streams run only inside a served
+    // connection.
     #[test]
-    fn relay_role_construction_needs_no_runtime() {
+    fn relay_construction_needs_no_runtime() {
         assert!(tokio::runtime::Handle::try_current().is_err());
         let connected = ConnectedStargates::new();
-        let role = RelayRole::builder(
+        let relay = Relay::builder(
             PoolDeclaration::new(BackendKind::OpenAiHttp, ["model-a"]),
-            Arc::new(NoLoad),
+            Arc::new(InMemoryPoolState::new()),
             connected.clone(),
         )
-        .token(TokenProvider::File("/nonexistent/pool-token".into()))
+        .token(TokenProvider::File("/nonexistent/relay-token".into()))
         .build()
         .unwrap();
-        role.load_changed();
-        let config = TunnelClientConfig::new("pod-uid", TlsTrust::InsecureSkipVerify);
-        let client = TunnelClient::new(config, NoResponse)
+        let config = TunnelClientConfig::new("relay-pod-uid", TlsTrust::InsecureSkipVerify);
+        let client = TunnelClient::new(config, NoRequests)
             .unwrap()
             .with_connected_stargates(connected.clone())
-            .with_control_hook(role.hook());
+            .with_control_hook(relay.hook());
         drop(client);
-        assert_eq!(role.phase(), RolePhase::Serving);
-        assert_eq!(role.stats().sessions, 0);
+        assert_eq!(relay.phase(), RelayPhase::Serving);
+        assert_eq!(relay.stats().sessions, 0);
+        assert!(!relay.has_joined());
         assert!(connected.ids().is_empty());
+    }
+
+    // D-PXY-13 (SRD PXY-12, PRC-03), D-PXY-15 (SRD PXY-07): building the proxy's feed port and the
+    // relay's feed client opens nothing: no socket is bound until `bind`, nothing is dialed
+    // until `run`.
+    #[test]
+    fn feed_construction_needs_no_runtime() {
+        assert!(tokio::runtime::Handle::try_current().is_err());
+        let certified = rcgen::generate_simple_self_signed(vec!["proxy".to_owned()]).unwrap();
+        let tls = FeedServerTls::from_pem(
+            certified.cert.pem().as_bytes(),
+            certified.key_pair.serialize_pem().as_bytes(),
+        )
+        .unwrap();
+        let server = FeedServer::new(
+            FeedServerConfig::new(
+                "127.0.0.1:9".parse().unwrap(),
+                tls,
+                ServiceAccountName::new("team-a", "relay"),
+                "proxy-uid",
+                1,
+            ),
+            Arc::new(StaticTokenValidator::new()),
+            Arc::new(NoLoad),
+        )
+        .unwrap();
+        server.load_changed();
+        server.set_draining(true);
+        assert_eq!(server.stats().open_connections, 0);
+        let mut config = FeedClientConfig::new(
+            "relay-uid",
+            TokenProvider::File("/nonexistent/feed-token".into()),
+            TlsTrust::InsecureSkipVerify,
+        );
+        assert!(
+            FeedClient::new(config.clone()).is_err(),
+            "insecure trust is refused by default"
+        );
+        config.allow_insecure_trust = true;
+        let client = FeedClient::new(config).unwrap();
+        drop((server, client));
     }
 
     // D-PXY-13 (SRD PXY-12, PRC-03): building the replica-list follower and the tunnel set it

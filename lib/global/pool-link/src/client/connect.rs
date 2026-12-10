@@ -103,18 +103,20 @@ impl<H: TunnelHandler> TunnelClient<H> {
         })
     }
 
-    // D-API-05 (SRD PRL-01, PRL-03): seam for the control stream; nothing uses it in this slice.
-    /// Sets the hook that runs the control stream on connections that negotiated protocol
-    /// version 2 or later (see [`ControlStreamHook`]). Without one, no control stream is opened.
+    // D-API-05 (SRD PRL-01, PRL-03), D-PRL-09 (SRD PRL-01): the relay's control stream.
+    /// Sets the hook that runs the control stream on every connection that is not a legacy v1
+    /// session (see [`ControlStreamHook`]): the pool relay's (`crate::relay::Relay::hook`).
+    /// Without one, no control stream is opened, as on every pool proxy's tunnel from protocol
+    /// version 4.
     pub fn with_control_hook(mut self, hook: Arc<dyn ControlStreamHook>) -> Self {
         self.control = Some(hook);
         self
     }
 
-    // D-DSC-05 (SRD DSC-05, OBS-11): the registry the relay role announces.
+    // D-DSC-05 (SRD DSC-05, OBS-11): the registry the relay announces.
     /// Shares `registry` as this client's set of connected Stargate replicas: every connection it
     /// serves adds its Stargate ID for as long as it serves. Give the same registry to the relay
-    /// role (`crate::control::RelayRole`). Without this call the client keeps a registry of its
+    /// (`crate::relay::Relay`). Without this call the client keeps a registry of its
     /// own ([`Self::connected_stargates`]).
     pub fn with_connected_stargates(mut self, registry: ConnectedStargates) -> Self {
         self.connected = registry;
@@ -338,7 +340,7 @@ async fn dial_candidate(
 }
 
 // D-API-04 (SRD PXY-01, SVC-04): handshake v2. D-SEC-03 (SRD PSA-02, PSA-06): presents the
-// current token on every handshake; renewing it in band is the relay role's `tokenRefresh`.
+// current token on every handshake; renewing it in band is the relay's `tokenRefresh`.
 async fn handshake(
     connection: &Connection,
     config: &TunnelClientConfig,
@@ -417,7 +419,9 @@ pub(crate) fn session_from_ack(
     }
     // A v1 Stargate leaves the field at 0; both 0 and 1 mean the legacy protocol.
     let selected = ack.protocol_version.max(LEGACY_PROTOCOL_VERSION);
-    if selected > offered {
+    // D-PRL-09 (SRD PRL-01): versions 2 and 3 (the embedded relay role) are not spoken any more:
+    // a Stargate selecting one expects a control stream from every proxy.
+    if selected > offered || !crate::wire::is_supported_protocol_version(selected) {
         return Err(TunnelError::UnsupportedVersion { selected, offered });
     }
     let millis = |value: u32| (value > 0).then(|| Duration::from_millis(value.into()));
@@ -458,7 +462,7 @@ pub struct TunnelSession {
     /// The incarnation this client presented.
     pub incarnation: u64,
     /// Expiry of the pool token presented in the handshake (its JWT `exp`); `None` without a
-    /// token or without a known expiry. The relay role schedules `tokenRefresh` from it
+    /// token or without a known expiry. The relay schedules `tokenRefresh` from it
     /// (D-SEC-03).
     pub token_expires_at: Option<SystemTime>,
 }
@@ -469,7 +473,9 @@ impl TunnelSession {
         crate::wire::is_legacy_protocol_version(self.protocol_version)
     }
 
-    /// Whether this connection carries a control stream (D-API-05): protocol version 2 or later.
+    /// Whether this connection may carry a control stream (D-API-05): not a legacy v1 session.
+    /// From protocol version 4 only a relay opens one (its client has a control hook); a pool
+    /// proxy's client has none, so its tunnels carry requests only (D-PRL-09).
     pub fn control_stream_negotiated(&self) -> bool {
         !self.is_legacy()
     }
@@ -567,20 +573,17 @@ mod tests {
         )
     }
 
-    // D-API-04 (SRD SVC-04): v2 and later acks carry the session fields and the selected version
-    // (3 from a Stargate that sends `drain`, 2 from one that does not); v1 acks read as legacy.
+    // D-API-04 (SRD SVC-04): version 4 acks carry the session fields and the selected version;
+    // v1 acks read as legacy.
     #[test]
     fn ack_fields_become_the_session() {
-        let v3 = session(ack(3)).unwrap();
-        assert_eq!(v3.protocol_version, 3);
-        assert!(v3.control_stream_negotiated());
-        let v2 = session(ack(2)).unwrap();
-        assert_eq!(v2.protocol_version, 2);
-        assert_eq!(v2.stargate_id.as_deref(), Some("stargate-us-east-0"));
-        assert_eq!(v2.lease, Some(Duration::from_secs(30)));
-        assert_eq!(v2.heartbeat, Some(Duration::from_secs(1)));
-        assert_eq!(v2.incarnation, 7);
-        assert!(v2.control_stream_negotiated());
+        let v4 = session(ack(4)).unwrap();
+        assert_eq!(v4.protocol_version, 4);
+        assert_eq!(v4.stargate_id.as_deref(), Some("stargate-us-east-0"));
+        assert_eq!(v4.lease, Some(Duration::from_secs(30)));
+        assert_eq!(v4.heartbeat, Some(Duration::from_secs(1)));
+        assert_eq!(v4.incarnation, 7);
+        assert!(v4.control_stream_negotiated());
 
         for version in [0, 1] {
             let legacy = session(HandshakeAck {
@@ -611,14 +614,23 @@ mod tests {
             matches!(&error, TunnelError::Rejected { reason } if reason == "authentication failed")
         );
 
-        // D-API-04 (SRD SVC-04): this build offers 3; a Stargate that selects more is refused.
+        // D-API-04 (SRD SVC-04): this build offers 4; a Stargate that selects more is refused.
         let error = session(ack(PROTOCOL_VERSION + 1)).unwrap_err();
         assert!(matches!(
             error,
             TunnelError::UnsupportedVersion {
-                selected: 4,
-                offered: 3
+                selected: 5,
+                offered: 4
             }
         ));
+        // D-PRL-09 (SRD PRL-01): versions 2 and 3 ran the relay role in every proxy; a Stargate
+        // selecting one is refused rather than served without the control stream it expects.
+        for selected in [2, 3] {
+            let error = session(ack(selected)).unwrap_err();
+            assert!(
+                matches!(error, TunnelError::UnsupportedVersion { selected: s, offered: 4 } if s == selected),
+                "{error}"
+            );
+        }
     }
 }
