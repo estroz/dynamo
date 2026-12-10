@@ -28,7 +28,10 @@ import (
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/secret"
 
 	networkingv1beta1 "istio.io/client-go/pkg/apis/networking/v1beta1"
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	networkingv1 "k8s.io/api/networking/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
 	resourcev1 "k8s.io/api/resource/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/util/validation/field"
@@ -376,6 +379,13 @@ func (r *DynamoGraphDeploymentReconciler) controllerBuilder(mgr ctrl.Manager) (*
 		// D-DEP-14 (SRD MDL-18): restore the L2 pool's own objects after an edit or deletion.
 		Owns(&corev1.ConfigMap{}, builder.WithPredicates(l2PoolObjectPredicate())).
 		Owns(&corev1.ServiceAccount{}, builder.WithPredicates(l2PoolObjectPredicate())).
+		// D-PRL-09, D-DEP-14 (SRD MDL-18): the pool relay's own objects, restored the same way.
+		Owns(&appsv1.Deployment{}, builder.WithPredicates(l2PoolObjectPredicate())).
+		Owns(&rbacv1.Role{}, builder.WithPredicates(l2PoolObjectPredicate())).
+		Owns(&rbacv1.RoleBinding{}, builder.WithPredicates(l2PoolObjectPredicate())).
+		Owns(&networkingv1.NetworkPolicy{}, builder.WithPredicates(l2PoolObjectPredicate())).
+		// D-PXY-15: a feed certificate Secret that appears (or goes) wakes its DGD; metadata only.
+		WatchesMetadata(&corev1.Secret{}, handler.EnqueueRequestsFromMapFunc(mapFeedCertificateToL2DGDRequest), builder.WithPredicates(l2FeedCertificatePredicate())).
 		WithEventFilter(deploymentEventFilter(r.Config, r.RuntimeConfig))
 
 	// D-DEP-12 (SRD MDL-16): the L2 Observer wakes a graph when its frontends'

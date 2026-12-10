@@ -100,6 +100,9 @@ func PlatformConfigMapName(dgdName string) string {
 type FrontendWiring struct {
 	// DGDName names the operator-owned objects the wiring references.
 	DGDName string
+	// Namespace is the DGD's namespace, which names the relay's identity
+	// (`<namespace>/<dgd>-l2-relay`) in the feed's environment.
+	Namespace string
 	// SessionAffinityEnabled turns Dynamo session affinity on, in soft mode.
 	SessionAffinityEnabled bool
 	// SessionAffinityTTLSeconds is the affinity idle TTL.
@@ -120,6 +123,7 @@ func ResolveFrontendWiring(dgd *v1beta1.DynamoGraphDeployment) *FrontendWiring {
 	}
 	wiring := &FrontendWiring{
 		DGDName:                   dgd.Name,
+		Namespace:                 dgd.Namespace,
 		SessionAffinityEnabled:    true,
 		SessionAffinityTTLSeconds: DefaultSessionAffinityTTLSeconds,
 	}
@@ -158,11 +162,20 @@ func (w *FrontendWiring) Apply(component *v1beta1.DynamoComponentDeploymentShare
 				Path:              tokenFileName,
 			}}},
 		}},
+		// D-PXY-15 (SRD PXY-07): the feed's certificate, a Secret the platform or
+		// cert-manager provides. It is not optional: a frontend without it cannot
+		// serve its feed, and its Pod then waits for the Secret instead of running
+		// without one.
+		{Name: feedCertVolume, Secret: &corev1.SecretVolumeSource{
+			SecretName: FeedCertificateSecretName(w.DGDName),
+			Items:      []corev1.KeyToPath{{Key: feedCertFile, Path: feedCertFile}, {Key: feedKeyFile, Path: feedKeyFile}},
+		}},
 	}
 	mounts := []corev1.VolumeMount{
 		{Name: declarationVolumeName, MountPath: declarationMountPath, ReadOnly: true},
 		{Name: platformVolumeName, MountPath: platformMountPath, ReadOnly: true},
 		{Name: tokenVolumeName, MountPath: tokenMountPath, ReadOnly: true},
+		{Name: feedCertVolume, MountPath: feedCertMount, ReadOnly: true},
 	}
 
 	// Never replace or relocate an authored volume that collides with the wiring.
@@ -180,8 +193,17 @@ func (w *FrontendWiring) Apply(component *v1beta1.DynamoComponentDeploymentShare
 			}
 		}
 	}
+	for _, existing := range main.Ports {
+		if existing.Name == feedPortName || (existing.ContainerPort == FeedPort && existing.Protocol != corev1.ProtocolTCP) {
+			return fmt.Errorf("component %q: port %q (%d) collides with the L2 accounting feed port %d/UDP", component.ComponentName, existing.Name, existing.ContainerPort, FeedPort)
+		}
+	}
 	pod.Volumes = append(pod.Volumes, volumes...)
 	main.VolumeMounts = append(main.VolumeMounts, mounts...)
+
+	// D-PXY-15 (SRD PXY-07): the feed port, UDP, is not on the Service: the relay
+	// dials the Pods the Service's EndpointSlices list.
+	main.Ports = append(main.Ports, corev1.ContainerPort{Name: feedPortName, ContainerPort: FeedPort, Protocol: corev1.ProtocolUDP})
 
 	// D-SEC-05 (SRD PSA-08): the frontend runs as the pool identity.
 	pod.ServiceAccountName = ServiceAccountName(w.DGDName)
@@ -217,6 +239,12 @@ func (w *FrontendWiring) environment() []corev1.EnvVar {
 	env := []corev1.EnvVar{
 		{Name: EnvPoolConfig, Value: path.Join(declarationMountPath, DeclarationFileKey)},
 		{Name: EnvTokenFile, Value: path.Join(tokenMountPath, tokenFileName)},
+		// D-PXY-15 (SRD PXY-07, PRL-07), D-SEC-03 (SRD PSA-02): the accounting feed
+		// the relay dials; only the relay's account may read it.
+		{Name: EnvFeedListen, Value: strconv.Itoa(FeedPort)},
+		{Name: EnvFeedCertPath, Value: path.Join(feedCertMount, feedCertFile)},
+		{Name: EnvFeedKeyPath, Value: path.Join(feedCertMount, feedKeyFile)},
+		{Name: EnvFeedRelayAccount, Value: RelayAccount(w.Namespace, w.DGDName)},
 		// D-DEP-10 (SRD PSA-08): the replica ID is the Pod UID, unique per frontend
 		// process. Design note: it is bound directly from the downward API (the
 		// value POD_UID carries) so an owner POD_UID override cannot give two

@@ -28,19 +28,22 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log"
 )
 
-// D-DEP-12 (SRD MDL-16, MDL-02, OBS-11): the frontends' membership is read
+// D-DEP-12 (SRD MDL-16, MDL-02, OBS-11): the relays' membership is read
 // outside the DGD reconcile.
 //
 // Design note: the DGD controller has one worker and also runs rollouts,
-// scaling and readiness for every graph, so it never waits on a frontend's
+// scaling and readiness for every graph, so it never waits on a relay's
 // network. The Observer is a manager runnable with its own goroutines: it
-// scrapes each tracked graph's owned frontend Pods every interval, in
+// scrapes each tracked graph's owned relay Pods every interval, in
 // parallel with bounded concurrency and a deadline per pass, keeps each Pod's
 // last good reading, and enqueues the graph through an event channel only
 // when what the conditions or the removal read from the pass changed. The
 // reconcile reads the latest Snapshot from memory. A graph whose metrics are
 // unreachable therefore costs only its own pass, never another graph's
 // reconcile.
+
+// kindReplicaSet is the owner kind of a Deployment's Pods.
+const kindReplicaSet = "ReplicaSet"
 
 // Observer defaults.
 const (
@@ -58,13 +61,16 @@ const (
 	observerJitter = 0.1
 )
 
-// ObserverTarget names a graph whose frontend Pods are observed.
+// ObserverTarget names a graph whose relay Pods are observed (their
+// Deployment is RelayName(Graph.Name)) and whose frontend Pods carry its L2
+// wiring.
 type ObserverTarget struct {
 	// Graph is the DGD.
 	Graph types.NamespacedName
 	// UID is the DGD's UID; only Pods whose controller chain reaches it count.
 	UID types.UID
-	// Frontends are the DGD's frontend component names.
+	// Frontends are the DGD's frontend component names; OwnedFrontendPods
+	// reads them to see which Pods still run as the pool identity.
 	Frontends []string
 }
 
@@ -91,7 +97,7 @@ type observed struct {
 	redeclared *Redeclaration
 }
 
-// Observer reads the L2 membership of tracked graphs' frontend Pods in the
+// Observer reads the L2 membership of tracked graphs' relay Pods in the
 // background. Track, Untrack and Snapshot are safe for concurrent use.
 type Observer struct {
 	reader   client.Reader
@@ -295,7 +301,7 @@ func (o *Observer) claimDue() []types.NamespacedName {
 	return due
 }
 
-// Observe runs one pass for graph: lists its owned frontend Pods, scrapes
+// Observe runs one pass for graph: lists its owned relay Pods, scrapes
 // every running Pod in parallel within observerPassTimeout, records the
 // Snapshot and enqueues the graph when the Snapshot changed. A failed
 // listing keeps the previous Snapshot.
@@ -312,10 +318,10 @@ func (o *Observer) Observe(ctx context.Context, graph types.NamespacedName) {
 	passCtx, cancel := context.WithTimeout(ctx, observerPassTimeout)
 	defer cancel()
 
-	// Only Pods of the graph's own frontend workload are read.
-	pods, err := OwnedFrontendPods(passCtx, o.reader, target)
+	// Only Pods of the graph's own relay Deployment are read.
+	pods, err := OwnedRelayPods(passCtx, o.reader, target)
 	if err != nil {
-		log.FromContext(ctx).Error(err, "listing L2 frontend Pods failed; keeping the last observation", "dgd", graph)
+		log.FromContext(ctx).Error(err, "listing L2 relay Pods failed; keeping the last observation", "dgd", graph)
 		o.record(ctx, graph, nil, start, epoch)
 		return
 	}
@@ -343,7 +349,7 @@ func (o *Observer) Observe(ctx context.Context, graph types.NamespacedName) {
 			defer func() { <-slots }()
 			membership, err := o.scrape(passCtx, pod)
 			if err != nil {
-				log.FromContext(ctx).V(1).Info("L2 frontend metrics unreadable; the last reading stands in for a while", "dgd", graph, "pod", pod.Name, "error", err.Error())
+				log.FromContext(ctx).V(1).Info("L2 relay metrics unreadable; the last reading stands in for a while", "dgd", graph, "pod", pod.Name, "error", err.Error())
 				return
 			}
 			readings[i].Scraped, readings[i].Membership = true, membership
@@ -415,9 +421,88 @@ func (o *Observer) record(ctx context.Context, graph types.NamespacedName, readi
 	}
 }
 
-// D-DEP-12 (SRD MDL-16): only Pods of the operator's own frontend workload are
-// read: a Pod that merely carries the component labels can neither make a
-// pool look routable nor hold its removal.
+// D-DEP-12 (SRD MDL-16), D-PRL-09: only Pods of the operator's own relay
+// Deployment are read: a Pod that merely carries the relay's labels can
+// neither make a pool look routable nor hold its removal.
+//
+// OwnedRelayPods lists the Pods of target's relay Deployment
+// (`<dgd>-l2-relay`) that are not in a terminal phase and whose controller
+// chain leads to the DGD: a ReplicaSet of that Deployment, which the DGD
+// controls. reader must be the manager cache.
+func OwnedRelayPods(ctx context.Context, reader client.Reader, target ObserverTarget) ([]corev1.Pod, error) {
+	podList := &corev1.PodList{}
+	if err := reader.List(ctx, podList, client.InNamespace(target.Graph.Namespace), client.MatchingLabels(RelayPodSelector(target.Graph.Name))); err != nil {
+		return nil, fmt.Errorf("list the relay Pods of DGD %s: %w", target.Graph.Name, err)
+	}
+	var owned []corev1.Pod
+	for i := range podList.Items {
+		pod := &podList.Items[i]
+		if pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed {
+			continue
+		}
+		ok, err := ownedByRelay(ctx, reader, pod, target)
+		if err != nil {
+			return nil, err
+		}
+		if ok {
+			owned = append(owned, *pod)
+		}
+	}
+	return owned, nil
+}
+
+// D-DEP-13 (SRD MDL-17, PRL-02): the relay's identity and declaration outlive
+// its Pods, which keep running after their Deployment is deleted, so the
+// Deployment can no longer vouch for them.
+//
+// RelayPodsRemain reports whether any Pod of target's relay Deployment is left
+// that is not in a terminal phase: one with the relay's labels whose controller
+// is a ReplicaSet named `<deployment>-<pod template hash>`. Unlike
+// OwnedRelayPods it does not read the Deployment, which retirement has deleted
+// by then; a Pod forged with those labels and owner name can only delay the
+// removal of the pool's identity objects, never make a pool look routable.
+// reader must be the manager cache.
+func RelayPodsRemain(ctx context.Context, reader client.Reader, target ObserverTarget) (bool, error) {
+	podList := &corev1.PodList{}
+	if err := reader.List(ctx, podList, client.InNamespace(target.Graph.Namespace), client.MatchingLabels(RelayPodSelector(target.Graph.Name))); err != nil {
+		return false, fmt.Errorf("list the relay Pods of DGD %s: %w", target.Graph.Name, err)
+	}
+	for i := range podList.Items {
+		pod := &podList.Items[i]
+		ref := metav1.GetControllerOf(pod)
+		hash := pod.Labels[appsv1.DefaultDeploymentUniqueLabelKey]
+		if pod.Status.Phase != corev1.PodSucceeded && pod.Status.Phase != corev1.PodFailed &&
+			ref != nil && ref.Kind == kindReplicaSet && hash != "" && ref.Name == RelayName(target.Graph.Name)+"-"+hash {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// ownedByRelay reports whether pod's controller is a ReplicaSet of the
+// relay Deployment of target, and that Deployment is controlled by the DGD
+// with target's UID. A missing link is false, not an error. The ReplicaSet
+// step is matched by name, as in ownedByGraph.
+func ownedByRelay(ctx context.Context, reader client.Reader, pod *corev1.Pod, target ObserverTarget) (bool, error) {
+	ref := metav1.GetControllerOf(pod)
+	if ref == nil || ref.Kind != kindReplicaSet {
+		return false, nil
+	}
+	hash := pod.Labels[appsv1.DefaultDeploymentUniqueLabelKey]
+	deploymentName := RelayName(target.Graph.Name)
+	if hash == "" || ref.Name != deploymentName+"-"+hash {
+		return false, nil
+	}
+	deployment := &appsv1.Deployment{}
+	if found, err := getLink(ctx, reader, pod.Namespace, deploymentName, "", deployment); !found || err != nil {
+		return false, err
+	}
+	return controlledBy(deployment, target.UID), nil
+}
+
+// D-DEP-13 (SRD MDL-17, PRL-02): the pool's wired frontends are found by the
+// same chain of ownership, so a Pod that merely carries the component labels
+// cannot hold the removal of the pool's identity.
 //
 // OwnedFrontendPods lists the frontend Pods of target that are not in a
 // terminal phase and whose controller chain leads to the DGD: a ReplicaSet
@@ -463,7 +548,7 @@ func ownedByGraph(ctx context.Context, reader client.Reader, pod *corev1.Pod, gr
 	}
 	namespace := pod.Namespace
 	switch ref.Kind {
-	case "ReplicaSet":
+	case kindReplicaSet:
 		// A Deployment names its ReplicaSets `<deployment>-<pod template hash>`.
 		hash := pod.Labels[appsv1.DefaultDeploymentUniqueLabelKey]
 		if hash == "" || !strings.HasSuffix(ref.Name, "-"+hash) {
@@ -514,7 +599,7 @@ func getLink(ctx context.Context, reader client.Reader, namespace, name string, 
 		if apierrors.IsNotFound(err) {
 			return false, nil
 		}
-		return false, fmt.Errorf("read %T %s/%s of an L2 frontend Pod's controller chain: %w", object, namespace, name, err)
+		return false, fmt.Errorf("read %T %s/%s of an L2 relay Pod's controller chain: %w", object, namespace, name, err)
 	}
 	return uid == "" || object.GetUID() == uid, nil
 }

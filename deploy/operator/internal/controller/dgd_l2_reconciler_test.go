@@ -57,7 +57,7 @@ func TestL2WithdrawalStartFollowsTheLastDeclaration(t *testing.T) {
 			dgd := &v1beta1.DynamoGraphDeployment{Name: "graph", Namespace: "ns", UID: "graph-uid", Generation: 3,
 				CreationTimestamp: metav1.NewTime(now.Add(-3 * time.Hour)), Finalizers: []string{l2.Finalizer},
 				Spec: v1beta1.DynamoGraphDeploymentSpec{Components: []v1beta1.DynamoComponentDeploymentSharedSpec{
-					{ComponentName: "frontend", ComponentType: v1beta1.ComponentTypeFrontend}}},
+					{ComponentName: "frontend", ComponentType: v1beta1.ComponentTypeFrontend}, {ComponentName: "worker", ComponentType: v1beta1.ComponentTypeWorker}}},
 				Status: v1beta1.DynamoGraphDeploymentStatus{L2: &v1beta1.L2Status{Generation: 1796119200000, WithdrawnAt: withdrawn.DeepCopy(), DeclaredAt: test.declaredAt}}}
 			declaration := &corev1.ConfigMap{Name: "graph-l2", Namespace: "ns", Labels: map[string]string{"app.kubernetes.io/component": l2.ComponentLabelValue},
 				OwnerReferences: []metav1.OwnerReference{{APIVersion: v1beta1.GroupVersion.String(), Kind: "DynamoGraphDeployment", Name: "graph", UID: "graph-uid", Controller: new(true)}}}
@@ -66,7 +66,8 @@ func TestL2WithdrawalStartFollowsTheLastDeclaration(t *testing.T) {
 			}
 			kube := fake.NewClientBuilder().WithScheme(scheme).WithObjects(dgd, declaration).WithStatusSubresource(dgd).
 				WithIndex(&corev1.Pod{}, podcontroller.ComponentIndex, podcontroller.ComponentIndexValues).Build()
-			config := &configv1alpha1.OperatorConfiguration{L2: configv1alpha1.L2Configuration{
+			config := &configv1alpha1.OperatorConfiguration{Discovery: configv1alpha1.DiscoveryConfiguration{Backend: configv1alpha1.DiscoveryBackendKubernetes}, L2: configv1alpha1.L2Configuration{
+				RelayImage: "example/dynamo:1", Feed: configv1alpha1.L2FeedConfiguration{Insecure: true},
 				Seed: "stargate:4433", TLS: configv1alpha1.L2TLSConfiguration{Insecure: true},
 				WithdrawalTimeout: metav1.Duration{Duration: time.Hour}, StatusInterval: metav1.Duration{Duration: 15 * time.Second}}}
 			reconciler := newDGDL2Reconciler(kube, nil, config, l2.NewObserver(kube, nil, time.Second))
@@ -120,19 +121,20 @@ func TestL2ImplausibleGenerationIsReportedOncePerTenantWrite(t *testing.T) {
 			dgd := &v1beta1.DynamoGraphDeployment{Name: "graph", Namespace: "ns", UID: "graph-uid", Generation: 2,
 				CreationTimestamp: metav1.NewTime(created), Finalizers: []string{l2.Finalizer},
 				Spec: v1beta1.DynamoGraphDeploymentSpec{L2: &v1beta1.L2Spec{Models: []string{"m"}}, Components: []v1beta1.DynamoComponentDeploymentSharedSpec{
-					{ComponentName: "frontend", ComponentType: v1beta1.ComponentTypeFrontend}}},
+					{ComponentName: "frontend", ComponentType: v1beta1.ComponentTypeFrontend}, {ComponentName: "worker", ComponentType: v1beta1.ComponentTypeWorker}}},
 				Status: v1beta1.DynamoGraphDeploymentStatus{L2: &v1beta1.L2Status{Generation: created.UnixMilli(), DeclaredAt: &declaredAt}}}
 			namespace := &corev1.Namespace{Name: "ns", Labels: map[string]string{l2.RoutingKeyLabel: "k"}}
 			declaration := &corev1.ConfigMap{Name: "graph-l2", Namespace: "ns", Labels: map[string]string{"app.kubernetes.io/component": l2.ComponentLabelValue},
 				OwnerReferences: []metav1.OwnerReference{{APIVersion: v1beta1.GroupVersion.String(), Kind: "DynamoGraphDeployment", Name: "graph", UID: "graph-uid", Controller: new(true)}},
 				Data:            map[string]string{l2.DeclarationFileKey: `{"backend_kind":"dynamo","routing_key":"k","models":[{"name":"m"}],"generation":9223372036854775808}`}}
-			builder := fake.NewClientBuilder().WithScheme(scheme).WithObjects(dgd, namespace, declaration).WithStatusSubresource(dgd).
+			builder := fake.NewClientBuilder().WithScheme(scheme).WithObjects(dgd, namespace, declaration, &corev1.Secret{Name: "graph-l2-feed-tls", Namespace: "ns"}).WithStatusSubresource(dgd).
 				WithIndex(&corev1.Pod{}, podcontroller.ComponentIndex, podcontroller.ComponentIndexValues)
 			if !test.writable {
 				builder = builder.WithInterceptorFuncs(interceptor.Funcs{Update: refuseDeclarationUpdate})
 			}
 			kube := builder.Build()
-			config := &configv1alpha1.OperatorConfiguration{L2: configv1alpha1.L2Configuration{
+			config := &configv1alpha1.OperatorConfiguration{Discovery: configv1alpha1.DiscoveryConfiguration{Backend: configv1alpha1.DiscoveryBackendKubernetes}, L2: configv1alpha1.L2Configuration{
+				RelayImage: "example/dynamo:1", Feed: configv1alpha1.L2FeedConfiguration{Insecure: true},
 				Seed: "stargate:4433", TLS: configv1alpha1.L2TLSConfiguration{Insecure: true},
 				WithdrawalTimeout: metav1.Duration{Duration: time.Hour}, StatusInterval: metav1.Duration{Duration: 15 * time.Second}}}
 			recorder := events.NewFakeRecorder(100)
@@ -275,7 +277,7 @@ func TestL2RemovalInvalidatesEarlierReadings(t *testing.T) {
 			dgd := &v1beta1.DynamoGraphDeployment{Name: "graph", Namespace: "ns", UID: "graph-uid", Generation: 3,
 				CreationTimestamp: metav1.NewTime(now.Add(-3 * time.Hour)), Finalizers: []string{l2.Finalizer},
 				Spec: v1beta1.DynamoGraphDeploymentSpec{Components: []v1beta1.DynamoComponentDeploymentSharedSpec{
-					{ComponentName: "frontend", ComponentType: v1beta1.ComponentTypeFrontend}}},
+					{ComponentName: "frontend", ComponentType: v1beta1.ComponentTypeFrontend}, {ComponentName: "worker", ComponentType: v1beta1.ComponentTypeWorker}}},
 				Status: v1beta1.DynamoGraphDeploymentStatus{L2: &v1beta1.L2Status{Generation: 1796119200000, DeclaredAt: &declaredAt, WithdrawnAt: &withdrawnAt}}}
 			declaration := &corev1.ConfigMap{Name: "graph-l2", Namespace: "ns", Labels: map[string]string{"app.kubernetes.io/component": l2.ComponentLabelValue},
 				OwnerReferences: []metav1.OwnerReference{{APIVersion: v1beta1.GroupVersion.String(), Kind: "DynamoGraphDeployment", Name: "graph", UID: "graph-uid", Controller: new(true)}},
@@ -286,7 +288,8 @@ func TestL2RemovalInvalidatesEarlierReadings(t *testing.T) {
 				builder = builder.WithInterceptorFuncs(interceptor.Funcs{Update: saveDeclarationThenFail})
 			}
 			kube := builder.Build()
-			config := &configv1alpha1.OperatorConfiguration{L2: configv1alpha1.L2Configuration{
+			config := &configv1alpha1.OperatorConfiguration{Discovery: configv1alpha1.DiscoveryConfiguration{Backend: configv1alpha1.DiscoveryBackendKubernetes}, L2: configv1alpha1.L2Configuration{
+				RelayImage: "example/dynamo:1", Feed: configv1alpha1.L2FeedConfiguration{Insecure: true},
 				Seed: "stargate:4433", TLS: configv1alpha1.L2TLSConfiguration{Insecure: true},
 				WithdrawalTimeout: metav1.Duration{Duration: time.Hour}, StatusInterval: metav1.Duration{Duration: 15 * time.Second}}}
 			observer := l2.NewObserver(kube, nil, time.Second)
@@ -384,14 +387,14 @@ func TestL2NewGenerationInvalidatesReadings(t *testing.T) {
 		{name: "a first declaration: the same window, Pending, without PoolRedeclared", wantGenerated: true, wantReason: v1beta1.DGDL2ReasonPending},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			t.Log("A declared DGD with weight 50, its declaration ConfigMap and a pass of its frontend Pods")
+			t.Log("A declared DGD with weight 50, its declaration ConfigMap and a pass of its relay Pods")
 			scheme := runtime.NewScheme()
 			require.NoError(t, clientgoscheme.AddToScheme(scheme))
 			require.NoError(t, v1beta1.AddToScheme(scheme))
 			dgd := &v1beta1.DynamoGraphDeployment{Name: "graph", Namespace: "ns", UID: "graph-uid", Generation: 2,
 				CreationTimestamp: metav1.NewTime(time.Now().Add(-3 * time.Hour)), Finalizers: []string{l2.Finalizer},
 				Spec: v1beta1.DynamoGraphDeploymentSpec{L2: &v1beta1.L2Spec{Models: []string{"m"}, Weight: new(int32(50))}, Components: []v1beta1.DynamoComponentDeploymentSharedSpec{
-					{ComponentName: "frontend", ComponentType: v1beta1.ComponentTypeFrontend}}},
+					{ComponentName: "frontend", ComponentType: v1beta1.ComponentTypeFrontend}, {ComponentName: "worker", ComponentType: v1beta1.ComponentTypeWorker}}},
 				Status: v1beta1.DynamoGraphDeploymentStatus{L2: test.status}}
 			namespace := &corev1.Namespace{Name: "ns", Labels: map[string]string{l2.RoutingKeyLabel: "k"}}
 			declaration := &corev1.ConfigMap{Name: "graph-l2", Namespace: "ns", Labels: map[string]string{"app.kubernetes.io/component": l2.ComponentLabelValue},
@@ -399,9 +402,10 @@ func TestL2NewGenerationInvalidatesReadings(t *testing.T) {
 			if test.poolJSON != "" {
 				declaration.Data = map[string]string{l2.DeclarationFileKey: test.poolJSON}
 			}
-			kube := fake.NewClientBuilder().WithScheme(scheme).WithObjects(dgd, namespace, declaration).WithStatusSubresource(dgd).
+			kube := fake.NewClientBuilder().WithScheme(scheme).WithObjects(dgd, namespace, declaration, &corev1.Secret{Name: "graph-l2-feed-tls", Namespace: "ns"}).WithStatusSubresource(dgd).
 				WithIndex(&corev1.Pod{}, podcontroller.ComponentIndex, podcontroller.ComponentIndexValues).Build()
-			config := &configv1alpha1.OperatorConfiguration{L2: configv1alpha1.L2Configuration{
+			config := &configv1alpha1.OperatorConfiguration{Discovery: configv1alpha1.DiscoveryConfiguration{Backend: configv1alpha1.DiscoveryBackendKubernetes}, L2: configv1alpha1.L2Configuration{
+				RelayImage: "example/dynamo:1", Feed: configv1alpha1.L2FeedConfiguration{Insecure: true},
 				Seed: "stargate:4433", TLS: configv1alpha1.L2TLSConfiguration{Insecure: true}, ClusterID: "cluster-a",
 				WithdrawalTimeout: metav1.Duration{Duration: time.Hour}, StatusInterval: metav1.Duration{Duration: 15 * time.Second}}}
 			observer := l2.NewObserver(kube, nil, time.Second)
@@ -495,7 +499,8 @@ func TestL2StatusLossStillRetiresThePoolObjects(t *testing.T) {
 			}
 			kube := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objects...).WithStatusSubresource(dgd).
 				WithIndex(&corev1.Pod{}, podcontroller.ComponentIndex, podcontroller.ComponentIndexValues).Build()
-			config := &configv1alpha1.OperatorConfiguration{L2: configv1alpha1.L2Configuration{
+			config := &configv1alpha1.OperatorConfiguration{Discovery: configv1alpha1.DiscoveryConfiguration{Backend: configv1alpha1.DiscoveryBackendKubernetes}, L2: configv1alpha1.L2Configuration{
+				RelayImage: "example/dynamo:1", Feed: configv1alpha1.L2FeedConfiguration{Insecure: true},
 				Seed: "stargate:4433", TLS: configv1alpha1.L2TLSConfiguration{Insecure: true},
 				WithdrawalTimeout: metav1.Duration{Duration: time.Hour}, StatusInterval: metav1.Duration{Duration: 15 * time.Second}}}
 			reconciler := newDGDL2Reconciler(kube, nil, config, l2.NewObserver(kube, nil, time.Second))
@@ -569,7 +574,7 @@ func TestL2MembershipConditionsFromTheObserver(t *testing.T) {
 			wantReason: v1beta1.DGDL2ReasonPending, wantCover: v1beta1.DGDL2ReasonPending, wantRequeue: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			t.Log("A DGD with one running frontend replica, read once by the Observer")
+			t.Log("A DGD with one running relay replica, read once by the Observer")
 			scheme := runtime.NewScheme()
 			require.NoError(t, clientgoscheme.AddToScheme(scheme))
 			require.NoError(t, v1beta1.AddToScheme(scheme))
@@ -577,22 +582,19 @@ func TestL2MembershipConditionsFromTheObserver(t *testing.T) {
 			dgd := &v1beta1.DynamoGraphDeployment{Name: "graph", Namespace: "ns", UID: "graph-uid", Generation: 2,
 				Spec: v1beta1.DynamoGraphDeploymentSpec{Components: []v1beta1.DynamoComponentDeploymentSharedSpec{
 					{ComponentName: "frontend", ComponentType: v1beta1.ComponentTypeFrontend}}}}
+			relayLabels := l2.RelayPodSelector("graph")
+			relayLabels[appsv1.DefaultDeploymentUniqueLabelKey] = "abc12"
 			kube := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(dgd).
-				WithIndex(&corev1.Pod{}, podcontroller.ComponentIndex, podcontroller.ComponentIndexValues).
 				WithObjects(dgd,
-					&v1beta1.DynamoComponentDeployment{Name: "graph-frontend", Namespace: "ns", UID: "dcd-uid", OwnerReferences: owner},
-					&appsv1.Deployment{Name: "graph-frontend", Namespace: "ns", UID: "deploy-uid", OwnerReferences: []metav1.OwnerReference{{
-						APIVersion: v1beta1.GroupVersion.String(), Kind: "DynamoComponentDeployment", Name: "graph-frontend", UID: "dcd-uid", Controller: new(true)}}},
-					&corev1.Pod{Name: "graph-frontend-abc12-x", Namespace: "ns", UID: "pod-uid",
-						Labels: map[string]string{consts.KubeLabelDynamoGraphDeploymentName: "graph", consts.KubeLabelDynamoComponent: "frontend",
-							appsv1.DefaultDeploymentUniqueLabelKey: "abc12"},
-						OwnerReferences: []metav1.OwnerReference{{APIVersion: "apps/v1", Kind: "ReplicaSet", Name: "graph-frontend-abc12", UID: "rs-uid", Controller: new(true)}},
+					&appsv1.Deployment{Name: "graph-l2-relay", Namespace: "ns", UID: "deploy-uid", OwnerReferences: owner},
+					&corev1.Pod{Name: "graph-l2-relay-abc12-x", Namespace: "ns", UID: "pod-uid", Labels: relayLabels,
+						OwnerReferences: []metav1.OwnerReference{{APIVersion: "apps/v1", Kind: "ReplicaSet", Name: "graph-l2-relay-abc12", UID: "rs-uid", Controller: new(true)}},
 						Status:          corev1.PodStatus{Phase: corev1.PodRunning, PodIP: "10.0.0.1"}}).Build()
 			membership := newFakeL2Membership()
 			if test.member {
-				membership.set("graph-frontend-abc12-x", 1)
+				membership.set("graph-l2-relay-abc12-x", 1)
 			} else {
-				membership.withdraw("graph-frontend-abc12-x", l2.WithdrawalDeleted, 1796119200000)
+				membership.withdraw("graph-l2-relay-abc12-x", l2.WithdrawalDeleted, 1796119200000)
 			}
 			observer := l2.NewObserver(kube, membership.scrape, time.Second)
 			config := &configv1alpha1.OperatorConfiguration{L2: configv1alpha1.L2Configuration{StatusInterval: metav1.Duration{Duration: 15 * time.Second}}}

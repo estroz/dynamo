@@ -23,25 +23,25 @@ func TestResolveFrontendWiring(t *testing.T) {
 		{name: "spec.l2 without the finalizer is not wired yet", dgd: poolGraph(nil)},
 		{name: "declared pool uses soft affinity with the default TTL",
 			dgd:  poolGraph(func(dgd *v1beta1.DynamoGraphDeployment) { dgd.Finalizers = []string{Finalizer} }),
-			want: &FrontendWiring{DGDName: "llama", SessionAffinityEnabled: true, SessionAffinityTTLSeconds: 900}},
+			want: &FrontendWiring{DGDName: "llama", Namespace: "team-a", SessionAffinityEnabled: true, SessionAffinityTTLSeconds: 900}},
 		{name: "owner TTL",
 			dgd: poolGraph(func(dgd *v1beta1.DynamoGraphDeployment) {
 				dgd.Finalizers = []string{Finalizer}
 				dgd.Spec.L2.SessionAffinity = &v1beta1.L2SessionAffinitySpec{TTLSeconds: new(int32(60))}
 			}),
-			want: &FrontendWiring{DGDName: "llama", SessionAffinityEnabled: true, SessionAffinityTTLSeconds: 60}},
+			want: &FrontendWiring{DGDName: "llama", Namespace: "team-a", SessionAffinityEnabled: true, SessionAffinityTTLSeconds: 60}},
 		{name: "owner disables affinity",
 			dgd: poolGraph(func(dgd *v1beta1.DynamoGraphDeployment) {
 				dgd.Finalizers = []string{Finalizer}
 				dgd.Spec.L2.SessionAffinity = &v1beta1.L2SessionAffinitySpec{Enabled: new(false)}
 			}),
-			want: &FrontendWiring{DGDName: "llama", SessionAffinityEnabled: false, SessionAffinityTTLSeconds: 900}},
+			want: &FrontendWiring{DGDName: "llama", Namespace: "team-a", SessionAffinityEnabled: false, SessionAffinityTTLSeconds: 900}},
 		{name: "withdrawing pool without spec.l2 stays wired",
 			dgd: poolGraph(func(dgd *v1beta1.DynamoGraphDeployment) {
 				dgd.Finalizers = []string{"nvidia.com/finalizer", Finalizer}
 				dgd.Spec.L2 = nil
 			}),
-			want: &FrontendWiring{DGDName: "llama", SessionAffinityEnabled: true, SessionAffinityTTLSeconds: 900}},
+			want: &FrontendWiring{DGDName: "llama", Namespace: "team-a", SessionAffinityEnabled: true, SessionAffinityTTLSeconds: 900}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			t.Log("Resolve the wiring from the DGD alone")
@@ -54,7 +54,7 @@ func TestResolveFrontendWiring(t *testing.T) {
 // D-SG-32 (SRD PXY-14): the rendered proxy wiring of a frontend Pod.
 func TestFrontendWiringApply(t *testing.T) {
 	t.Log("Wire a frontend whose owner env repeats operator-owned names")
-	wiring := &FrontendWiring{DGDName: "llama", SessionAffinityEnabled: true, SessionAffinityTTLSeconds: 900}
+	wiring := &FrontendWiring{DGDName: "llama", Namespace: "team-a", SessionAffinityEnabled: true, SessionAffinityTTLSeconds: 900}
 	component := &v1beta1.DynamoComponentDeploymentSharedSpec{ComponentName: "frontend", ComponentType: v1beta1.ComponentTypeFrontend}
 	pod := &corev1.PodSpec{
 		Volumes:    []corev1.Volume{{Name: "models"}},
@@ -74,6 +74,10 @@ func TestFrontendWiringApply(t *testing.T) {
 	require.Equal(t, []corev1.EnvVar{
 		{Name: "DYN_L2_POOL_CONFIG", Value: "/etc/dynamo/l2/pool/pool.json"},
 		{Name: "DYN_L2_TOKEN_FILE", Value: "/var/run/secrets/l2.nvidia.com/serviceaccount/token"},
+		{Name: "DYN_L2_FEED_LISTEN", Value: "4434"},
+		{Name: "DYN_L2_FEED_CERT_PATH", Value: "/etc/dynamo/l2-feed/tls.crt"},
+		{Name: "DYN_L2_FEED_KEY_PATH", Value: "/etc/dynamo/l2-feed/tls.key"},
+		{Name: "DYN_L2_FEED_RELAY_ACCOUNT", Value: "team-a/llama-l2-relay"},
 		{Name: "DYN_L2_REPLICA_ID", ValueFrom: &corev1.EnvVarSource{FieldRef: &corev1.ObjectFieldSelector{FieldPath: "metadata.uid"}}},
 		platformRef("DYN_L2_DISCOVERY_SEED"),
 		platformRef("DYN_L2_SEED"),
@@ -92,7 +96,10 @@ func TestFrontendWiringApply(t *testing.T) {
 		{Name: "dynamo-l2-pool", MountPath: "/etc/dynamo/l2/pool", ReadOnly: true},
 		{Name: "dynamo-l2-platform", MountPath: "/etc/dynamo/l2/platform", ReadOnly: true},
 		{Name: "dynamo-l2-token", MountPath: "/var/run/secrets/l2.nvidia.com/serviceaccount", ReadOnly: true},
+		{Name: "dynamo-l2-feed-tls", MountPath: "/etc/dynamo/l2-feed", ReadOnly: true},
 	}, main.VolumeMounts)
+	t.Log("The feed port is a UDP container port, and the certificate a required Secret")
+	require.Equal(t, []corev1.ContainerPort{{Name: "l2-feed", ContainerPort: 4434, Protocol: corev1.ProtocolUDP}}, main.Ports)
 	require.Equal(t, []corev1.Volume{
 		{Name: "models"},
 		{Name: "dynamo-l2-pool", ConfigMap: &corev1.ConfigMapVolumeSource{
@@ -101,10 +108,12 @@ func TestFrontendWiringApply(t *testing.T) {
 			Name: "llama-l2-platform", Items: []corev1.KeyToPath{{Key: "ca.crt", Path: "ca.crt"}}, Optional: new(true)}},
 		{Name: "dynamo-l2-token", Projected: &corev1.ProjectedVolumeSource{Sources: []corev1.VolumeProjection{{
 			ServiceAccountToken: &corev1.ServiceAccountTokenProjection{Audience: "stargate", ExpirationSeconds: new(int64(3600)), Path: "token"}}}}},
+		{Name: "dynamo-l2-feed-tls", Secret: &corev1.SecretVolumeSource{SecretName: "llama-l2-feed-tls",
+			Items: []corev1.KeyToPath{{Key: "tls.crt", Path: "tls.crt"}, {Key: "tls.key", Path: "tls.key"}}}},
 	}, pod.Volumes)
 
 	t.Log("Disabled affinity keeps soft mode, sets no TTL and drops an owner TTL")
-	disabled := &FrontendWiring{DGDName: "llama"}
+	disabled := &FrontendWiring{DGDName: "llama", Namespace: "team-a"}
 	plain := &corev1.PodSpec{Containers: []corev1.Container{{Name: "main", Env: []corev1.EnvVar{{Name: "DYN_ROUTER_SESSION_AFFINITY_TTL_SECS", Value: "60"}}}}}
 	require.NoError(t, disabled.Apply(component, plain, &plain.Containers[0]))
 	require.Contains(t, plain.Containers[0].Env, corev1.EnvVar{Name: "DYN_ROUTER_SESSION_AFFINITY_MODE", Value: "soft"})
@@ -115,7 +124,7 @@ func TestFrontendWiringApply(t *testing.T) {
 
 // D-DEP-10 (SRD MDL-14): authored volumes are never replaced or shadowed.
 func TestFrontendWiringRefusesCollisions(t *testing.T) {
-	wiring := &FrontendWiring{DGDName: "llama", SessionAffinityEnabled: true, SessionAffinityTTLSeconds: 900}
+	wiring := &FrontendWiring{DGDName: "llama", Namespace: "team-a", SessionAffinityEnabled: true, SessionAffinityTTLSeconds: 900}
 	component := &v1beta1.DynamoComponentDeploymentSharedSpec{ComponentName: "frontend"}
 	for _, test := range []struct {
 		name    string
@@ -124,6 +133,8 @@ func TestFrontendWiringRefusesCollisions(t *testing.T) {
 	}{
 		{name: "volume name", pod: &corev1.PodSpec{Volumes: []corev1.Volume{{Name: "dynamo-l2-pool"}}, Containers: []corev1.Container{{Name: "main"}}},
 			wantErr: `component "frontend": volume "dynamo-l2-pool" is reserved for the L2 pool proxy`},
+		{name: "feed port", pod: &corev1.PodSpec{Containers: []corev1.Container{{Name: "main", Ports: []corev1.ContainerPort{{Name: "mine", ContainerPort: 4434, Protocol: corev1.ProtocolUDP}}}}},
+			wantErr: `component "frontend": port "mine" (4434) collides with the L2 accounting feed port 4434/UDP`},
 		{name: "mount path", pod: &corev1.PodSpec{Containers: []corev1.Container{{Name: "main", VolumeMounts: []corev1.VolumeMount{{Name: "mine", MountPath: "/etc/dynamo/l2/pool/"}}}}},
 			wantErr: `component "frontend": volumeMount "mine" at "/etc/dynamo/l2/pool/" collides with the L2 pool proxy mount "/etc/dynamo/l2/pool"`},
 	} {
@@ -147,11 +158,15 @@ func TestRenderPlatformConfigMap(t *testing.T) {
 		want     map[string]string
 	}{
 		{name: "discovery seed with CA and capacity",
-			platform: &configv1alpha1.L2Configuration{DiscoverySeed: "https://seed.l2:443", TLS: configv1alpha1.L2TLSConfiguration{CABundle: "PEM"}, DefaultInputTPSCapacity: new(2500.5)},
-			want:     map[string]string{"DYN_L2_DISCOVERY_SEED": "https://seed.l2:443", "ca.crt": "PEM", "DYN_L2_TLS_CA_PATH": "/etc/dynamo/l2/platform/ca.crt", "DYN_L2_INPUT_TPS_CAPACITY": "2500.5"}},
+			platform: &configv1alpha1.L2Configuration{DiscoverySeed: "https://seed.l2:443", TLS: configv1alpha1.L2TLSConfiguration{CABundle: "PEM"}, DefaultInputTPSCapacity: new(2500.5),
+				Feed: configv1alpha1.L2FeedConfiguration{CABundle: "FEEDPEM"}},
+			want: map[string]string{"DYN_L2_DISCOVERY_SEED": "https://seed.l2:443", "ca.crt": "PEM", "DYN_L2_TLS_CA_PATH": "/etc/dynamo/l2/platform/ca.crt", "DYN_L2_INPUT_TPS_CAPACITY": "2500.5",
+				"L2_RELAY_SEED": "https://seed.l2:443", "L2_RELAY_STARGATE_CA": "/etc/dynamo/l2-platform/ca.crt", "feed-ca.crt": "FEEDPEM", "L2_RELAY_FEED_CA": "/etc/dynamo/l2-platform/feed-ca.crt"}},
 		{name: "single replica seed, insecure, server name",
-			platform: &configv1alpha1.L2Configuration{Seed: "10.0.0.1:4433", TLS: configv1alpha1.L2TLSConfiguration{Insecure: true, ServerName: "stargate-0"}},
-			want:     map[string]string{"DYN_L2_SEED": "10.0.0.1:4433", "DYN_L2_TLS_INSECURE": "true", "DYN_L2_TLS_SERVER_NAME": "stargate-0"}},
+			platform: &configv1alpha1.L2Configuration{Seed: "10.0.0.1:4433", TLS: configv1alpha1.L2TLSConfiguration{Insecure: true, ServerName: "stargate-0"},
+				Feed: configv1alpha1.L2FeedConfiguration{Insecure: true}},
+			want: map[string]string{"DYN_L2_SEED": "10.0.0.1:4433", "DYN_L2_TLS_INSECURE": "true", "DYN_L2_TLS_SERVER_NAME": "stargate-0",
+				"L2_RELAY_STARGATE": "10.0.0.1:4433", "L2_RELAY_STARGATE_INSECURE": "true", "L2_RELAY_STARGATE_SERVER_NAME": "stargate-0", "L2_RELAY_FEED_INSECURE": "true"}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			t.Log("Render the platform ConfigMap with the operator's managed-by label")

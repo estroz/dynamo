@@ -29,35 +29,34 @@ import (
 	"k8s.io/utils/ptr"
 )
 
-// Metric names and labels of the frontend's L2 collector
-// (lib/frontend/llm/src/l2/metrics.rs, `RelayMetrics`, and the metrics
-// catalog). Compatibility kept: the operator reads exactly these series and
-// labels, in both shapes the frontend has exported. The older shape has one
-// `stargate_replicas` series per `state` and no withdrawal gauges; the newer
-// one splits `state="not_member"` by a `refusal` code and adds
-// `withdrawn{cause}` and `withdrawn_generation`.
+// Metric names and labels of the pool relay's collector (pool-link
+// `relay::metrics`, shared with the Pylon relay and exported by
+// `dynamo-l2-relay` on its HTTP port; the metrics catalog lists them).
+// Compatibility kept: the operator reads exactly these series and labels. The
+// frontends' `dynamo_frontend_l2_*` series no longer carry membership: they
+// report serving connectivity only (D-PRL-09, D-DEP-12).
 const (
 	// stargateReplicasMetric is a gauge per `state` (and, in the newer shape,
-	// `refusal`): Stargate replicas by what they make of this frontend replica
-	// (`RelayRole::status`).
-	stargateReplicasMetric = "dynamo_frontend_l2_stargate_replicas"
+	// `refusal`): Stargate replicas by what they make of this relay replica
+	// (`Relay::status`).
+	stargateReplicasMetric = "l2_relay_stargate_replicas"
 	// withdrawnMetric is a gauge per `cause`: 1 for why the pool is withdrawn on
 	// this replica, 0 for the other causes, all 0 while it is not withdrawn.
-	withdrawnMetric = "dynamo_frontend_l2_withdrawn"
+	withdrawnMetric = "l2_relay_withdrawn"
 	// withdrawnGenerationMetric is a gauge: the generation the pool is
 	// withdrawn at, in Unix milliseconds; 0 while not withdrawn, or withdrawn
 	// without a generation.
-	withdrawnGenerationMetric = "dynamo_frontend_l2_withdrawn_generation"
+	withdrawnGenerationMetric = "l2_relay_withdrawn_generation"
 	// listedReplicasMetric is a gauge: replicas in the followed replica list,
 	// present only with a discovery seed.
-	listedReplicasMetric = "dynamo_frontend_l2_discovery_listed_replicas"
+	listedReplicasMetric = "l2_relay_discovery_listed_replicas"
 	memberStateLabel     = "state"
 	refusalLabel         = "refusal"
 	withdrawalCauseLabel = "cause"
 )
 
 // Refusal codes of a not-member Stargate replica: pool-link's
-// `control::REFUSAL_CODES`, the frontend's `refusal` label values.
+// `control::REFUSAL_CODES`, the relay's `refusal` label values.
 const (
 	RefusalPoolWithdrawn        = "pool_withdrawn"
 	RefusalNotAuthorized        = "not_authorized"
@@ -69,13 +68,13 @@ const (
 )
 
 // refusalCodes is the bounded set of refusal codes the operator keeps; any
-// other label value (a later frontend, or an owner's image) counts as
-// RefusalOther, so a frontend cannot grow the status messages.
+// other label value (a later relay build, or an owner's image) counts as
+// RefusalOther, so a relay cannot grow the status messages.
 var refusalCodes = []string{RefusalPoolWithdrawn, RefusalNotAuthorized, RefusalRoutingKeyConflict,
 	RefusalStaleIncarnation, RefusalRegistrationConflict, RefusalInvalidAnnouncement, RefusalOther}
 
-// Withdrawal causes of a frontend replica: pool-link's `WithdrawalCause`, the
-// frontend's `cause` label values.
+// Withdrawal causes of a relay replica: pool-link's `WithdrawalCause`, the
+// relay's `cause` label values.
 const (
 	// WithdrawalDeleted: the replica read the declaration's deletion and sent
 	// `withdraw` on every stream.
@@ -89,10 +88,10 @@ const (
 	WithdrawalUndeclared = "undeclared"
 )
 
-// ReplicaMembership is one frontend replica's L2 membership, read from its
+// ReplicaMembership is one relay replica's L2 membership, read from its
 // metrics. Each count is a number of Stargate replicas.
 type ReplicaMembership struct {
-	// Pod is the frontend Pod's name.
+	// Pod is the relay Pod's name.
 	Pod string
 	// Proxy is false when the replica exposes no L2 series: its pool proxy
 	// is not started (starting up, or an image without it).
@@ -105,18 +104,18 @@ type ReplicaMembership struct {
 	NotMember int64
 	// Refusals counts the NotMember Stargate replicas by refusal code, only
 	// the codes with a non-zero count; nil when there are none, or from a
-	// frontend without the `refusal` label.
+	// relay without the `refusal` label.
 	Refusals map[string]int64
 	// Unresponsive: Stargate stopped answering control frames.
 	Unresponsive int64
 	// Listed is the replica-list size; nil with a single-replica seed.
 	Listed *int64
-	// Withdrawal is the replica's withdrawal; nil from a frontend without the
+	// Withdrawal is the replica's withdrawal; nil from a relay without the
 	// withdrawal gauges.
 	Withdrawal *ReplicaWithdrawal
 }
 
-// ReplicaWithdrawal is what a frontend replica's withdrawal gauges report.
+// ReplicaWithdrawal is what a relay replica's withdrawal gauges report.
 type ReplicaWithdrawal struct {
 	// Cause is WithdrawalDeleted, WithdrawalRefused or WithdrawalUndeclared;
 	// empty while the pool is not withdrawn on the replica.
@@ -126,7 +125,7 @@ type ReplicaWithdrawal struct {
 	Generation uint64
 }
 
-// Tracked is the number of Stargate replicas the frontend replica tracks.
+// Tracked is the number of Stargate replicas the relay replica tracks.
 func (m ReplicaMembership) Tracked() int64 {
 	return m.Joining + m.Member + m.NotMember + m.Unresponsive
 }
@@ -150,19 +149,19 @@ func (m ReplicaMembership) listsReplicas() bool {
 }
 
 // D-DEP-12 (SRD MDL-16, MDL-02, OBS-11): the membership, the refusal codes
-// and the withdrawal are read from the frontend's metrics, in both shapes.
+// and the withdrawal are read from the relay's `l2_relay_*` metrics.
 //
 // ParseMembership reads one replica's membership from a Prometheus text
 // exposition. The samples of one `state` are summed, so the newer shape (one
 // `not_member` series per refusal code) and the older one (one series per
-// state) give the same counts; unknown states (a later frontend) are
+// state) give the same counts; unknown states (a later relay build) are
 // ignored. A body without the L2 series yields Proxy false and no error; one
-// without `dynamo_frontend_l2_withdrawn` yields a nil Withdrawal.
+// without `l2_relay_withdrawn` yields a nil Withdrawal.
 func ParseMembership(pod string, body io.Reader) (ReplicaMembership, error) {
 	parser := expfmt.NewTextParser(model.UTF8Validation)
 	families, err := parser.TextToMetricFamilies(body)
 	if err != nil {
-		return ReplicaMembership{}, fmt.Errorf("parse metrics of frontend Pod %s: %w", pod, err)
+		return ReplicaMembership{}, fmt.Errorf("parse metrics of relay Pod %s: %w", pod, err)
 	}
 	membership := ReplicaMembership{Pod: pod}
 	replicas, found := families[stargateReplicasMetric]
@@ -199,7 +198,7 @@ func ParseMembership(pod string, body io.Reader) (ReplicaMembership, error) {
 		membership.Listed = &value
 	}
 
-	// The withdrawal gauges, when the frontend exports them.
+	// The withdrawal gauges, when the relay exports them.
 	withdrawn, found := families[withdrawnMetric]
 	if !found {
 		return membership, nil
@@ -239,15 +238,15 @@ func gaugeValue(metric *dto.Metric) float64 {
 	return metric.GetUntyped().GetValue()
 }
 
-// MembershipScraper reads one running frontend Pod's L2 membership. The
-// production scraper is ScrapeFrontendMembership; tests supply a fake through
+// MembershipScraper reads one running relay Pod's L2 membership. The
+// production scraper is ScrapeRelayMembership; tests supply a fake through
 // the same controller option.
 type MembershipScraper func(ctx context.Context, pod *corev1.Pod) (ReplicaMembership, error)
 
 const (
 	// ScrapeTimeout bounds one Pod's metrics request.
 	ScrapeTimeout = 2 * time.Second
-	// MaxScrapeBytes caps a metrics body. A frontend's whole exposition is a
+	// MaxScrapeBytes caps a metrics body. A relay's whole exposition is a
 	// few hundred KiB; a larger body is refused unparsed.
 	MaxScrapeBytes = 4 << 20
 )
@@ -256,30 +255,30 @@ const (
 var ErrScrapeTooLarge = errors.New("metrics body exceeds the scrape cap")
 
 // scrapeClient is shared by all scrapes, so connections are pooled. It
-// follows no redirect: the frontend image is the owner's, and a redirect
+// follows no redirect: the relay image may be the owner's, and a redirect
 // would send the operator's request anywhere in the cluster.
 var scrapeClient = &http.Client{
 	Timeout:       ScrapeTimeout,
 	CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 }
 
-// D-DEP-12 (SRD MDL-16, OBS-11): membership is read from the frontends' own
-// metrics over HTTP, the way the Pylon Operator scrapes Pylon. The frontend
-// image is the owner's, so the read is bounded in time and size and follows
+// D-DEP-12 (SRD MDL-16, OBS-11): membership is read from the relays' own
+// metrics over HTTP, the way the Pylon Operator scrapes Pylon. The relay
+// image may be the owner's (the frontend's), so the read is bounded in time and size and follows
 // no redirect.
 //
-// ScrapeFrontendMembership GETs `/metrics` from the frontend's HTTP port (the
-// main container's `http` port, else 8000) at the Pod IP. A body over
+// ScrapeRelayMembership GETs `/metrics` from the relay's HTTP port (the
+// main container's `http` port, else RelayHTTPPort) at the Pod IP. A body over
 // MaxScrapeBytes, a redirect or any status other than 200 is a failed scrape.
 // pod must not be nil and must have a Pod IP.
-func ScrapeFrontendMembership(ctx context.Context, pod *corev1.Pod) (ReplicaMembership, error) {
-	port := int32(commonconsts.DynamoServicePort)
+func ScrapeRelayMembership(ctx context.Context, pod *corev1.Pod) (ReplicaMembership, error) {
+	port := int32(RelayHTTPPort)
 	for _, container := range pod.Spec.Containers {
 		if container.Name != commonconsts.MainContainerName {
 			continue
 		}
 		for _, containerPort := range container.Ports {
-			if containerPort.Name == commonconsts.DynamoContainerPortName {
+			if containerPort.Name == relayPortName {
 				port = containerPort.ContainerPort
 			}
 		}
@@ -294,29 +293,29 @@ func scrapeEndpoint(ctx context.Context, client *http.Client, pod, endpoint stri
 	defer cancel()
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
-		return ReplicaMembership{}, fmt.Errorf("create metrics request for frontend Pod %s: %w", pod, err)
+		return ReplicaMembership{}, fmt.Errorf("create metrics request for relay Pod %s: %w", pod, err)
 	}
 	response, err := client.Do(request)
 	if err != nil {
-		return ReplicaMembership{}, fmt.Errorf("read metrics of frontend Pod %s: %w", pod, err)
+		return ReplicaMembership{}, fmt.Errorf("read metrics of relay Pod %s: %w", pod, err)
 	}
 	defer func() { _ = response.Body.Close() }()
 	if response.StatusCode != http.StatusOK {
-		return ReplicaMembership{}, fmt.Errorf("metrics of frontend Pod %s: HTTP %d", pod, response.StatusCode)
+		return ReplicaMembership{}, fmt.Errorf("metrics of relay Pod %s: HTTP %d", pod, response.StatusCode)
 	}
 
 	// Read at most one byte past the cap, so an oversized body is refused unparsed.
 	body, err := io.ReadAll(io.LimitReader(response.Body, MaxScrapeBytes+1))
 	if err != nil {
-		return ReplicaMembership{}, fmt.Errorf("read metrics of frontend Pod %s: %w", pod, err)
+		return ReplicaMembership{}, fmt.Errorf("read metrics of relay Pod %s: %w", pod, err)
 	}
 	if len(body) > MaxScrapeBytes {
-		return ReplicaMembership{}, fmt.Errorf("metrics of frontend Pod %s: %w (%d bytes)", pod, ErrScrapeTooLarge, MaxScrapeBytes)
+		return ReplicaMembership{}, fmt.Errorf("metrics of relay Pod %s: %w (%d bytes)", pod, ErrScrapeTooLarge, MaxScrapeBytes)
 	}
 	return ParseMembership(pod, bytes.NewReader(body))
 }
 
-// PodReading is one owned frontend Pod in an observation pass.
+// PodReading is one owned relay Pod in an observation pass.
 type PodReading struct {
 	// Pod is the Pod's name.
 	Pod string
@@ -326,7 +325,7 @@ type PodReading struct {
 	Running bool
 	// Terminating is true when the Pod is being deleted.
 	Terminating bool
-	// Started is when the Pod's main container (the frontend) last started;
+	// Started is when the Pod's main container (the relay) last started;
 	// zero when unknown.
 	Started time.Time
 	// Scraped is true when the Pod's metrics were read in this pass.
@@ -344,11 +343,11 @@ func (p PodReading) Known() bool {
 	return p.Scraped || p.Reused
 }
 
-// Snapshot is the L2 membership of one DGD's owned frontend Pods at one pass.
+// Snapshot is the L2 membership of one DGD's owned relay Pods at one pass.
 type Snapshot struct {
 	// At is when the pass started.
 	At time.Time
-	// Pods are the owned frontend Pods not in a terminal phase, sorted by name.
+	// Pods are the owned relay Pods not in a terminal phase, sorted by name.
 	Pods []PodReading
 }
 
@@ -402,7 +401,7 @@ func (s Snapshot) Withdrawn(since time.Time, generation uint64) bool {
 // declaration (`undeclared`, it announced nothing). A withdrawal at an
 // unknown generation (0, on either side) never counts, as in the Pylon
 // Operator: the removal then waits for the bound. Without the gauges (a
-// frontend from before them) it has left when it is a member of no Stargate
+// relay from before them) it has left when it is a member of no Stargate
 // replica and none counts it joining or unresponsive: a joining replica may
 // still be accepted, and an unresponsive one may rejoin when Stargate answers
 // again.
@@ -439,7 +438,7 @@ func (m ReplicaMembership) Left(generation uint64) bool {
 // ConfigMap. Past it, L2Routable is False with reason DeclarationNotApplied.
 const DeclarationNotAppliedGrace = 3 * time.Minute
 
-// Declared is the declaration the frontends' membership is judged against.
+// Declared is the declaration the relays' membership is judged against.
 // The zero value is a pool that is not declared (it withdraws).
 type Declared struct {
 	// Generation is the declared generation; 0 while the pool withdraws.
@@ -493,9 +492,9 @@ func (s Snapshot) dialingMessage() string {
 		}
 	}
 	if joining == 0 {
-		return "no frontend replica whose pool proxy runs reports a Stargate replica"
+		return "no relay replica reports a Stargate replica"
 	}
-	return fmt.Sprintf("the Stargate replicas the frontends track (%d) are all still joining: their poolHello is not answered", joining)
+	return fmt.Sprintf("the Stargate replicas the relays track (%d) are all still joining: their poolHello is not answered", joining)
 }
 
 // configurationRefusalCodes are the refusal codes by which Stargate says no
@@ -523,7 +522,7 @@ func (s Snapshot) refusedForConfiguration() bool {
 // deleted, whose replica has not applied the declaration of generation: its
 // withdrawal gauges show it withdrawn (deleted or refused) at a lower
 // generation, or started without a declaration (`undeclared`). None when
-// generation is 0 (no declared generation) or from a frontend without the
+// generation is 0 (no declared generation) or from a relay without the
 // withdrawal gauges.
 func (s Snapshot) notApplied(generation uint64) []string {
 	var names []string
@@ -563,8 +562,8 @@ func (s Snapshot) refusedAt(generation uint64) []string {
 }
 
 // RefusalMessage describes the not-member answers in every Pod's reading,
-// for L2Routable and L2Accepted: by refusal code where the frontend reports
-// one, the rest as without a code (a frontend from before the `refusal`
+// for L2Routable and L2Accepted: by refusal code where the relay reports
+// one, the rest as without a code (a relay from before the `refusal`
 // label). Empty when no Stargate replica counts a replica as not a member.
 func (s Snapshot) RefusalMessage() string {
 	var notMember, coded int64
@@ -633,8 +632,8 @@ func NotAccepted(generation int64) (routable, coverage metav1.Condition) {
 //   - ProxyNotRunning (False) when no Pod exposes L2 series: this
 //     operator's equivalent of the Pylon Operator's WaitingForUpstream, the
 //     reason the SDD reports a pod whose pool proxy has not started under.
-//     The frontend registers its L2 series as L2 starts, before it serves,
-//     so a frontend still starting is an unreadable scrape
+//     The relay registers its L2 series as it starts, before its HTTP port
+//     answers readiness, so a relay still starting is an unreadable scrape
 //     (MetricsUnavailable), and one that serves without them is not wired or
 //     lacks the pool proxy;
 //   - Pending (Unknown) while no replica reports a Stargate replica, or
@@ -671,7 +670,7 @@ func (s Snapshot) Conditions(generation int64, declared Declared, now time.Time)
 	// the list seed's refusal, which is no Stargate replica.
 	if s.count(func(p PodReading) bool { return p.Known() && p.Membership.Proxy && p.Membership.listsReplicas() }) == 0 && s.unknown() == 0 {
 		coverage.Status, coverage.Reason = metav1.ConditionUnknown, v1beta1.DGDL2ReasonPending
-		coverage.Message = "the frontends' Stargate replica lists are empty; coverage is judged once a replica is listed"
+		coverage.Message = "the relays' Stargate replica lists are empty; coverage is judged once a replica is listed"
 		return routable, coverage
 	}
 
@@ -679,13 +678,13 @@ func (s Snapshot) Conditions(generation int64, declared Declared, now time.Time)
 	for _, pod := range s.Pods {
 		if pod.Known() && pod.Membership.covers() {
 			coverage.Status, coverage.Reason = metav1.ConditionTrue, v1beta1.DGDL2ReasonAllStargates
-			coverage.Message = fmt.Sprintf("frontend replica %s is a member of all %d Stargate replicas", pod.Pod, pod.Membership.Member)
+			coverage.Message = fmt.Sprintf("relay replica %s is a member of all %d Stargate replicas", pod.Pod, pod.Membership.Member)
 			return routable, coverage
 		}
 	}
 	if s.unknown() > 0 {
 		coverage.Status, coverage.Reason = metav1.ConditionUnknown, v1beta1.DGDL2ReasonMetricsUnavailable
-		coverage.Message = "no known frontend replica is a member of every Stargate replica; " + s.unknownMessage()
+		coverage.Message = "no known relay replica is a member of every Stargate replica; " + s.unknownMessage()
 		return routable, coverage
 	}
 	best := ReplicaMembership{}
@@ -695,9 +694,9 @@ func (s Snapshot) Conditions(generation int64, declared Declared, now time.Time)
 		}
 	}
 	coverage.Status, coverage.Reason = metav1.ConditionFalse, v1beta1.DGDL2ReasonPartial
-	coverage.Message = fmt.Sprintf("no frontend replica is a member of every Stargate replica; best: %d of %d. "+
-		"The frontend's metrics count Stargate replicas without naming them, so the missing ones cannot be named here; "+
-		"the frontend's log names each replica's state, and Stargate's pool members name the replicas that count the pool",
+	coverage.Message = fmt.Sprintf("no relay replica is a member of every Stargate replica; best: %d of %d. "+
+		"The relay's metrics count Stargate replicas without naming them, so the missing ones cannot be named here; "+
+		"the relay's log names each replica's state, and Stargate's pool members name the replicas that count the pool",
 		best.Member, max(best.Tracked(), ptr.Deref(best.Listed, 0)))
 	return routable, coverage
 }
@@ -715,7 +714,7 @@ func (s Snapshot) routable(generation int64, declared Declared, now time.Time) m
 		joining += pod.Membership.Joining
 		unresponsive += pod.Membership.Unresponsive
 	}
-	notMember := fmt.Sprintf("no frontend replica is a member of a Stargate replica (joining: %d, unresponsive: %d)", joining, unresponsive)
+	notMember := fmt.Sprintf("no relay replica is a member of a Stargate replica (joining: %d, unresponsive: %d)", joining, unresponsive)
 	if refusals != "" {
 		notMember += "; " + refusals
 	}
@@ -727,18 +726,18 @@ func (s Snapshot) routable(generation int64, declared Declared, now time.Time) m
 	case declared.Generation == 0:
 		routable, _ = NotAccepted(generation)
 		if members > 0 {
-			routable.Message += fmt.Sprintf("; %d of %d running frontend replicas are still members of a Stargate replica", members, running)
+			routable.Message += fmt.Sprintf("; %d of %d running relay replicas are still members of a Stargate replica", members, running)
 		}
 	case len(refused) > 0:
 		// D-DEP-03 (SRD MDL-01): reported, never answered by raising the generation.
 		routable.Status, routable.Reason = metav1.ConditionFalse, v1beta1.DGDL2ReasonPoolWithdrawnByStargate
-		routable.Message = fmt.Sprintf("frontend replicas %s withdrew the pool because Stargate refused generation %d as withdrawn "+
+		routable.Message = fmt.Sprintf("relay replicas %s withdrew the pool because Stargate refused generation %d as withdrawn "+
 			"(it holds a withdrawal of this generation); no replica rejoins until a higher generation is declared, "+
 			"which the operator does when spec.l2 is removed and, once the withdrawal finished, restored",
 			strings.Join(refused, ", "), declared.Generation)
 	case members > 0:
 		routable.Status, routable.Reason = metav1.ConditionTrue, v1beta1.DGDL2ReasonMember
-		routable.Message = fmt.Sprintf("%d of %d running frontend replicas are members of at least one Stargate replica", members, running)
+		routable.Message = fmt.Sprintf("%d of %d running relay replicas are members of at least one Stargate replica", members, running)
 		if unknown := s.unknown(); unknown > 0 {
 			routable.Message += fmt.Sprintf("; the membership of %d is unknown", unknown)
 		}
@@ -746,12 +745,12 @@ func (s Snapshot) routable(generation int64, declared Declared, now time.Time) m
 			routable.Message += "; " + refusals
 		}
 		if len(pending) > 0 {
-			routable.Message += fmt.Sprintf("; frontend replicas %s have not applied the declaration at generation %d, written at %s",
+			routable.Message += fmt.Sprintf("; relay replicas %s have not applied the declaration at generation %d, written at %s",
 				strings.Join(pending, ", "), declared.Generation, written.UTC().Format(time.RFC3339))
 		}
 	case running == 0:
 		routable.Status, routable.Reason = metav1.ConditionFalse, v1beta1.DGDL2ReasonNoReplicas
-		routable.Message = "no running frontend replica"
+		routable.Message = "no running relay replica"
 	case s.unknown() > 0:
 		routable.Status, routable.Reason = metav1.ConditionUnknown, v1beta1.DGDL2ReasonMetricsUnavailable
 		routable.Message = s.unknownMessage()
@@ -759,25 +758,25 @@ func (s Snapshot) routable(generation int64, declared Declared, now time.Time) m
 		routable.Status, routable.Reason, routable.Message = metav1.ConditionFalse, v1beta1.DGDL2ReasonNotMember, notMember
 	case len(pending) > 0 && now.Before(written.Add(DeclarationNotAppliedGrace)):
 		routable.Status, routable.Reason = metav1.ConditionUnknown, v1beta1.DGDL2ReasonPending
-		routable.Message = fmt.Sprintf("frontend replicas %s have not applied the declaration at generation %d yet: they are withdrawn at an earlier generation "+
+		routable.Message = fmt.Sprintf("relay replicas %s have not applied the declaration at generation %d yet: they are withdrawn at an earlier generation "+
 			"or started without a declaration. L2Routable is False with reason %s if they have not by %s",
 			strings.Join(pending, ", "), declared.Generation, v1beta1.DGDL2ReasonDeclarationNotApplied, written.Add(DeclarationNotAppliedGrace).UTC().Format(time.RFC3339))
 	case len(pending) > 0:
 		routable.Status, routable.Reason = metav1.ConditionFalse, v1beta1.DGDL2ReasonDeclarationNotApplied
-		routable.Message = fmt.Sprintf("frontend replicas %s have not applied the declaration at generation %d, written at %s: they are withdrawn at an earlier generation "+
+		routable.Message = fmt.Sprintf("relay replicas %s have not applied the declaration at generation %d, written at %s: they are withdrawn at an earlier generation "+
 			"or started without a declaration, so the kubelet has not delivered pool.json to them. Check the Pods' volumes and events; restarting the Pods reads it again",
 			strings.Join(pending, ", "), declared.Generation, written.UTC().Format(time.RFC3339))
 	case s.count(func(p PodReading) bool { return p.Known() && p.Membership.Proxy }) == 0:
 		routable.Status, routable.Reason = metav1.ConditionFalse, v1beta1.DGDL2ReasonProxyNotRunning
-		routable.Message = "no running frontend replica exposes L2 metrics: the pool proxy is starting, or the frontend image lacks it"
+		routable.Message = "no running relay replica exposes L2 metrics: the relay is starting, or its image lacks `dynamo-l2-relay`"
 	case s.dialing() && now.Before(s.ListingFrom(written).Add(DeclarationNotAppliedGrace)):
 		routable.Status, routable.Reason = metav1.ConditionUnknown, v1beta1.DGDL2ReasonPending
-		routable.Message = fmt.Sprintf("%s; the pool proxy is starting or dialing. L2Routable is False with reason %s if no replica is a member by %s",
+		routable.Message = fmt.Sprintf("%s; the relay is starting or dialing. L2Routable is False with reason %s if no replica is a member by %s",
 			s.dialingMessage(), v1beta1.DGDL2ReasonNotMember, s.ListingFrom(written).Add(DeclarationNotAppliedGrace).UTC().Format(time.RFC3339))
 	case s.dialing():
 		routable.Status, routable.Reason = metav1.ConditionFalse, v1beta1.DGDL2ReasonNotMember
-		routable.Message = fmt.Sprintf("%s %s after %s (the later of the declaration and the earliest frontend start): "+
-			"check the L2 seed (DYN_L2_DISCOVERY_SEED or DYN_L2_SEED in the operator's l2 configuration) and that Stargate's ingress is reachable from the frontend Pods",
+		routable.Message = fmt.Sprintf("%s %s after %s (the later of the declaration and the earliest relay start): "+
+			"check the L2 seed (l2.discoverySeed or l2.seed in the operator's configuration) and that Stargate's ingress is reachable from the relay Pods",
 			s.dialingMessage(), DeclarationNotAppliedGrace, s.ListingFrom(written).UTC().Format(time.RFC3339))
 	default:
 		routable.Status, routable.Reason, routable.Message = metav1.ConditionFalse, v1beta1.DGDL2ReasonNotMember, notMember
@@ -793,7 +792,7 @@ func (s Snapshot) unknownMessage() string {
 			names = append(names, pod.Pod)
 		}
 	}
-	return fmt.Sprintf("the metrics of %d of %d running frontend replicas (%s) could not be read for several intervals, so their L2 membership is unknown; "+
-		"check that the operator can reach the frontend's HTTP port (for example a NetworkPolicy)",
+	return fmt.Sprintf("the metrics of %d of %d running relay replicas (%s) could not be read for several intervals, so their L2 membership is unknown; "+
+		"check that the operator can reach the relay's HTTP port 8080 (for example a NetworkPolicy)",
 		len(names), s.count(func(p PodReading) bool { return p.Running }), strings.Join(names, ", "))
 }
