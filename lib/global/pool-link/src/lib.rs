@@ -37,6 +37,7 @@ pub mod control;
 pub mod conversation_key;
 #[cfg(feature = "discovery")]
 pub mod discovery;
+pub mod feed;
 pub mod headers;
 pub mod names;
 pub mod refusal;

@@ -373,7 +373,7 @@ impl TunnelClientConfig {
     }
 }
 
-fn crypto_provider() -> Arc<CryptoProvider> {
+pub(crate) fn crypto_provider() -> Arc<CryptoProvider> {
     CryptoProvider::get_default()
         .cloned()
         .unwrap_or_else(|| Arc::new(rustls::crypto::ring::default_provider()))
@@ -390,6 +390,20 @@ fn crypto_provider() -> Arc<CryptoProvider> {
 pub fn build_quic_client_config(
     trust: &TlsTrust,
     transport: &QuicTransportSettings,
+) -> Result<quinn::ClientConfig, TunnelError> {
+    // D-API-04 (SRD SVC-04): raw QUIC offers no ALPN, as released Stargates expect.
+    build_quic_client_config_with_alpn(
+        trust,
+        transport,
+        TunnelTransportProtocol::RawQuic.alpn_protocols(),
+    )
+}
+
+/// [`build_quic_client_config`] offering `alpn` (the accounting feed offers its own, D-PXY-15).
+pub(crate) fn build_quic_client_config_with_alpn(
+    trust: &TlsTrust,
+    transport: &QuicTransportSettings,
+    alpn: Vec<Vec<u8>>,
 ) -> Result<quinn::ClientConfig, TunnelError> {
     let provider = crypto_provider();
     let builder = rustls::ClientConfig::builder_with_provider(provider.clone())
@@ -413,8 +427,7 @@ pub fn build_quic_client_config(
             .with_custom_certificate_verifier(Arc::new(SkipCertificateChecks { provider }))
             .with_no_client_auth(),
     };
-    // D-API-04 (SRD SVC-04): raw QUIC offers no ALPN, as released Stargates expect.
-    tls.alpn_protocols = TunnelTransportProtocol::RawQuic.alpn_protocols();
+    tls.alpn_protocols = alpn;
 
     let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls)
         .map_err(|error| TunnelError::Tls(error.to_string()))?;

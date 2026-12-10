@@ -205,6 +205,25 @@ fn non_empty<T>(values: Vec<T>) -> Option<Vec<T>> {
     (!values.is_empty()).then_some(values)
 }
 
+// D-PRL-03 (SRD PRL-03, PRL-06): a change is a change of value, not of observation time.
+/// Whether two model states report the same values: observation times aside (both group times
+/// and the engine's own `stats_observed_at_unix_ms`), which change with every sample and which
+/// heartbeats refresh anyway (D-SG-07). Stats with every field unknown equal no stats. The feed
+/// and the relay send an entry again only when this is false.
+pub fn same_values(a: &ModelState, b: &ModelState) -> bool {
+    let values = |state: &ModelState| {
+        let mut stats = state.stats.clone().unwrap_or_default();
+        stats.stats_observed_at_unix_ms = None;
+        (state.model.clone(), state.status, state.admission, stats)
+    };
+    values(a) == values(b)
+}
+
+/// [`same_values`] over two lists of model states, in order.
+pub fn same_model_values(a: &[ModelState], b: &[ModelState]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(a, b)| same_values(a, b))
+}
+
 impl PoolShare {
     /// An all-unknown share for `model`.
     pub fn unknown(model: impl Into<String>) -> Self {

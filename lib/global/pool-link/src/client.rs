@@ -170,6 +170,10 @@ pub use config::{
     FALLBACK_SERVER_NAME, MAX_CONCURRENT_HEAD_READS, MAX_CONCURRENT_TUNNEL_STREAMS,
     QuicTransportSettings, ReplicaTarget, TlsTrust, TunnelClientConfig, build_quic_client_config,
 };
+pub(crate) use config::{
+    build_quic_client_config_with_alpn, crypto_provider as config_crypto_provider,
+};
+pub(crate) use connect::dial;
 pub use connect::{TunnelClient, TunnelSession, ordered_dial_candidates};
 pub use error::{StreamError, TunnelError};
 pub use handler::{
@@ -177,7 +181,6 @@ pub use handler::{
     TunnelHandler, TunnelRequest, TunnelResponse,
 };
 pub use registry::{ConnectedGuard, ConnectedStargates, ConnectedStargatesWatch};
-#[cfg(feature = "discovery")]
 pub(crate) use replica::Backoff;
 pub use replica::{ReplicaEnd, ReplicaStatus, ReplicaTunnel};
 pub(crate) use replica::{jittered_delay, random_unit};
