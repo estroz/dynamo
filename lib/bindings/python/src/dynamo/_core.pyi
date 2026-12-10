@@ -2500,6 +2500,9 @@ class L2Args:
     replica list) and ``seed`` (one Stargate replica) are mutually exclusive.
     Settings passed here win over the ``DYN_L2_*`` variables. The four ``feed_*``
     settings (the accounting feed the pool relay reads) go together: all or none.
+    ``production_config_check`` refuses development-only settings at start (an
+    ``http`` discovery seed, ``tls_insecure``, no ``token_file``, a replica ID that
+    is not the pod UID) and names every violation.
     Requesting L2 from a wheel built without the ``l2`` Cargo feature raises
     ``ValueError`` in ``run_input``.
     """
@@ -2519,6 +2522,7 @@ class L2Args:
         feed_cert_path: Optional[str] = None,
         feed_key_path: Optional[str] = None,
         feed_relay_account: Optional[str] = None,
+        production_config_check: bool = False,
     ) -> None: ...
 
 def run_input(

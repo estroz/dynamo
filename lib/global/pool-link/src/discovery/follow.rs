@@ -200,19 +200,27 @@ impl DiscoveryConfig {
     }
 }
 
-/// `url` trimmed, when it is `http://` or `https://` with a host.
+// D-SEC-02 (SRD SEC-L2-02): the scheme decides TLS, so it is compared in one case everywhere.
+/// `url` trimmed, with its scheme in lower case, when it is `http://` or `https://` (any case)
+/// with a host. The connection uses TLS exactly when the returned URL starts with `https://`,
+/// so an `HTTPS://` seed is dialed with TLS, not refused at connect time.
 fn seed_url(url: &str) -> Result<String, DiscoveryError> {
     let url = url.trim();
     let parsed: http::Uri = url
         .parse()
         .map_err(|_| DiscoveryError::Config(format!("seed {url:?} is not a URL")))?;
-    let scheme_ok = matches!(parsed.scheme_str(), Some("http" | "https"));
-    if !scheme_ok || parsed.host().is_none_or(str::is_empty) {
+    let scheme = match parsed.scheme_str() {
+        Some(scheme) if scheme.eq_ignore_ascii_case("http") => "http",
+        Some(scheme) if scheme.eq_ignore_ascii_case("https") => "https",
+        _ => "",
+    };
+    if scheme.is_empty() || parsed.host().is_none_or(str::is_empty) {
         return Err(DiscoveryError::Config(format!(
             "seed {url:?} must be http:// or https:// with a host"
         )));
     }
-    Ok(url.to_owned())
+    // The URL starts with its scheme (ASCII), so the rest follows at the same offset.
+    Ok(format!("{scheme}{}", &url[scheme.len()..]))
 }
 
 /// Where the follower stands, published on [`Discovery::status_watch`].
@@ -900,6 +908,26 @@ mod tests {
         let long = "x".repeat(1_000);
         let failure = Failure::from_status(&tonic::Status::unavailable(long));
         assert!(failure.reason.len() < MAX_REASON_CHARS + 100);
+    }
+
+    // D-SEC-02 (SRD SEC-L2-02): the scheme is normalized, so `HTTPS://` gets TLS.
+    #[test]
+    fn seed_urls_have_a_lower_case_scheme() {
+        assert_eq!(
+            seed_url(" HTTPS://Stargate.l2.example:443/x ").unwrap(),
+            "https://Stargate.l2.example:443/x"
+        );
+        assert_eq!(
+            seed_url("Http://127.0.0.1:50051").unwrap(),
+            "http://127.0.0.1:50051"
+        );
+        assert_eq!(
+            seed_url("https://stargate.l2.example").unwrap(),
+            "https://stargate.l2.example"
+        );
+        for refused in ["grpc://stargate", "stargate:443", "https://", "ftp://host"] {
+            assert!(seed_url(refused).is_err(), "{refused}");
+        }
     }
 
     #[test]

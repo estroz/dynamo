@@ -760,13 +760,14 @@ pub(crate) struct L2Args {
     feed_cert_path: Option<PathBuf>,
     feed_key_path: Option<PathBuf>,
     feed_relay_account: Option<String>,
+    production_config_check: bool,
 }
 
 #[pymethods]
 impl L2Args {
     #[allow(clippy::too_many_arguments)]
     #[new]
-    #[pyo3(signature = (seed=None, pool_config=None, token_file=None, replica_id=None, tls_ca_path=None, tls_server_name=None, tls_insecure=false, discovery_seed=None, input_tps_capacity=None, feed_listen=None, feed_cert_path=None, feed_key_path=None, feed_relay_account=None))]
+    #[pyo3(signature = (seed=None, pool_config=None, token_file=None, replica_id=None, tls_ca_path=None, tls_server_name=None, tls_insecure=false, discovery_seed=None, input_tps_capacity=None, feed_listen=None, feed_cert_path=None, feed_key_path=None, feed_relay_account=None, production_config_check=false))]
     fn new(
         seed: Option<String>,
         pool_config: Option<PathBuf>,
@@ -781,6 +782,7 @@ impl L2Args {
         feed_cert_path: Option<PathBuf>,
         feed_key_path: Option<PathBuf>,
         feed_relay_account: Option<String>,
+        production_config_check: bool,
     ) -> Self {
         Self {
             seed,
@@ -796,6 +798,7 @@ impl L2Args {
             feed_cert_path,
             feed_key_path,
             feed_relay_account,
+            production_config_check,
         }
     }
 }
@@ -825,6 +828,7 @@ impl L2Args {
             feed_cert_path: self.feed_cert_path.clone(),
             feed_key_path: self.feed_key_path.clone(),
             feed_relay_account: self.feed_relay_account.clone(),
+            production_config_check: self.production_config_check.into(),
         }
         .normalized()
     }

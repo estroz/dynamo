@@ -177,6 +177,15 @@ pub mod labels {
     /// Label for where an L2 pool proxy's replica-list follower stands: `idle`, `connecting`,
     /// `live`, `unavailable`, `refused` or `stopped`.
     pub const L2_DISCOVERY_STATUS: &str = "status";
+
+    /// Label for why an L2 pool proxy refused a request Stargate sent it, as pool-link's
+    /// `RetryReason` wire value (`draining`, `upstream_overloaded`, `upstream_unavailable`,
+    /// `queue_deadline`, `upstream_model_unregistered`, ...); a fixed set of ten values.
+    pub const L2_RETRY_REASON: &str = "reason";
+
+    /// Label for the HTTP status of an L2 pool proxy's refusal (`404`, `429`, `503`, `504`,
+    /// `529`).
+    pub const L2_REFUSAL_STATUS: &str = "status";
 }
 
 /// Well-known component names used as values for the `dynamo_component` label.
@@ -288,6 +297,10 @@ pub mod frontend_service {
     /// L2 pool proxy: tunnels to Stargate replicas by `state` (gauge; registered only when the
     /// frontend is configured as an L2 pool proxy)
     pub const L2_TUNNELS: &str = "l2_tunnels";
+
+    /// L2 pool proxy: refusals sent to Stargate over the tunnels since start, by `reason` and
+    /// `status` (counter; registered only when the frontend is configured as an L2 pool proxy)
+    pub const L2_REFUSALS_TOTAL: &str = "l2_refusals_total";
 
     /// L2 pool proxy: where the replica-list follower stands, one series per `status`, 1 for the
     /// current one (gauge; registered only with an L2 discovery seed)
