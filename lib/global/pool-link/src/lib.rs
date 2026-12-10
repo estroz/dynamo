@@ -30,6 +30,10 @@
 //! ([`client::ControlStreamHook`]); a pool proxy's tunnel client has none (protocol version 4) and
 //! publishes its accounting through its feed port ([`feed::FeedServer`]).
 //!
+//! How the follow-on components use the relay core and the feed (the traits a relay binary
+//! implements, how a proxy publishes, the wire changes Stargate reads, configuration and metric
+//! names) is in `docs/relay.md`.
+//!
 //! Placement rule (SDD C-01, D-DEP-01): code is here only when a component in this repository must
 //! run the same logic as Stargate or Pylon and both copies must stay identical. Nothing in this
 //! crate starts a task or opens a connection unless a caller asks it to (D-PXY-13).

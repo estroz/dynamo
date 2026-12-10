@@ -144,9 +144,9 @@ pub struct ReadDeclaration {
 }
 
 // D-PRL-01 (SRD PRL-01, DSC-04, MDL-10), D-DEP-01 (SRD PRC-03): one bounded, strict reader for
-// both pool proxies, at startup and for their file watchers.
-/// Reads the declaration file at `path` for a proxy of `backend_kind` whose replica ID is
-/// `replica_id`: at most [`MAX_DECLARATION_FILE_BYTES`] (a file that grows past the cap is
+// both relay binaries and both pool proxies, at startup and for their file watchers.
+/// Reads the declaration file at `path` for a relay (or proxy) of `backend_kind` whose replica ID
+/// is `replica_id` (it announces the declaration under that ID): at most [`MAX_DECLARATION_FILE_BYTES`] (a file that grows past the cap is
 /// refused without being read whole), strictly UTF-8, parsed ([`PoolDeclaration::parse`]) and
 /// checked to fit one `poolHello` ([`PoolDeclaration::check_announcement_size`]). Errors name
 /// the file. Blocking: call it off the async runtime.
