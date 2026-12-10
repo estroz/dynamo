@@ -163,8 +163,8 @@ impl FeedTokenValidator for StaticTokenValidator {
 }
 
 /// The Kubernetes TokenReview exchange the proxy binaries make for [`FeedTokenValidator`]
-/// (`authentication.k8s.io/v1`), without a Kubernetes client: [`request`] is the body to POST to
-/// [`PATH`], [`identity`] reads the response.
+/// (`authentication.k8s.io/v1`), without a Kubernetes client: [`token_review::request`] is the
+/// body to POST to [`token_review::PATH`], [`token_review::identity`] reads the response.
 ///
 /// The proxy's service account needs RBAC `create` on `tokenreviews` (the
 /// `system:auth-delegator` ClusterRole grants it).

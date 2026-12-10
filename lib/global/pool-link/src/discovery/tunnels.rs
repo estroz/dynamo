@@ -28,7 +28,7 @@ use crate::discovery::follow::{DiscoveryStatus, ReplicaListWatch};
 use crate::discovery::list::{Replica, ReplicaKey, ReplicaList, ReplicaState};
 
 /// The name the replica-list seed has in the control hook's status
-/// ([`crate::control::RelayRole::status`]) while it refuses the pool's credential
+/// ([`crate::relay::Relay::status`]) while it refuses the relay's credential
 /// ([`TunnelSet::run`]). Not a Stargate ID (those have no space), so it never takes a listed
 /// replica's entry.
 pub const SEED_STATUS_KEY: &str = "replica-list seed";
@@ -182,8 +182,9 @@ struct Slot {
 /// with a [`crate::discovery::Discovery`] list.
 ///
 /// Every tunnel comes from one [`TunnelClient`], so all of them share its token provider, its
-/// control-stream hook (the relay role) and its `ConnectedStargates` registry: each control
-/// stream announces every Stargate replica the proxy is connected to (D-DSC-05).
+/// control-stream hook (the relay's; a pool proxy has none) and its `ConnectedStargates`
+/// registry: each control stream announces every Stargate replica the relay is connected to
+/// (D-DSC-05).
 ///
 /// Building it starts nothing (D-PXY-13); [`Self::run`] does the work. Cheap to clone; clones
 /// share the status.

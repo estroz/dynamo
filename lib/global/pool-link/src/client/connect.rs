@@ -111,10 +111,10 @@ impl<H: TunnelHandler> TunnelClient<H> {
         self
     }
 
-    // D-DSC-05 (SRD DSC-05, OBS-11): the registry the relay role announces.
+    // D-DSC-05 (SRD DSC-05, OBS-11): the registry the relay announces.
     /// Shares `registry` as this client's set of connected Stargate replicas: every connection it
     /// serves adds its Stargate ID for as long as it serves. Give the same registry to the relay
-    /// role (`crate::control::RelayRole`). Without this call the client keeps a registry of its
+    /// (`crate::relay::Relay`). Without this call the client keeps a registry of its
     /// own ([`Self::connected_stargates`]).
     pub fn with_connected_stargates(mut self, registry: ConnectedStargates) -> Self {
         self.connected = registry;
@@ -338,7 +338,7 @@ async fn dial_candidate(
 }
 
 // D-API-04 (SRD PXY-01, SVC-04): handshake v2. D-SEC-03 (SRD PSA-02, PSA-06): presents the
-// current token on every handshake; renewing it in band is the relay role's `tokenRefresh`.
+// current token on every handshake; renewing it in band is the relay's `tokenRefresh`.
 async fn handshake(
     connection: &Connection,
     config: &TunnelClientConfig,
@@ -460,7 +460,7 @@ pub struct TunnelSession {
     /// The incarnation this client presented.
     pub incarnation: u64,
     /// Expiry of the pool token presented in the handshake (its JWT `exp`); `None` without a
-    /// token or without a known expiry. The relay role schedules `tokenRefresh` from it
+    /// token or without a known expiry. The relay schedules `tokenRefresh` from it
     /// (D-SEC-03).
     pub token_expires_at: Option<SystemTime>,
 }

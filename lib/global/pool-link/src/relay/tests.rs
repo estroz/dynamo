@@ -1,67 +1,76 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! End-to-end tests of the relay role over a real tunnel: the tunnel client dials an in-process
+//! End-to-end tests of the relay over a real tunnel: the tunnel client dials an in-process
 //! Stargate (the client's test harness) whose control-stream acceptor follows the frame rules of
-//! nvcf `crates/stargate/src/tunnel/reverse/control.rs`:
+//! nvcf `crates/stargate/src/tunnel/reverse/control.rs`, extended for protocol version 4:
 //! - it acks every frame in order, with the highest revision applied on the stream;
 //! - `poolHello` must repeat the handshake's replica ID and incarnation, and carry the routing
 //!   key the handshake bound (when the test binds one), else it is refused with Stargate's
-//!   reasons; it is applied when the replica is not a member or its revision is newer;
-//! - `stateUpdate` is rejected with `not a member: send poolHello first` from a non-member,
-//!   applied when newer (or empty with the current revision), and only for announced models;
+//!   reasons; it is applied when the replica is not a member or its revision is newer, and its ack
+//!   carries `joined` when the replica was not a member (Stargate held no state for it);
+//! - `poolState` is rejected with `not a member: send poolHello first` from a non-member, applied
+//!   when newer (or a heartbeat with the current revision): the roster drops the proxy replicas
+//!   it does not list, a proxy entry with models replaces that replica's state whole and one
+//!   without advances its time, and model entries are kept only for announced models;
 //! - `withdraw` ends the membership;
 //! - after `goAway` it reads and answers nothing more and finishes its side of the stream;
 //! - it sends `drain` when a test says so (`Acceptor::drain`), between answers, never as one;
-//! - it ends its side of the stream when a test says so (`Acceptor::end_stream`), as Stargate
-//!   ending a control stream does.
+//! - it ends its side of the stream when a test says so (`Acceptor::end_stream`).
 //!
 //! It differs from the real acceptor, which the tests here do not cover:
 //! - it does not check the `publish` right or verify tokens: a test chooses the refusals
 //!   (`hello_refusals`, `token_refusals`, `reject_next`), and a `tokenRefresh` that is not
-//!   refused is applied without revalidating the identity, so revocation is not modelled;
-//! - it has no 2 s ack-write timeout, no frame queue of 2 (frames are read as they come), and a
-//!   stall (`stall`) holds frames unanswered instead of slowing `reapply`;
-//! - after `goAway` it keeps reading the stream, only to show the relay sends nothing, and does
-//!   not close the tunnel once idle: the client's drain closes it first;
+//!   refused is applied without revalidating the identity;
+//! - it does not join the relay's proxy entries with tunnels, nor keep the newest entry across
+//!   relay replicas (that is Stargate's; each acceptor is one relay replica's stream);
+//! - it has no 2 s ack-write timeout, no frame queue of 2, and a stall (`stall`) holds frames
+//!   unanswered;
+//! - after `goAway` it keeps reading the stream, only to show the relay sends nothing;
 //! - it has no hello timeout: a test that needs a tunnel closed for want of an accepted hello
-//!   closes it itself, once the relay has handled the refusal (the close discards an answer the
-//!   relay has not read yet, which a timeout as short as a test can wait would race).
+//!   closes it itself.
+//!
+//! The relay's inputs are a [`TestPool`]: one proxy replica ([`PROXY`]) in the roster whose
+//! reports the test sets through the relay's feed sink, and an in-memory pool-wide state with
+//! every set model ready. `relay_reads_a_proxy_feed_end_to_end` runs the real feed instead.
 //!
 //! The relay against the real acceptor is the cross-repository test of D-DSC-06, which belongs
 //! in nvcf, where both sides build.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
-use bytes::Bytes;
-use http::{HeaderMap, StatusCode};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::mpsc;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use super::*;
 use crate::auth::TokenProvider;
-use crate::client::tests::{
-    Echo, Peer, TestStargate, connect, open_request, read_response, serve, v2_ack, within,
-};
+use crate::client::tests::{Echo, Peer, TestStargate, connect, serve, v2_ack, within};
 use crate::client::{
-    BackoffConfig, ConnectedStargates, ConnectionEnd, DrainReport, HandlerError, ReplicaEnd,
-    ReplicaStatus, TunnelClient, TunnelHandler, TunnelRequest, TunnelResponse,
+    BackoffConfig, ConnectedStargates, ConnectionEnd, DrainReport, ReplicaEnd, ReplicaStatus,
+    TunnelClient, TunnelHandler,
 };
+use crate::control::{
+    PoolDeclaration, REFUSAL_NOT_AUTHORIZED, REFUSAL_OTHER, REFUSAL_POOL_WITHDRAWN, RelayError,
+};
+use crate::feed::{FeedSink, ProxyReport};
 use crate::names::{BackendKind, Feature};
-use crate::state::PoolShare;
 use crate::wire::control::{
-    Admission, ControlFrame, Drain, GoAway, ModelState, ModelStats, ModelStatus,
-    read_control_frame, write_control_frame,
+    Admission, ControlFrame, Drain, GoAway, ModelState, ModelStats, ModelStatus, PoolModelState,
+    PoolState, ProxyState, read_control_frame, write_control_frame,
 };
 use crate::wire::{HandshakeAck, HandshakeRequest};
 
 const MODEL_A: &str = "model-a";
 const MODEL_B: &str = "model-b";
 const STARGATE_ID: &str = "stargate-us-east-0";
+
+/// The one proxy replica of the [`TestPool`].
+pub(crate) const PROXY: &str = "proxy-uid-1";
 
 pub(crate) fn now_unix_ms() -> u64 {
     SystemTime::now()
@@ -70,46 +79,135 @@ pub(crate) fn now_unix_ms() -> u64 {
         .as_millis() as u64
 }
 
-fn share(model: &str, queue: u64, running: u64) -> PoolShare {
-    PoolShare {
+fn share(model: &str, queue: u64, running: u64) -> ModelState {
+    ModelState {
         model: model.to_owned(),
         status: Some(ModelStatus::Active),
         admission: Some(Admission::Open),
         state_observed_at_unix_ms: None,
-        stats: ModelStats {
+        stats: Some(ModelStats {
             queue_size: Some(queue),
             queued_input_size: Some(queue * 100),
             num_running_queries: Some(running),
             ..ModelStats::default()
-        },
+        }),
         stats_observed_at_unix_ms: None,
     }
 }
 
-/// A load source the test sets directly.
-#[derive(Default)]
-pub(crate) struct TestLoad {
-    shares: Mutex<BTreeMap<String, PoolShare>>,
+/// Timing for tests: the defaults, with a freshness window no test outlasts, so the one proxy's
+/// report never goes stale unless a test says so.
+pub(crate) fn test_timing() -> RelayTiming {
+    RelayTiming {
+        source_freshness: Duration::from_secs(3_600),
+        ..RelayTiming::default()
+    }
 }
 
-impl TestLoad {
+/// The relay's inputs, set by the test: one proxy replica ([`PROXY`]) in the roster, reporting
+/// through the relay's feed sink as its feed would, and the pool-wide state, with every model
+/// the test sets ready. The proxy's sample time stays the same until [`Self::touch`], so only
+/// value changes are published unless a test advances it.
+pub(crate) struct TestPool {
+    sink: Arc<dyn FeedSink>,
+    source: Arc<InMemoryPoolState>,
+    shares: Mutex<BTreeMap<String, ModelState>>,
+    observed: AtomicU64,
+    sequence: AtomicU64,
+}
+
+impl TestPool {
+    /// The inputs of a relay, before it is built: the source to build it with.
+    pub(crate) fn source() -> Arc<InMemoryPoolState> {
+        Arc::new(InMemoryPoolState::new())
+    }
+
+    /// Attaches to `relay`'s feed sink (the roster: [`PROXY`]) and the `source` it was built with.
+    pub(crate) fn attach(relay: &Relay, source: Arc<InMemoryPoolState>) -> Arc<Self> {
+        let sink = relay.feed_sink();
+        sink.roster(Some(BTreeSet::from([PROXY.to_owned()])));
+        Arc::new(Self {
+            sink,
+            source,
+            shares: Mutex::new(BTreeMap::new()),
+            observed: AtomicU64::new(now_unix_ms()),
+            sequence: AtomicU64::new(0),
+        })
+    }
+
+    /// Sets `model`'s accounting at the proxy (and marks it ready in the pool-wide state), and
+    /// reports the proxy's whole accounting.
     pub(crate) fn set(&self, model: &str, queue: u64, running: u64) {
         self.shares
             .lock()
             .unwrap()
             .insert(model.to_owned(), share(model, queue, running));
+        self.source.update_model(model, |snapshot| {
+            snapshot.readiness.get_or_insert(ModelReadiness::Ready);
+        });
+        self.report();
     }
 
-    /// Sets the status of `model`'s share (it must have one).
-    fn set_status(&self, model: &str, status: ModelStatus) {
+    /// Sets the status of `model` (it must have been set): at the proxy, and as the pool-wide
+    /// readiness (`Inactive` is not ready).
+    pub(crate) fn set_status(&self, model: &str, status: ModelStatus) {
         self.shares.lock().unwrap().get_mut(model).unwrap().status = Some(status);
+        self.source.update_model(model, |snapshot| {
+            snapshot.readiness = Some(match status {
+                ModelStatus::Inactive => ModelReadiness::NotReady,
+                ModelStatus::Active | ModelStatus::Draining => ModelReadiness::Ready,
+            });
+        });
+        self.report();
+    }
+
+    /// Reports the proxy's whole accounting again (unchanged values change nothing).
+    pub(crate) fn report(&self) {
+        let models = self.shares.lock().unwrap().values().cloned().collect();
+        self.send(Some(models));
+    }
+
+    /// A time-only report a second later than the last one: the proxy reported again, same
+    /// values.
+    pub(crate) fn touch(&self) {
+        self.observed.fetch_add(1_000, Ordering::Relaxed);
+        self.send(None);
+    }
+
+    fn send(&self, models: Option<Vec<ModelState>>) {
+        self.sink.report(
+            PROXY,
+            ProxyReport {
+                incarnation: Some(7),
+                sequence: self.sequence.fetch_add(1, Ordering::Relaxed) + 1,
+                observed_at_unix_ms: Some(self.observed.load(Ordering::Relaxed)),
+                received_at: Instant::now(),
+                models,
+            },
+        );
+    }
+
+    /// The sink, for tests that change the roster.
+    pub(crate) fn sink(&self) -> &Arc<dyn FeedSink> {
+        &self.sink
     }
 }
 
-impl LoadSource for TestLoad {
-    fn shares(&self) -> Vec<PoolShare> {
-        self.shares.lock().unwrap().values().cloned().collect()
-    }
+/// A relay of `declaration` with its [`TestPool`] (models A and B set), connected to `registry`.
+pub(crate) fn test_relay(
+    declaration: PoolDeclaration,
+    registry: ConnectedStargates,
+    configure: impl FnOnce(RelayBuilder) -> RelayBuilder,
+) -> (Relay, Arc<TestPool>) {
+    let source = TestPool::source();
+    let relay =
+        configure(Relay::builder(declaration, source.clone(), registry).timing(test_timing()))
+            .build()
+            .unwrap();
+    let pool = TestPool::attach(&relay, source);
+    pool.set(MODEL_A, 3, 2);
+    pool.set(MODEL_B, 0, 1);
+    (relay, pool)
 }
 
 /// A wall clock shifted by a fixed offset from the real one.
@@ -121,13 +219,20 @@ impl WallClock for ShiftedClock {
     }
 }
 
-/// What the in-process Stargate knows about this replica on this stream.
+/// What the in-process Stargate knows about this relay replica on this stream.
 #[derive(Debug, Default)]
-struct AcceptorState {
+pub(crate) struct AcceptorState {
     member: bool,
     revision: u64,
     announced: BTreeSet<String>,
-    shares: BTreeMap<String, ModelState>,
+    /// Pool-level state per announced model.
+    shares: BTreeMap<String, PoolModelState>,
+    /// The relay's roster, once it sent one.
+    roster: Option<Vec<String>>,
+    /// Each proxy replica's whole state, by replica ID, with its time.
+    proxies: BTreeMap<String, ProxyState>,
+    /// Hello acks that carried `joined`.
+    joined: u64,
     /// The routing key the handshake bound for the pool; a hello with another one is refused.
     routing_key: Option<String>,
     /// Frames acked without being applied (stale revisions).
@@ -192,8 +297,28 @@ pub(crate) struct Acceptor {
 
 impl AcceptorState {
     // The frame rules of nvcf `tunnel/reverse/control.rs` (`on_hello`, `on_state_update`,
-    // `on_withdraw`, `on_token_refresh`).
-    fn apply(&mut self, frame: &ControlFrame, handshake: &HandshakeRequest) -> Option<String> {
+    // `on_withdraw`, `on_token_refresh`), with `poolState` and `joined` (protocol version 4).
+    /// Applies `frame`; returns the rejection, and whether a hello admitted a member Stargate
+    /// held no state for (`joined`).
+    fn apply(
+        &mut self,
+        frame: &ControlFrame,
+        handshake: &HandshakeRequest,
+    ) -> (Option<String>, bool) {
+        let joined = matches!(frame, ControlFrame::PoolHello(_)) && !self.member;
+        let rejected = self.apply_frame(frame, handshake);
+        let joined = joined && rejected.is_none() && self.member;
+        if joined {
+            self.joined += 1;
+        }
+        (rejected, joined)
+    }
+
+    fn apply_frame(
+        &mut self,
+        frame: &ControlFrame,
+        handshake: &HandshakeRequest,
+    ) -> Option<String> {
         if let Some(reason) = self.reject_next.take() {
             return Some(reason);
         }
@@ -226,26 +351,53 @@ impl AcceptorState {
                 self.shares.retain(|model, _| announced.contains(model));
                 None
             }
-            ControlFrame::StateUpdate(update) => {
+            ControlFrame::PoolState(state) => {
                 if !self.member {
                     return Some("not a member: send poolHello first".to_owned());
                 }
-                let heartbeat = update.models.is_empty() && update.revision == self.revision;
-                if update.revision <= self.revision && !heartbeat {
+                let heartbeat = state.is_heartbeat() && state.revision == self.revision;
+                if state.revision <= self.revision && !heartbeat {
                     self.stale += 1;
                     return None;
                 }
-                for state in &update.models {
-                    if self.announced.contains(&state.model) {
-                        self.shares.insert(state.model.clone(), state.clone());
+                if let Some(roster) = &state.roster {
+                    self.roster = Some(roster.clone());
+                    self.proxies
+                        .retain(|replica_id, _| roster.contains(replica_id));
+                }
+                for proxy in &state.proxies {
+                    match &proxy.models {
+                        Some(models) => {
+                            let mut kept = proxy.clone();
+                            kept.models = Some(
+                                models
+                                    .iter()
+                                    .filter(|model| self.announced.contains(&model.model))
+                                    .cloned()
+                                    .collect(),
+                            );
+                            self.proxies.insert(proxy.replica_id.clone(), kept);
+                        }
+                        None => {
+                            if let Some(kept) = self.proxies.get_mut(&proxy.replica_id) {
+                                kept.observed_at_unix_ms = proxy.observed_at_unix_ms;
+                            }
+                        }
                     }
                 }
-                self.revision = self.revision.max(update.revision);
+                for model in &state.models {
+                    if self.announced.contains(&model.model) {
+                        self.shares.insert(model.model.clone(), model.clone());
+                    }
+                }
+                self.revision = self.revision.max(state.revision);
                 None
             }
             ControlFrame::Withdraw(_) => {
                 self.member = false;
                 self.shares.clear();
+                self.proxies.clear();
+                self.roster = None;
                 None
             }
             ControlFrame::TokenRefresh(_) => {
@@ -258,13 +410,15 @@ impl AcceptorState {
             ControlFrame::Ack(_) | ControlFrame::GoAway(_) | ControlFrame::Drain(_) => {
                 Some("ack, goAway and drain are sent by Stargate only".to_owned())
             }
-            ControlFrame::PoolState(_) => Some("poolState is a relay's frame".to_owned()),
+            ControlFrame::StateUpdate(_) => {
+                Some("stateUpdate is a protocol version 2 and 3 frame".to_owned())
+            }
         }
     }
 }
 
 impl Acceptor {
-    /// Accepts the control stream the relay role opens on `peer`'s connection and answers it.
+    /// Accepts the control stream the relay opens on `peer`'s connection and answers it.
     pub(crate) async fn accept(peer: Peer, handshake: HandshakeRequest) -> Self {
         Self::accept_with(peer, handshake, Rules::default()).await
     }
@@ -349,16 +503,16 @@ impl Acceptor {
                         if let Some(until) = stalled {
                             tokio::time::sleep_until(until).await;
                         }
-                        let (rejected, revision) = {
+                        let (rejected, joined, revision) = {
                             let mut state = shared.lock().unwrap();
-                            let rejected = state.apply(&frame, &identity);
+                            let (rejected, joined) = state.apply(&frame, &identity);
                             state.answered += 1;
-                            (rejected, state.revision)
+                            (rejected, joined, state.revision)
                         };
                         let ack = ControlFrame::Ack(crate::wire::control::Ack {
                             accepted_revision: revision,
                             rejected_reason: rejected.clone(),
-                            joined: false,
+                            joined,
                         });
                         if write_control_frame(&mut send, &ack).await.is_err() {
                             return;
@@ -404,15 +558,18 @@ impl Acceptor {
         frames
     }
 
-    fn state(&self) -> MutexGuard<'_, AcceptorState> {
+    pub(crate) fn state(&self) -> MutexGuard<'_, AcceptorState> {
         self.state.lock().unwrap()
     }
 
-    /// As when another replica withdrew the pool: this replica is no longer a member.
+    /// As when another relay replica withdrew the pool, or Stargate dropped this relay replica:
+    /// it is no longer a member, and Stargate holds no state for it.
     fn lose_membership(&self) {
         let mut state = self.state();
         state.member = false;
         state.shares.clear();
+        state.proxies.clear();
+        state.roster = None;
     }
 
     /// Holds every frame from now unanswered for `period`; returns the frames read so far.
@@ -448,13 +605,14 @@ fn hello(received: &Received) -> &crate::wire::control::PoolHello {
     }
 }
 
-fn update(received: &Received) -> &crate::wire::control::StateUpdate {
+fn update(received: &Received) -> &PoolState {
     match &received.frame {
-        ControlFrame::StateUpdate(update) => update,
-        other => panic!("expected stateUpdate, got {other:?}"),
+        ControlFrame::PoolState(state) => state,
+        other => panic!("expected poolState, got {other:?}"),
     }
 }
 
+/// The models whose pool-level state the frame carries.
 fn models(received: &Received) -> Vec<&str> {
     update(received)
         .models
@@ -463,10 +621,29 @@ fn models(received: &Received) -> Vec<&str> {
         .collect()
 }
 
+/// The pool total of the frame's entry for `model`.
+fn total(received: &Received, model: &str) -> ModelStats {
+    update(received)
+        .models
+        .iter()
+        .find(|state| state.model == model)
+        .and_then(|state| state.total.clone())
+        .unwrap_or_else(|| panic!("no total of {model} in {received:?}"))
+}
+
+/// The whole entry of [`PROXY`] in the frame, if it carries one.
+fn proxy_models(received: &Received) -> Option<&Vec<ModelState>> {
+    update(received)
+        .proxies
+        .iter()
+        .find(|proxy| proxy.replica_id == PROXY)
+        .and_then(|proxy| proxy.models.as_ref())
+}
+
 fn revision(received: &Received) -> u64 {
     match &received.frame {
         ControlFrame::PoolHello(hello) => hello.revision,
-        ControlFrame::StateUpdate(update) => update.revision,
+        ControlFrame::PoolState(state) => state.revision,
         other => panic!("frame without a revision: {other:?}"),
     }
 }
@@ -479,36 +656,11 @@ pub(crate) fn declaration() -> PoolDeclaration {
     declaration
 }
 
-/// Serves requests with 200; `/hold` waits until `release` is set.
-#[derive(Clone)]
-struct Held {
-    started: mpsc::UnboundedSender<()>,
-    release: watch::Receiver<bool>,
-}
-
-impl TunnelHandler for Held {
-    async fn handle(
-        &self,
-        request: TunnelRequest,
-        response: &mut TunnelResponse,
-    ) -> Result<(), HandlerError> {
-        let hold = request.head.path_and_query == "/hold";
-        request.body.collect(1024).await?;
-        response.send_head(StatusCode::OK, HeaderMap::new()).await?;
-        if hold {
-            self.started.send(()).unwrap();
-            self.release.clone().wait_for(|released| *released).await?;
-        }
-        response.send_body(Bytes::from_static(b"done")).await?;
-        Ok(())
-    }
-}
-
-/// A relay role, the tunnel client it hooks into, and one in-process Stargate.
+/// A relay, the tunnel client it hooks into, and one in-process Stargate.
 struct Harness<H> {
     stargate: TestStargate,
-    role: RelayRole,
-    load: Arc<TestLoad>,
+    role: Relay,
+    load: Arc<TestPool>,
     registry: ConnectedStargates,
     client: TunnelClient<H>,
 }
@@ -516,20 +668,11 @@ struct Harness<H> {
 fn harness_with<H: TunnelHandler>(
     handler: H,
     declaration: PoolDeclaration,
-    configure: impl FnOnce(RelayRoleBuilder) -> RelayRoleBuilder,
+    configure: impl FnOnce(RelayBuilder) -> RelayBuilder,
 ) -> Harness<H> {
     let stargate = TestStargate::start();
-    let load = Arc::new(TestLoad::default());
-    load.set(MODEL_A, 3, 2);
-    load.set(MODEL_B, 0, 1);
     let registry = ConnectedStargates::new();
-    let role = configure(RelayRole::builder(
-        declaration,
-        load.clone(),
-        registry.clone(),
-    ))
-    .build()
-    .unwrap();
+    let (role, load) = test_relay(declaration, registry.clone(), configure);
     let client = TunnelClient::new(stargate.config(), handler)
         .unwrap()
         .with_connected_stargates(registry.clone())
@@ -587,8 +730,8 @@ pub(crate) fn member_of(stargate_id: &str, state: MemberState) -> BTreeMap<Strin
     BTreeMap::from([(stargate_id.to_owned(), state)])
 }
 
-/// The next `stateUpdate` with models. Empty updates before it (heartbeats sent before the event
-/// the test is waiting for) are skipped; any other frame fails the test.
+/// The next `poolState` with model entries. Others before it (heartbeats, proxy entries alone)
+/// are skipped; any other frame fails the test.
 async fn next_with_models(acceptor: &mut Acceptor) -> Received {
     loop {
         let received = acceptor.frame().await;
@@ -612,9 +755,10 @@ async fn opening(acceptor: &mut Acceptor) -> (Received, Received) {
 }
 
 // D-PRL-01 (SRD PRL-01, DSC-04, MDL-10), D-PRL-03 (SRD PRL-03), D-DSC-05 (SRD DSC-05, OBS-11),
-// D-API-05 (SRD PRL-01, PRL-03): poolHello with the declaration, the handshake's identity and the
-// connected Stargate, then every declared model's state; models the pool does not declare are
-// not sent.
+// D-API-05 (SRD PRL-01, PRL-03), D-PRL-09 (SRD PRL-03, PRL-04): poolHello with the declaration,
+// the relay replica's identity and the connected Stargate, then the full pool state: the roster,
+// the proxy replica's whole entry and every declared model's pool-level state with its total;
+// models the pool does not declare are not sent.
 #[tokio::test]
 async fn hello_then_full_state() {
     let harness = harness();
@@ -646,9 +790,10 @@ async fn hello_then_full_state() {
     assert!(update.revision > hello.revision);
     let observed = update.observed_at_unix_ms.unwrap();
     assert!(now_unix_ms().abs_diff(observed) < 5_000);
+    assert_eq!(update.roster.as_deref(), Some(&[PROXY.to_owned()][..]));
     let a = &update.models[0];
     assert_eq!(a.status, Some(ModelStatus::Active));
-    let stats = a.stats.as_ref().unwrap();
+    let stats = a.total.as_ref().unwrap();
     assert_eq!(
         (
             stats.queue_size,
@@ -657,6 +802,16 @@ async fn hello_then_full_state() {
         ),
         (Some(3), Some(300), Some(2))
     );
+    // D-PRL-04 (SRD PRL-04): the proxy replica's whole state, declared models only.
+    assert_eq!(update.proxies.len(), 1);
+    assert_eq!(update.proxies[0].replica_id, PROXY);
+    assert_eq!(update.proxies[0].incarnation, Some(7));
+    let proxy = proxy_models(&second).unwrap();
+    assert_eq!(
+        proxy.iter().map(|m| m.model.as_str()).collect::<Vec<_>>(),
+        [MODEL_A, MODEL_B]
+    );
+    assert_eq!(proxy[0].admission, Some(Admission::Open));
     {
         let state = acceptor.state();
         assert!(state.member);
@@ -664,17 +819,30 @@ async fn hello_then_full_state() {
             state.shares.keys().map(String::as_str).collect::<Vec<_>>(),
             [MODEL_A, MODEL_B]
         );
+        assert_eq!(state.proxies.len(), 1);
+        assert_eq!(state.joined, 1, "the first hello admits a new member");
     }
-    let stats = harness.role.stats();
-    assert_eq!(
-        (stats.sessions, stats.hellos, stats.state_updates),
-        (1, 1, 1)
-    );
     let role = harness.role.clone();
     wait_until("the hello's ack", move || {
         role.status() == member_of(STARGATE_ID, MemberState::Member)
     })
     .await;
+    let stats = harness.role.stats();
+    assert_eq!(
+        (
+            stats.sessions,
+            stats.hellos,
+            stats.pool_states,
+            stats.full_states
+        ),
+        (1, 1, 1, 1)
+    );
+    // D-PRL-03 (SRD PRL-03), Q-12: the full state followed the hello, so `joined` asks for none.
+    assert_eq!(stats.joined, 1);
+    assert!(
+        harness.role.has_joined(),
+        "ready: a member of one Stargate replica"
+    );
 
     // D-PXY-05 (SRD PXY-08): a stream that ends gracefully leaves no entry.
     let mut status = harness.role.status_watch();
@@ -702,7 +870,7 @@ async fn heartbeats_follow_the_ack_cadence() {
     );
     let mut previous = observed(&state);
     for received in &heartbeats {
-        assert!(update(received).models.is_empty(), "nothing changed");
+        assert!(update(received).is_heartbeat(), "nothing changed");
         assert_eq!(received.rejected, None);
         // A timer never fires early: consecutive updates are a heartbeat apart (1 ms of slack
         // for the millisecond truncation).
@@ -713,6 +881,10 @@ async fn heartbeats_follow_the_ack_cadence() {
     harness.load.set(MODEL_B, 7, 1);
     let changed = next_with_models(&mut acceptor).await;
     assert_eq!(models(&changed), [MODEL_B], "only the changed model");
+    assert!(
+        proxy_models(&changed).is_some(),
+        "and the proxy replica's whole entry"
+    );
     assert_eq!(acceptor.state().stale, 0);
     assert!(harness.role.stats().heartbeats >= 4);
 
@@ -727,7 +899,7 @@ async fn changes_are_coalesced() {
     let harness = harness_with(Echo, declaration(), |builder| {
         builder.timing(RelayTiming {
             coalesce: Duration::from_millis(300),
-            ..RelayTiming::default()
+            ..test_timing()
         })
     });
     let (mut acceptor, shutdown, serving) = open(&harness, ack_with_heartbeat(60_000)).await;
@@ -736,7 +908,6 @@ async fn changes_are_coalesced() {
 
     let changed_ms = now_unix_ms();
     harness.load.set(MODEL_A, 1, 1);
-    harness.role.load_changed();
     let first = acceptor.frame().await;
     assert_eq!(models(&first), [MODEL_A]);
     assert!(
@@ -746,7 +917,6 @@ async fn changes_are_coalesced() {
 
     for queue in 2..=21 {
         harness.load.set(MODEL_A, queue, 1);
-        harness.role.load_changed();
     }
     let burst = acceptor.collect_for(Duration::from_millis(1_500)).await;
     assert_eq!(burst.len(), 1, "one update for the whole burst: {burst:?}");
@@ -754,10 +924,10 @@ async fn changes_are_coalesced() {
         observed(&burst[0]) - observed(&first) >= 299,
         "the burst waited for the window"
     );
-    let stats = update(&burst[0]).models[0].stats.clone().unwrap();
+    let stats = update(&burst[0]).models[0].total.clone().unwrap();
     assert_eq!(stats.queue_size, Some(21), "the latest value");
 
-    harness.role.load_changed();
+    harness.load.report();
     assert!(
         acceptor
             .collect_for(Duration::from_millis(600))
@@ -835,8 +1005,8 @@ async fn not_a_member_announces_again_with_the_full_state() {
         let received = acceptor.frame().await;
         match &received.frame {
             ControlFrame::PoolHello(_) => break received,
-            ControlFrame::StateUpdate(_) if rejected == 0 && received.rejected.is_none() => {}
-            ControlFrame::StateUpdate(_) => {
+            ControlFrame::PoolState(_) if rejected == 0 && received.rejected.is_none() => {}
+            ControlFrame::PoolState(_) => {
                 assert_eq!(
                     received.rejected.as_deref(),
                     Some("not a member: send poolHello first")
@@ -862,7 +1032,7 @@ async fn not_a_member_announces_again_with_the_full_state() {
     let after = acceptor.collect_for(Duration::from_millis(300)).await;
     assert!(
         after.iter().all(
-            |received| matches!(received.frame, ControlFrame::StateUpdate(_))
+            |received| matches!(received.frame, ControlFrame::PoolState(_))
                 && received.rejected.is_none()
         ),
         "one re-announcement: {after:?}"
@@ -882,7 +1052,7 @@ async fn not_a_member_announces_again_with_the_full_state() {
     );
     let next = acceptor.frame().await;
     assert!(
-        matches!(next.frame, ControlFrame::StateUpdate(_)),
+        matches!(next.frame, ControlFrame::PoolState(_)),
         "no re-announcement for other rejections: {next:?}"
     );
     let role = harness.role.clone();
@@ -930,7 +1100,6 @@ async fn a_refused_declaration_change_keeps_the_accepted_announcement() {
     .await;
     // The state of the refused model may have gone out with the hello; Stargate ignores it.
     harness.load.set(MODEL_A, 9, 9);
-    harness.role.load_changed();
     let published = loop {
         let received = next_with_models(&mut acceptor).await;
         if models(&received) != ["model-c"] {
@@ -950,7 +1119,6 @@ async fn a_refused_declaration_change_keeps_the_accepted_announcement() {
 
     acceptor.lose_membership();
     harness.load.set(MODEL_A, 10, 10);
-    harness.role.load_changed();
     let rejected = acceptor.frame().await;
     assert_eq!(
         rejected.rejected.as_deref(),
@@ -1024,7 +1192,7 @@ async fn token_refresh_is_sent_when_the_presented_token_is_due() {
             .clock(Arc::new(ShiftedClock(shift)))
             .timing(RelayTiming {
                 token_retry: Duration::from_millis(200),
-                ..RelayTiming::default()
+                ..test_timing()
             })
     });
     let mut config = harness.stargate.config();
@@ -1091,7 +1259,7 @@ fn token_harness(
             .clock(Arc::new(ShiftedClock(shift)))
             .timing(RelayTiming {
                 token_retry: Duration::from_millis(200),
-                ..RelayTiming::default()
+                ..test_timing()
             })
     });
     let mut config = harness.stargate.config();
@@ -1223,18 +1391,15 @@ async fn a_stalled_stargate_gets_a_bounded_window_then_the_latest_state() {
     let churning = CancellationToken::new();
     let churn = tokio::spawn({
         let load = harness.load.clone();
-        let role = harness.role.clone();
         let churning = churning.clone();
         async move {
             let mut queue = 0;
             while !churning.is_cancelled() {
                 queue += 1;
                 load.set(MODEL_A, queue, 1);
-                role.load_changed();
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
             load.set(MODEL_A, 999_999, 1);
-            role.load_changed();
             queue
         }
     });
@@ -1265,7 +1430,7 @@ async fn a_stalled_stargate_gets_a_bounded_window_then_the_latest_state() {
             break received;
         }
     };
-    let stats = update(&latest).models[0].stats.clone().unwrap();
+    let stats = update(&latest).models[0].total.clone().unwrap();
     assert_eq!(models(&latest), [MODEL_A]);
     assert_eq!(stats.queue_size, Some(999_999), "the latest value");
     let after = acceptor.collect_for(Duration::from_millis(1_500)).await;
@@ -1276,7 +1441,7 @@ async fn a_stalled_stargate_gets_a_bounded_window_then_the_latest_state() {
         "one update for all the changes: {after:?}"
     );
     assert!(acceptor.state().max_unanswered <= MAX_UNANSWERED_FRAMES);
-    let shares = acceptor.state().shares[MODEL_A].stats.clone().unwrap();
+    let shares = acceptor.state().shares[MODEL_A].total.clone().unwrap();
     assert_eq!(shares.queue_size, Some(999_999));
     assert!(!serving.is_finished(), "the same tunnel");
     let stats = harness.role.stats();
@@ -1299,7 +1464,7 @@ async fn a_stargate_that_stops_answering_is_left() {
     let harness = harness_with(Echo, declaration(), |builder| {
         builder.timing(RelayTiming {
             unresponsive_after: Duration::from_millis(500),
-            ..RelayTiming::default()
+            ..test_timing()
         })
     });
     let (mut acceptor, _shutdown, serving) = open(&harness, ack_with_heartbeat(100)).await;
@@ -1337,7 +1502,7 @@ async fn a_transient_hello_refusal_is_retried_on_the_stream() {
         builder.timing(RelayTiming {
             hello_retry_initial: Duration::from_millis(200),
             hello_retry_max: Duration::from_secs(2),
-            ..RelayTiming::default()
+            ..test_timing()
         })
     });
     let (connection, peer, handshake) =
@@ -1352,7 +1517,7 @@ async fn a_transient_hello_refusal_is_retried_on_the_stream() {
         let received = acceptor.frame().await;
         match &received.frame {
             ControlFrame::PoolHello(_) => hellos.push(received),
-            ControlFrame::StateUpdate(_) => assert!(
+            ControlFrame::PoolState(_) => assert!(
                 hellos.len() == 3
                     || received
                         .rejected
@@ -1442,14 +1607,13 @@ async fn a_permanent_hello_refusal_stops_announcing_and_keeps_the_tunnel() {
     }
     // Updates and heartbeats sent while the hello was on its way may still come, refused; the
     // relay's counters show that nothing is sent once the refusal is known.
-    let sent = |stats: RelayStats| (stats.hellos, stats.state_updates, stats.heartbeats);
+    let sent = |stats: RelayStats| (stats.hellos, stats.pool_states, stats.heartbeats);
     let known = sent(harness.role.stats());
     harness.load.set(MODEL_A, 5, 5);
-    harness.role.load_changed();
     let late = acceptor.collect_for(Duration::from_millis(1_000)).await;
     assert!(
         late.iter().all(|received| {
-            matches!(received.frame, ControlFrame::StateUpdate(_))
+            matches!(received.frame, ControlFrame::PoolState(_))
                 && received.rejected.as_deref() == Some("not a member: send poolHello first")
         }),
         "only state sent before the refusal: {late:?}"
@@ -1647,13 +1811,13 @@ async fn go_away_drains_the_tunnel() {
     .await;
 }
 
-/// The state of `model` in the next `stateUpdate` that reports it, skipping every other frame
-/// (a hello after a change of the connected Stargate replicas, heartbeats, updates of other
+/// The pool-level state of `model` in the next `poolState` that reports it, skipping every other
+/// frame (a hello after a change of the connected Stargate replicas, heartbeats, entries of other
 /// models).
-async fn next_report_of(acceptor: &mut Acceptor, model: &str) -> ModelState {
+async fn next_report_of(acceptor: &mut Acceptor, model: &str) -> PoolModelState {
     loop {
         let received = acceptor.frame().await;
-        if let ControlFrame::StateUpdate(update) = &received.frame
+        if let ControlFrame::PoolState(update) = &received.frame
             && let Some(state) = update.models.iter().find(|state| state.model == model)
         {
             return state.clone();
@@ -1661,10 +1825,11 @@ async fn next_report_of(acceptor: &mut Acceptor, model: &str) -> ModelState {
     }
 }
 
-// D-SG-23 (SRD MDL-07, DSC-11, UC-3), D-PXY-06 (SRD PXY-09, MDL-09): a drain from Stargate is
-// reported as `draining` for every active model, to that Stargate, until a drain that is not in
-// force ends it; an inactive model stays inactive and admission is unchanged. The pool drain
-// shows it, with the deadline and names, and each `drain` frame is counted.
+// D-SG-23 (SRD MDL-07, DSC-11, UC-3): a drain from Stargate is reported as `draining` for every
+// active model, to that Stargate, at the pool level and in the proxy replica's entry, until a
+// drain that is not in force ends it; an inactive model stays inactive and admission is unchanged
+// (the proxies need no drain frame). The pool drain shows it, with the deadline and names, and
+// each `drain` frame is counted.
 #[tokio::test]
 async fn a_pool_drain_is_reported_until_it_ends() {
     let harness = harness();
@@ -1684,11 +1849,14 @@ async fn a_pool_drain_is_reported_until_it_ends() {
     );
     let state = &update(&draining).models[0];
     assert_eq!(state.status, Some(ModelStatus::Draining));
+    let proxy = proxy_models(&draining).expect("the proxy replica's entry follows the drain");
+    assert_eq!(proxy[0].status, Some(ModelStatus::Draining));
     assert_eq!(
-        state.admission,
+        proxy[0].admission,
         Some(Admission::Open),
         "admission is unchanged"
     );
+    assert_eq!(proxy[1].status, Some(ModelStatus::Inactive));
     let expected = PoolDrain {
         deadline_unix_ms: Some(deadline),
         names: BTreeSet::from(["INC-1234".to_owned(), "driver-upgrade".to_owned()]),
@@ -1700,10 +1868,9 @@ async fn a_pool_drain_is_reported_until_it_ends() {
 
     // The load source keeps saying active; the stream keeps reporting draining.
     harness.load.set(MODEL_A, 9, 9);
-    harness.role.load_changed();
     let later = next_report_of(&mut acceptor, MODEL_A).await;
     assert_eq!(later.status, Some(ModelStatus::Draining));
-    assert_eq!(later.stats.unwrap().queue_size, Some(9));
+    assert_eq!(later.total.unwrap().queue_size, Some(9));
 
     // A new deadline changes the pool drain, and no model's status.
     acceptor.drain(Drain::in_force(deadline - 30_000, ["driver-upgrade"]));
@@ -1735,7 +1902,7 @@ async fn a_pool_drain_is_reported_until_it_ends() {
     within(serving).await.unwrap();
 }
 
-// D-SG-23 (SRD MDL-07, DSC-11), D-PXY-06 (SRD PXY-09): the pool drain is draining while any live
+// D-SG-23 (SRD MDL-07, DSC-11): the pool drain is draining while any live
 // stream says so, with the earliest deadline and every name; each stream reports draining only
 // to its own Stargate replica; a stream's drain goes when the stream ends.
 #[tokio::test]
@@ -1757,7 +1924,6 @@ async fn the_pool_drain_merges_live_streams_and_forgets_ended_ones() {
         Some(ModelStatus::Draining)
     );
     harness.load.set(MODEL_A, 5, 5);
-    harness.role.load_changed();
     assert_eq!(
         next_report_of(&mut west, MODEL_A).await.status,
         Some(ModelStatus::Active),
@@ -1874,7 +2040,6 @@ async fn a_drain_leaves_the_ack_window_alone() {
     acceptor.stall(Duration::from_millis(500));
     for queue in 10..20 {
         harness.load.set(MODEL_A, queue, 1);
-        harness.role.load_changed();
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     acceptor.drain(Drain::in_force(now_unix_ms() + 60_000, ["d"]));
@@ -1887,14 +2052,14 @@ async fn a_drain_leaves_the_ack_window_alone() {
         .iter()
         .rev()
         .find_map(|received| match &received.frame {
-            ControlFrame::StateUpdate(update) => {
+            ControlFrame::PoolState(update) => {
                 update.models.iter().find(|state| state.model == MODEL_A)
             }
             _ => None,
         })
         .expect("model-a reported");
     assert_eq!(last.status, Some(ModelStatus::Draining));
-    assert_eq!(last.stats.as_ref().unwrap().queue_size, Some(19));
+    assert_eq!(last.total.as_ref().unwrap().queue_size, Some(19));
     assert!(acceptor.state().max_unanswered <= MAX_UNANSWERED_FRAMES);
     let stats = harness.role.stats();
     assert_eq!((stats.drains_received, stats.rejections), (1, 0));
@@ -1943,53 +2108,24 @@ fn stream_drains_merge_into_the_pool_drain() {
     assert_eq!(merged.deadline_unix_ms, None);
 }
 
-// D-PRL-02 (SRD PRL-02, DSC-07), D-PXY-06 (SRD PXY-09, MDL-09): a replica's shutdown reports every
-// model as draining (never withdraw), refuses new streams,
-// finishes the in-flight request, then finishes the control stream.
+// D-PRL-02 (SRD PRL-02, DSC-07), D-PRL-04 (SRD PRL-04): a relay replica's shutdown finishes its
+// control streams and reports nothing as draining (the pool is not draining; the other relay
+// replicas keep publishing it), and never sends `withdraw`. The stream's end reaches Stargate as
+// a finished stream, before the connection closes.
 #[tokio::test]
-async fn replica_shutdown_reports_draining_then_finishes_the_stream() {
-    let (started_tx, mut started) = mpsc::unbounded_channel();
-    let (release, release_rx) = watch::channel(false);
-    let handler = Held {
-        started: started_tx,
-        release: release_rx,
-    };
-    let mut harness = harness_with(handler.clone(), declaration(), |builder| builder);
+async fn relay_shutdown_finishes_the_streams_and_drains_nothing() {
+    let mut harness = harness();
     // Room for the control stream's end to be acknowledged before the close, on a loaded machine.
     let mut config = harness.stargate.config();
     config.close_linger = Duration::from_secs(1);
-    harness.client = TunnelClient::new(config, handler)
+    harness.client = TunnelClient::new(config, Echo)
         .unwrap()
         .with_connected_stargates(harness.registry.clone())
         .with_control_hook(harness.role.hook());
     let (mut acceptor, shutdown, serving) = open(&harness, ack_with_heartbeat(200)).await;
     opening(&mut acceptor).await;
 
-    let (mut send, mut in_flight) = open_request(&acceptor.peer.connection, "/hold", &[]).await;
-    send.finish().unwrap();
-    within(started.recv()).await.unwrap();
-
-    let (reported, draining) = tokio::join!(
-        harness.role.report_replica_draining(Duration::from_secs(5)),
-        next_with_models(&mut acceptor)
-    );
-    assert!(reported, "Stargate answered the draining report");
-    assert_eq!(models(&draining), [MODEL_A, MODEL_B]);
-    assert!(
-        update(&draining)
-            .models
-            .iter()
-            .all(|state| state.status == Some(ModelStatus::Draining))
-    );
-    assert_eq!(harness.role.phase(), RolePhase::ReplicaDraining);
-
     shutdown.cancel();
-    let late = crate::client::tests::request(&acceptor.peer.connection, "/late", &["x"]).await;
-    assert_eq!(late.status, 503, "new streams are refused with draining");
-    release.send(true).unwrap();
-    let done = read_response(&mut in_flight).await;
-    assert_eq!((done.status, done.body), (200, b"done".to_vec()));
-
     let mut frames = Vec::new();
     while let Some(received) = acceptor.next().await {
         frames.push(received);
@@ -2000,28 +2136,19 @@ async fn replica_shutdown_reports_draining_then_finishes_the_stream() {
         "the control stream is finished, not cut by the connection close"
     );
     for received in &frames {
-        match &received.frame {
-            ControlFrame::StateUpdate(update) => assert!(
-                update
-                    .models
-                    .iter()
-                    .all(|state| state.status == Some(ModelStatus::Draining))
-            ),
-            other => panic!("only draining state while shutting down: {other:?}"),
-        }
+        let update = update(received);
+        assert!(
+            update
+                .models
+                .iter()
+                .all(|state| state.status != Some(ModelStatus::Draining)),
+            "nothing draining while shutting down: {received:?}"
+        );
     }
     let end = within(serving).await.unwrap();
-    assert!(
-        matches!(
-            end,
-            ConnectionEnd::Shutdown(DrainReport {
-                aborted_streams: 0,
-                ..
-            })
-        ),
-        "{end:?}"
-    );
+    assert!(matches!(end, ConnectionEnd::Shutdown(_)), "{end:?}");
     assert_eq!(harness.role.stats().withdraws, 0);
+    assert_eq!(harness.role.phase(), RelayPhase::Serving);
 }
 
 // D-DSC-05 (SRD DSC-05, OBS-11): the connected Stargate replicas are announced, again on every
@@ -2132,7 +2259,6 @@ async fn withdraw_is_sent_once_then_nothing() {
     assert_eq!(harness.role.status(), withdrawn_status());
 
     harness.load.set(MODEL_A, 50, 50);
-    harness.role.load_changed();
     assert!(
         acceptor
             .collect_for(Duration::from_millis(400))
@@ -2202,7 +2328,7 @@ async fn the_generation_is_sent_in_the_hello_and_the_withdraw() {
     assert_eq!(withdraw.declaration_generation, Some(5));
     assert_eq!(
         harness.role.phase(),
-        RolePhase::Withdrawn {
+        RelayPhase::Withdrawn {
             reason: "pool declaration deleted".to_owned(),
             generation: Some(5),
         }
@@ -2229,7 +2355,7 @@ async fn a_higher_generation_rejoins_after_a_withdraw() {
     for stale in [Some(4), Some(5)] {
         harness.role.set_declaration(declaration_at(stale)).unwrap();
         assert!(
-            matches!(harness.role.phase(), RolePhase::Withdrawn { .. }),
+            matches!(harness.role.phase(), RelayPhase::Withdrawn { .. }),
             "{stale:?}"
         );
     }
@@ -2245,7 +2371,7 @@ async fn a_higher_generation_rejoins_after_a_withdraw() {
         .role
         .set_declaration(declaration_at(Some(6)))
         .unwrap();
-    assert_eq!(within(phases.changed()).await, RolePhase::Serving);
+    assert_eq!(within(phases.changed()).await, RelayPhase::Serving);
     assert_eq!(harness.role.withdrawn_generation(), None);
     let (again, full) = opening(&mut acceptor).await;
     assert_eq!(again.rejected, None);
@@ -2297,7 +2423,6 @@ async fn a_rejoin_before_the_withdraw_is_written_supersedes_it() {
             break;
         }
         harness.load.set(MODEL_A, queue, 1);
-        harness.role.load_changed();
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     assert_eq!(acceptor.state().arrived, read + MAX_UNANSWERED_FRAMES);
@@ -2313,7 +2438,7 @@ async fn a_rejoin_before_the_withdraw_is_written_supersedes_it() {
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert!(matches!(
         harness.role.phase(),
-        RolePhase::Withdrawn {
+        RelayPhase::Withdrawn {
             generation: Some(5),
             ..
         }
@@ -2324,7 +2449,7 @@ async fn a_rejoin_before_the_withdraw_is_written_supersedes_it() {
         .role
         .set_declaration(declaration_at(Some(6)))
         .unwrap();
-    assert_eq!(harness.role.phase(), RolePhase::Serving);
+    assert_eq!(harness.role.phase(), RelayPhase::Serving);
     assert!(
         !within(withdrawing).await.unwrap(),
         "the superseded withdraw is never answered"
@@ -2335,7 +2460,7 @@ async fn a_rejoin_before_the_withdraw_is_written_supersedes_it() {
         let received = acceptor.frame().await;
         match &received.frame {
             ControlFrame::PoolHello(_) => break received,
-            ControlFrame::StateUpdate(_) => {}
+            ControlFrame::PoolState(_) => {}
             other => panic!("only the held updates before the hello: {other:?}"),
         }
     };
@@ -2343,7 +2468,6 @@ async fn a_rejoin_before_the_withdraw_is_written_supersedes_it() {
     assert_eq!(again.rejected, None);
     // The stream goes on publishing.
     harness.load.set(MODEL_B, 7, 7);
-    harness.role.load_changed();
     next_with_models(&mut acceptor).await;
     assert!(acceptor.state().member);
     assert_eq!(
@@ -2438,12 +2562,11 @@ async fn a_hello_refused_as_withdrawn_withdraws_the_role() {
         .push_back(REFUSED.to_owned());
     acceptor.lose_membership();
     harness.load.set(MODEL_A, 3, 3);
-    harness.role.load_changed();
     let refused = loop {
         let received = acceptor.frame().await;
         match &received.frame {
             ControlFrame::PoolHello(_) => break received,
-            ControlFrame::StateUpdate(_) => {}
+            ControlFrame::PoolState(_) => {}
             other => panic!("expected the announcement again, got {other:?}"),
         }
     };
@@ -2452,7 +2575,7 @@ async fn a_hello_refused_as_withdrawn_withdraws_the_role() {
 
     assert_eq!(
         within(phases.changed()).await,
-        RolePhase::Withdrawn {
+        RelayPhase::Withdrawn {
             reason: REFUSED.to_owned(),
             generation: Some(5),
         }
@@ -2471,7 +2594,7 @@ async fn a_hello_refused_as_withdrawn_withdraws_the_role() {
     // `withdraw`, also not for the embedder's own call.
     for received in acceptor.collect_for(Duration::from_millis(300)).await {
         assert!(
-            matches!(received.frame, ControlFrame::StateUpdate(_)),
+            matches!(received.frame, ControlFrame::PoolState(_)),
             "{received:?}"
         );
     }
@@ -2482,7 +2605,6 @@ async fn a_hello_refused_as_withdrawn_withdraws_the_role() {
             .await
     );
     harness.load.set(MODEL_A, 4, 4);
-    harness.role.load_changed();
     let mut reweighted = declaration_at(Some(5));
     reweighted.weight = Some(30);
     harness.role.set_declaration(reweighted).unwrap();
@@ -2501,7 +2623,7 @@ async fn a_hello_refused_as_withdrawn_withdraws_the_role() {
         .role
         .set_declaration(declaration_at(Some(6)))
         .unwrap();
-    assert_eq!(within(phases.changed()).await, RolePhase::Serving);
+    assert_eq!(within(phases.changed()).await, RelayPhase::Serving);
     let (again, full) = opening(&mut acceptor).await;
     assert_eq!(hello(&again).declaration_generation, Some(6));
     assert_eq!(again.rejected, None);
@@ -2547,7 +2669,6 @@ async fn a_withdrawn_refusal_sends_withdraw_on_the_other_streams() {
         .push_back(REFUSED.to_owned());
     refusing.lose_membership();
     harness.load.set(MODEL_A, 3, 3);
-    harness.role.load_changed();
     let refused = loop {
         let received = refusing.frame().await;
         if matches!(received.frame, ControlFrame::PoolHello(_)) && received.rejected.is_some() {
@@ -2560,14 +2681,14 @@ async fn a_withdrawn_refusal_sends_withdraw_on_the_other_streams() {
         let received = other.frame().await;
         match received.frame {
             ControlFrame::Withdraw(withdraw) => break withdraw,
-            ControlFrame::PoolHello(_) | ControlFrame::StateUpdate(_) => {}
+            ControlFrame::PoolHello(_) | ControlFrame::PoolState(_) => {}
             frame => panic!("unexpected {frame:?}"),
         }
     };
     assert_eq!(withdraw.declaration_generation, Some(7), "the tombstone's");
     assert_eq!(
         harness.role.phase(),
-        RolePhase::Withdrawn {
+        RelayPhase::Withdrawn {
             reason: REFUSED.to_owned(),
             generation: Some(7),
         }
@@ -2605,7 +2726,7 @@ async fn a_withdrawn_refusal_sends_withdraw_on_the_other_streams() {
     }
     for received in refusing.collect_for(Duration::from_millis(300)).await {
         assert!(
-            matches!(received.frame, ControlFrame::StateUpdate(_)),
+            matches!(received.frame, ControlFrame::PoolState(_)),
             "only updates sent before the refusal was handled: {received:?}"
         );
     }
@@ -2621,7 +2742,7 @@ async fn a_withdrawn_refusal_sends_withdraw_on_the_other_streams() {
         .role
         .set_declaration(declaration_at(Some(8)))
         .unwrap();
-    assert_eq!(harness.role.phase(), RolePhase::Serving);
+    assert_eq!(harness.role.phase(), RelayPhase::Serving);
     for acceptor in [&mut refusing, &mut other] {
         let (again, full) = opening(acceptor).await;
         assert_eq!(hello(&again).declaration_generation, Some(8));
@@ -2728,7 +2849,7 @@ async fn a_withdrawn_refusal_of_an_older_generation_is_superseded() {
         ],
         "the refused one, the new generation, and once more in full after the refusal"
     );
-    assert_eq!(harness.role.phase(), RolePhase::Serving);
+    assert_eq!(harness.role.phase(), RelayPhase::Serving);
     let role = harness.role.clone();
     wait_until("membership", move || {
         role.status() == member_of(STARGATE_ID, MemberState::Member)
@@ -2738,57 +2859,6 @@ async fn a_withdrawn_refusal_of_an_older_generation_is_superseded() {
 
     shutdown.cancel();
     within(serving).await.unwrap();
-}
-
-// D-PRL-02 (SRD PRL-02, DSC-07), D-PXY-06 (SRD PXY-09, MDL-09): a replica that drains does not
-// return to serving: when the declaration is recreated, it rejoins draining, whether it reported
-// draining before the withdraw or while withdrawn.
-#[tokio::test]
-async fn a_draining_replica_rejoins_draining() {
-    for draining_first in [true, false] {
-        let harness = harness_with(Echo, declaration_at(Some(5)), |builder| builder);
-        let (mut acceptor, shutdown, serving) = open(&harness, ack_with_heartbeat(60_000)).await;
-        opening(&mut acceptor).await;
-        if draining_first {
-            let (reported, _) = tokio::join!(
-                harness.role.report_replica_draining(Duration::from_secs(5)),
-                next_with_models(&mut acceptor)
-            );
-            assert!(reported);
-            withdraw_and_read(&harness, &mut acceptor).await;
-        } else {
-            withdraw_and_read(&harness, &mut acceptor).await;
-            // Nothing to send while withdrawn; only remembered.
-            harness
-                .role
-                .report_replica_draining(Duration::from_millis(50))
-                .await;
-        }
-        let mut phases = harness.role.phase_watch();
-
-        harness
-            .role
-            .set_declaration(declaration_at(Some(6)))
-            .unwrap();
-        assert_eq!(
-            within(phases.changed()).await,
-            RolePhase::ReplicaDraining,
-            "draining first: {draining_first}"
-        );
-        let (again, full) = opening(&mut acceptor).await;
-        assert_eq!(hello(&again).declaration_generation, Some(6));
-        assert_eq!(models(&full), [MODEL_A, MODEL_B]);
-        assert!(
-            update(&full)
-                .models
-                .iter()
-                .all(|state| state.status == Some(ModelStatus::Draining)),
-            "draining first: {draining_first}"
-        );
-
-        shutdown.cancel();
-        within(serving).await.unwrap();
-    }
 }
 
 // D-PRL-02 (SRD PRL-02, DSC-07): a withdrawal without a generation (the withdraw carries none)
@@ -2810,7 +2880,7 @@ async fn a_withdrawal_without_a_generation_ends_with_any_generation() {
     harness.role.set_declaration(changed.clone()).unwrap();
     assert!(matches!(
         harness.role.phase(),
-        RolePhase::Withdrawn {
+        RelayPhase::Withdrawn {
             generation: None,
             ..
         }
@@ -2847,7 +2917,7 @@ async fn a_withdrawal_without_a_generation_ends_with_any_generation() {
         .role
         .set_declaration(declaration_at(Some(1)))
         .unwrap();
-    assert_eq!(within(phases.changed()).await, RolePhase::Serving);
+    assert_eq!(within(phases.changed()).await, RelayPhase::Serving);
     let (again, full) = opening(&mut acceptor).await;
     assert_eq!(hello(&again).declaration_generation, Some(1));
     assert_eq!(again.rejected, None);
@@ -2857,16 +2927,18 @@ async fn a_withdrawal_without_a_generation_ends_with_any_generation() {
     within(serving).await.unwrap();
 }
 
-/// A harness whose role has no declaration yet ([`RelayRole::builder_undeclared`]).
+/// A harness whose relay has no declaration yet ([`Relay::builder_undeclared`]).
 fn undeclared_harness() -> Harness<Echo> {
     let stargate = TestStargate::start();
-    let load = Arc::new(TestLoad::default());
-    load.set(MODEL_A, 3, 2);
-    load.set(MODEL_B, 0, 1);
     let registry = ConnectedStargates::new();
-    let role = RelayRole::builder_undeclared(BackendKind::Dynamo, load.clone(), registry.clone())
+    let source = TestPool::source();
+    let role = Relay::builder_undeclared(BackendKind::Dynamo, source.clone(), registry.clone())
+        .timing(test_timing())
         .build()
         .unwrap();
+    let load = TestPool::attach(&role, source);
+    load.set(MODEL_A, 3, 2);
+    load.set(MODEL_B, 0, 1);
     let client = TunnelClient::new(stargate.config(), Echo)
         .unwrap()
         .with_connected_stargates(registry.clone())
@@ -2888,7 +2960,7 @@ async fn an_undeclared_role_announces_nothing_until_its_first_declaration() {
     let harness = undeclared_harness();
     assert_eq!(
         harness.role.phase(),
-        RolePhase::Withdrawn {
+        RelayPhase::Withdrawn {
             reason: NO_DECLARATION.to_owned(),
             generation: None,
         }
@@ -2956,7 +3028,7 @@ async fn an_undeclared_role_announces_nothing_until_its_first_declaration() {
     // The first declaration, without a generation: the stream announces it in full.
     let mut phases = harness.role.phase_watch();
     harness.role.set_declaration(declaration_at(None)).unwrap();
-    assert_eq!(within(phases.changed()).await, RolePhase::Serving);
+    assert_eq!(within(phases.changed()).await, RelayPhase::Serving);
     let mut acceptor = Acceptor::accept(peer, handshake).await;
     let (first, full) = opening(&mut acceptor).await;
     assert_eq!(first.rejected, None);
@@ -2979,9 +3051,9 @@ async fn an_undeclared_role_announces_nothing_until_its_first_declaration() {
 // without one.
 #[tokio::test]
 async fn would_rejoin_answers_as_set_declaration_acts() {
-    let role = RelayRole::builder(
+    let role = Relay::builder(
         declaration_at(Some(5)),
-        Arc::new(TestLoad::default()),
+        TestPool::source(),
         ConnectedStargates::new(),
     )
     .build()
@@ -3011,7 +3083,7 @@ async fn would_rejoin_answers_as_set_declaration_acts() {
         assert_eq!(role.withdrawn_generation(), Some(5), "{stale:?}");
     }
     role.set_declaration(declaration_at(Some(6))).unwrap();
-    assert_eq!(role.phase(), RolePhase::Serving);
+    assert_eq!(role.phase(), RelayPhase::Serving);
     assert!(!role.would_rejoin(Some(7)), "serving again");
     assert_eq!(role.withdrawal(), None);
 
@@ -3029,9 +3101,9 @@ async fn would_rejoin_answers_as_set_declaration_acts() {
     assert!(!role.would_rejoin(None));
     assert!(role.would_rejoin(Some(1)));
     role.set_declaration(declaration_at(None)).unwrap();
-    assert!(matches!(role.phase(), RolePhase::Withdrawn { .. }));
+    assert!(matches!(role.phase(), RelayPhase::Withdrawn { .. }));
     role.set_declaration(declaration_at(Some(1))).unwrap();
-    assert_eq!(role.phase(), RolePhase::Serving);
+    assert_eq!(role.phase(), RelayPhase::Serving);
 }
 
 /// Two streams of `harness`'s role: the first to [`STARGATE_ID`], the other to
@@ -3075,10 +3147,9 @@ impl TwoStreams {
             .push_back(reason.to_owned());
         self.refusing.lose_membership();
         harness.load.set(MODEL_A, 3, 3);
-        harness.role.load_changed();
         assert!(matches!(
             within(phases.changed()).await,
-            RolePhase::Withdrawn { .. }
+            RelayPhase::Withdrawn { .. }
         ));
     }
 
@@ -3125,7 +3196,7 @@ async fn await_withdrawn_waits_for_the_answers_without_sending() {
     assert!(!streams.other.state().member, "answered: withdrawn there");
     assert_eq!(harness.role.stats().withdraws, 1, "the fanned-out one only");
     assert!(
-        matches!(harness.role.phase(), RolePhase::Withdrawn { .. }),
+        matches!(harness.role.phase(), RelayPhase::Withdrawn { .. }),
         "{:?}",
         harness.role.phase()
     );
@@ -3160,7 +3231,7 @@ async fn await_withdrawn_returns_when_the_role_rejoins() {
         answered,
         "returned before the withdraw was answered"
     );
-    assert_eq!(harness.role.phase(), RolePhase::Serving);
+    assert_eq!(harness.role.phase(), RelayPhase::Serving);
     assert_eq!(harness.role.stats().withdraws, 1, "nothing withdrawn at 6");
 
     // Both streams announce the new generation once Stargate answers again.
@@ -3179,20 +3250,12 @@ async fn await_withdrawn_returns_when_the_role_rejoins() {
 }
 
 // D-PXY-13 (SRD PXY-12, PRC-03): the lifecycle calls return at once without streams; building a
-// role and calling it spawns nothing.
+// relay and calling it spawns nothing.
 #[tokio::test]
 async fn lifecycle_calls_without_streams_return_at_once() {
-    let role = RelayRole::builder(
-        declaration(),
-        Arc::new(TestLoad::default()),
-        ConnectedStargates::new(),
-    )
-    .build()
-    .unwrap();
-    assert!(
-        role.report_replica_draining(Duration::from_millis(10))
-            .await
-    );
+    let role = Relay::builder(declaration(), TestPool::source(), ConnectedStargates::new())
+        .build()
+        .unwrap();
     assert!(
         role.withdraw("gone", Duration::from_millis(10)).await,
         "no stream to wait for"
@@ -3203,13 +3266,9 @@ async fn lifecycle_calls_without_streams_return_at_once() {
 #[test]
 fn builder_refuses_invalid_inputs() {
     let build = |declaration: PoolDeclaration, timing: RelayTiming| {
-        RelayRole::builder(
-            declaration,
-            Arc::new(TestLoad::default()),
-            ConnectedStargates::new(),
-        )
-        .timing(timing)
-        .build()
+        Relay::builder(declaration, TestPool::source(), ConnectedStargates::new())
+            .timing(timing)
+            .build()
     };
     let mut invalid = declaration();
     invalid.weight = Some(200);
@@ -3219,7 +3278,7 @@ fn builder_refuses_invalid_inputs() {
     ));
     let zero = RelayTiming {
         coalesce: Duration::ZERO,
-        ..RelayTiming::default()
+        ..test_timing()
     };
     assert!(matches!(
         build(declaration(), zero),
@@ -3227,10 +3286,18 @@ fn builder_refuses_invalid_inputs() {
     ));
     let inverted = RelayTiming {
         hello_retry_initial: Duration::from_secs(60),
-        ..RelayTiming::default()
+        ..test_timing()
     };
     assert!(matches!(
         build(declaration(), inverted),
+        Err(RelayError::InvalidTiming(_))
+    ));
+    let no_refresh = RelayTiming {
+        full_refresh: Duration::ZERO,
+        ..test_timing()
+    };
+    assert!(matches!(
+        build(declaration(), no_refresh),
         Err(RelayError::InvalidTiming(_))
     ));
 }
@@ -3413,4 +3480,462 @@ async fn a_refused_handshake_is_a_status_until_a_handshake_is_accepted() {
     shutdown.cancel();
     within(run).await.unwrap();
     assert!(harness.role.status().is_empty());
+}
+
+// D-PRL-03 (SRD PRL-03, PRL-06), Q-12: Stargate drops this relay replica and admits it again at
+// the same generation (its re-announcement after a declaration change finds no member): the ack
+// says `joined`, and the full state follows at once, idle models included, which a delta of the
+// changes alone would never bring back.
+#[tokio::test]
+async fn a_joined_ack_brings_the_full_state() {
+    let harness = harness();
+    let (mut acceptor, shutdown, serving) = open(&harness, ack_with_heartbeat(60_000)).await;
+    opening(&mut acceptor).await;
+    let role = harness.role.clone();
+    wait_until("membership", move || {
+        role.status() == member_of(STARGATE_ID, MemberState::Member)
+    })
+    .await;
+
+    // Stargate dropped the member silently (its state is gone); a declaration change then sends
+    // a hello with no state after it but what changed (nothing).
+    acceptor.lose_membership();
+    let mut reweighted = declaration();
+    reweighted.weight = Some(30);
+    harness.role.set_declaration(reweighted).unwrap();
+    let hello_again = acceptor.frame().await;
+    assert_eq!(hello(&hello_again).weight, Some(30));
+    assert_eq!(hello_again.rejected, None);
+    let full = acceptor.frame().await;
+    assert_eq!(full.rejected, None);
+    assert_eq!(
+        models(&full),
+        [MODEL_A, MODEL_B],
+        "every model, though none changed"
+    );
+    assert!(update(&full).roster.is_some());
+    assert!(proxy_models(&full).is_some());
+    {
+        let state = acceptor.state();
+        assert_eq!(state.joined, 2);
+        assert_eq!(state.shares.len(), 2);
+        assert_eq!(state.proxies.len(), 1);
+    }
+    let stats = harness.role.stats();
+    assert_eq!((stats.joined, stats.full_states), (2, 2), "{stats:?}");
+
+    // A re-announcement Stargate admits as a member it holds state for: no `joined`, no full
+    // state.
+    let mut again = declaration();
+    again.weight = Some(40);
+    harness.role.set_declaration(again).unwrap();
+    let reannounced = acceptor.frame().await;
+    assert_eq!(hello(&reannounced).weight, Some(40));
+    assert!(
+        acceptor
+            .collect_for(Duration::from_millis(300))
+            .await
+            .is_empty(),
+        "nothing changed, nothing more sent"
+    );
+    assert_eq!(harness.role.stats().full_states, 2);
+
+    shutdown.cancel();
+    within(serving).await.unwrap();
+}
+
+// D-PRL-03 (SRD PRL-03), Q-12: the relay sends its full state every `full_refresh`, a safety net
+// against any divergence of Stargate's copy, here one the relay cannot know about.
+#[tokio::test]
+async fn the_full_state_is_sent_periodically() {
+    let harness = harness_with(Echo, declaration(), |builder| {
+        builder.timing(RelayTiming {
+            full_refresh: Duration::from_millis(400),
+            ..test_timing()
+        })
+    });
+    let (mut acceptor, shutdown, serving) = open(&harness, ack_with_heartbeat(60_000)).await;
+    opening(&mut acceptor).await;
+    // Stargate's copy diverges without the relay knowing.
+    acceptor.state().shares.clear();
+    acceptor.state().proxies.clear();
+    let refresh = acceptor.frame().await;
+    assert_eq!(models(&refresh), [MODEL_A, MODEL_B]);
+    assert_eq!(
+        update(&refresh).roster.as_deref(),
+        Some(&[PROXY.to_owned()][..])
+    );
+    assert!(proxy_models(&refresh).is_some());
+    {
+        let state = acceptor.state();
+        assert_eq!(state.shares.len(), 2, "restored");
+        assert_eq!(state.proxies.len(), 1, "restored");
+    }
+    let next = acceptor.frame().await;
+    assert!(next.arrived - refresh.arrived >= Duration::from_millis(350));
+    assert_eq!(models(&next), [MODEL_A, MODEL_B]);
+    assert!(harness.role.stats().full_states >= 3);
+
+    shutdown.cancel();
+    within(serving).await.unwrap();
+}
+
+// D-PRL-09 (SRD PRL-04, PRL-07), D-PXY-15 (SRD PXY-07): the pool keyed by proxy replica over the
+// wire. A proxy replica joining the roster makes the totals absent until it reports, then they
+// are the sum; one leaving is dropped from the roster at Stargate, with its entry; a proxy
+// replica that reports again with the same values gets a time-only entry at the heartbeat.
+#[tokio::test]
+async fn proxies_join_and_leave_and_the_totals_follow() {
+    const SECOND: &str = "proxy-uid-2";
+    let harness = harness();
+    let (mut acceptor, shutdown, serving) = open(&harness, ack_with_heartbeat(200)).await;
+    opening(&mut acceptor).await;
+    let sink = harness.load.sink().clone();
+    let report = |models: Option<Vec<ModelState>>, observed: u64| ProxyReport {
+        incarnation: Some(9),
+        sequence: observed,
+        observed_at_unix_ms: Some(observed),
+        received_at: Instant::now(),
+        models,
+    };
+
+    // A second proxy replica joins the roster: the totals are absent until it reports.
+    sink.roster(Some(BTreeSet::from([PROXY.to_owned(), SECOND.to_owned()])));
+    let joined = next_with_models(&mut acceptor).await;
+    assert_eq!(
+        update(&joined).roster.as_deref(),
+        Some(&[PROXY.to_owned(), SECOND.to_owned()][..])
+    );
+    assert!(
+        update(&joined)
+            .models
+            .iter()
+            .all(|model| model.total.is_none()),
+        "complete or absent: {joined:?}"
+    );
+    sink.report(
+        SECOND,
+        report(
+            Some(vec![share(MODEL_A, 10, 20), share(MODEL_B, 1, 1)]),
+            5_000,
+        ),
+    );
+    let complete = next_with_models(&mut acceptor).await;
+    assert_eq!(total(&complete, MODEL_A).queue_size, Some(13));
+    assert_eq!(total(&complete, MODEL_A).num_running_queries, Some(22));
+    assert_eq!(total(&complete, MODEL_B).queue_size, Some(1));
+    let second = update(&complete)
+        .proxies
+        .iter()
+        .find(|proxy| proxy.replica_id == SECOND)
+        .expect("the new proxy replica's whole entry");
+    assert_eq!(second.incarnation, Some(9));
+    assert_eq!(second.observed_at_unix_ms, Some(5_000));
+    assert_eq!(acceptor.state().proxies.len(), 2);
+
+    // The same values again, later: a time-only entry at the next heartbeat.
+    sink.report(SECOND, report(None, 6_000));
+    let refreshed = loop {
+        let received = acceptor.frame().await;
+        if let Some(proxy) = update(&received)
+            .proxies
+            .iter()
+            .find(|proxy| proxy.replica_id == SECOND)
+        {
+            break proxy.clone();
+        }
+    };
+    assert_eq!(refreshed.models, None, "only the time advances");
+    assert_eq!(refreshed.observed_at_unix_ms, Some(6_000));
+    assert_eq!(
+        acceptor.state().proxies[SECOND].observed_at_unix_ms,
+        Some(6_000)
+    );
+    assert!(
+        acceptor.state().proxies[SECOND].models.is_some(),
+        "the values stay"
+    );
+
+    // It leaves: the roster drops it at Stargate, and the totals are the first one's again.
+    sink.roster(Some(BTreeSet::from([PROXY.to_owned()])));
+    let left = next_with_models(&mut acceptor).await;
+    assert_eq!(
+        update(&left).roster.as_deref(),
+        Some(&[PROXY.to_owned()][..])
+    );
+    assert_eq!(total(&left, MODEL_A).queue_size, Some(3));
+    assert_eq!(
+        acceptor
+            .state()
+            .proxies
+            .keys()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        [PROXY]
+    );
+
+    shutdown.cancel();
+    within(serving).await.unwrap();
+}
+
+// D-PRL-09 (SRD PRL-04, PRL-10), D-SG-07 (SRD SEL-04): a proxy replica whose feed stops making
+// reports leaves its values to age out at Stargate by their own time (the relay's heartbeats do
+// not refresh them), and the totals become absent once its last report is older than the
+// relay's freshness window; a report brings them back.
+#[tokio::test]
+async fn a_silent_proxy_makes_the_totals_absent() {
+    let harness = harness_with(Echo, declaration(), |builder| {
+        builder.timing(RelayTiming {
+            source_freshness: Duration::from_millis(300),
+            ..test_timing()
+        })
+    });
+    let (mut acceptor, shutdown, serving) = open(&harness, ack_with_heartbeat(100)).await;
+    opening(&mut acceptor).await;
+    let proxy_time = acceptor.state().proxies[PROXY].observed_at_unix_ms;
+
+    let absent = next_with_models(&mut acceptor).await;
+    assert!(
+        update(&absent)
+            .models
+            .iter()
+            .all(|model| model.total.is_none()),
+        "{absent:?}"
+    );
+    assert_eq!(
+        acceptor.state().proxies[PROXY].observed_at_unix_ms,
+        proxy_time,
+        "the relay's heartbeats did not refresh the proxy's time"
+    );
+    harness.load.touch();
+    let back = next_with_models(&mut acceptor).await;
+    assert_eq!(total(&back, MODEL_A).queue_size, Some(3));
+
+    shutdown.cancel();
+    within(serving).await.unwrap();
+}
+
+// D-PRL-09 (SRD PRL-01, PRL-03, PRL-07): pool-level readiness and per-role engine state from the
+// state source: a model not ready is announced inactive, an unknown one without a status; a
+// disaggregated model carries its roles, and its total takes the decode role's engine values.
+#[tokio::test]
+async fn readiness_and_roles_from_the_state_source() {
+    let source = TestPool::source();
+    let stargate = TestStargate::start();
+    let registry = ConnectedStargates::new();
+    let mut declaration = declaration();
+    declaration
+        .models
+        .push(crate::wire::control::ModelAnnouncement {
+            name: "model-unknown".to_owned(),
+            metadata: Vec::new(),
+        });
+    let relay = Relay::builder(declaration, source.clone(), registry.clone())
+        .timing(test_timing())
+        .build()
+        .unwrap();
+    let pool = TestPool::attach(&relay, source.clone());
+    pool.set(MODEL_A, 3, 2);
+    pool.set(MODEL_B, 0, 1);
+    pool.set_status(MODEL_B, ModelStatus::Inactive);
+    source.update_model(MODEL_A, |snapshot| {
+        snapshot.roles = BTreeMap::from([
+            (
+                crate::names::ROLE_PREFILL.to_owned(),
+                Some(EngineState {
+                    kv_cache_capacity_tokens: Some(1_000),
+                    kv_cache_used_tokens: Some(10),
+                    max_engine_concurrency: Some(4),
+                    observed_at_unix_ms: Some(1),
+                }),
+            ),
+            (
+                crate::names::ROLE_DECODE.to_owned(),
+                Some(EngineState {
+                    kv_cache_capacity_tokens: Some(8_000),
+                    kv_cache_used_tokens: Some(2_000),
+                    max_engine_concurrency: Some(16),
+                    observed_at_unix_ms: Some(2),
+                }),
+            ),
+        ]);
+    });
+    let client = TunnelClient::new(stargate.config(), Echo)
+        .unwrap()
+        .with_connected_stargates(registry)
+        .with_control_hook(relay.hook());
+    let (connection, peer, handshake) =
+        connect(&stargate, &client, ack_with_heartbeat(60_000)).await;
+    let (shutdown, serving) = serve(connection);
+    let mut acceptor = Acceptor::accept(peer, handshake).await;
+    let (_, full) = opening(&mut acceptor).await;
+    let entries = &update(&full).models;
+    assert_eq!(
+        entries.iter().map(|m| m.model.as_str()).collect::<Vec<_>>(),
+        [MODEL_A, MODEL_B, "model-unknown"]
+    );
+    assert_eq!(entries[0].status, Some(ModelStatus::Active));
+    assert_eq!(entries[0].roles.len(), 2);
+    let total_a = entries[0].total.as_ref().unwrap();
+    assert_eq!(total_a.kv_cache_capacity_tokens, Some(8_000));
+    assert_eq!(total_a.kv_cache_free_tokens, Some(6_000));
+    assert_eq!(total_a.max_engine_concurrency, Some(16));
+    assert_eq!(total_a.queue_size, Some(3), "with the proxy's accounting");
+    assert_eq!(entries[1].status, Some(ModelStatus::Inactive));
+    assert_eq!(entries[2].status, None, "unknown readiness is absent");
+    assert_eq!(entries[2].total, None);
+
+    // A change of the pool-wide state is published.
+    source.update_model(MODEL_B, |snapshot| {
+        snapshot.readiness = Some(ModelReadiness::Ready);
+    });
+    let ready = next_report_of(&mut acceptor, MODEL_B).await;
+    assert_eq!(ready.status, Some(ModelStatus::Active));
+
+    shutdown.cancel();
+    within(serving).await.unwrap();
+}
+
+// D-PXY-15 (SRD PXY-07, PRL-07, PRL-10), D-PRL-09 (SRD PRL-03, PRL-04), D-SEC-02 (SRD SEC-L2-02):
+// the whole path: a proxy's feed port, the relay's feed client over QUIC and TLS with the test
+// validator, the relay's control stream to the in-process Stargate. The proxy's accounting
+// reaches Stargate in the proxy replica's entry and in the totals, a change follows, and the
+// proxy's own drain reaches Stargate as draining.
+#[tokio::test]
+async fn relay_reads_a_proxy_feed_end_to_end() {
+    use crate::feed::{
+        FeedClient, FeedClientConfig, FeedServer, FeedServerConfig, FeedServerTls, LoadSource,
+        ProxyEndpoint, ServiceAccountName, StaticTokenValidator,
+    };
+    use crate::state::PoolShare;
+
+    #[derive(Default)]
+    struct Accounting(Mutex<Vec<PoolShare>>);
+
+    impl LoadSource for Accounting {
+        fn shares(&self) -> Vec<PoolShare> {
+            self.0.lock().unwrap().clone()
+        }
+    }
+
+    let set = |accounting: &Accounting, queue: u64| {
+        *accounting.0.lock().unwrap() = [MODEL_A, MODEL_B]
+            .into_iter()
+            .map(|model| PoolShare::from(share(model, queue, queue + 1)))
+            .collect();
+    };
+
+    // The proxy: its feed port, with a certificate for its Service's name.
+    let relay_account = ServiceAccountName::new("team-a", "pool-a-relay");
+    let certified =
+        rcgen::generate_simple_self_signed(vec!["pool-a-proxy.team-a.svc".to_owned()]).unwrap();
+    let accounting = Arc::new(Accounting::default());
+    set(&accounting, 4);
+    let mut feed_config = FeedServerConfig::new(
+        "127.0.0.1:0".parse().unwrap(),
+        FeedServerTls::from_pem(
+            certified.cert.pem().as_bytes(),
+            certified.key_pair.serialize_pem().as_bytes(),
+        )
+        .unwrap(),
+        relay_account.clone(),
+        PROXY,
+        (1_765_000_000_000 << 16) | 3,
+    );
+    feed_config.coalesce = Duration::from_millis(10);
+    let feed_server = FeedServer::new(
+        feed_config,
+        Arc::new(StaticTokenValidator::new().with_token("feed-token", relay_account)),
+        accounting.clone(),
+    )
+    .unwrap();
+    let bound = feed_server.bind().unwrap();
+    let feed_addr = bound.local_addr();
+    let proxy_shutdown = CancellationToken::new();
+    let proxy = tokio::spawn(bound.serve(proxy_shutdown.clone()));
+
+    // The relay: its pool-wide state, its roster, its feed client and its tunnel.
+    let source = TestPool::source();
+    for model in [MODEL_A, MODEL_B] {
+        source.update_model(model, |snapshot| {
+            snapshot.readiness = Some(ModelReadiness::Ready);
+        });
+    }
+    let registry = ConnectedStargates::new();
+    let relay = Relay::builder(declaration(), source, registry.clone())
+        .build()
+        .unwrap();
+    let roster = InMemoryRoster::new();
+    roster.set(vec![ProxyEndpoint::new(
+        PROXY,
+        feed_addr.to_string(),
+        "pool-a-proxy.team-a.svc",
+    )]);
+    let feed_client = FeedClient::new(FeedClientConfig::new(
+        "relay-uid-1",
+        TokenProvider::Static("feed-token".to_owned()),
+        crate::client::TlsTrust::from_pem(certified.cert.pem().as_bytes()).unwrap(),
+    ))
+    .unwrap();
+    let relay_shutdown = CancellationToken::new();
+    let feeding = tokio::spawn({
+        let relay = relay.clone();
+        let shutdown = relay_shutdown.clone();
+        async move { relay.run_feed(&feed_client, &roster, shutdown).await }
+    });
+    wait_until("the proxy's first report", || {
+        relay.proxy_coverage().fresh == 1
+    })
+    .await;
+    assert_eq!(
+        relay.proxy_coverage(),
+        ProxyCoverage {
+            expected: Some(1),
+            connected: 1,
+            fresh: 1
+        }
+    );
+
+    let stargate = TestStargate::start();
+    let client = TunnelClient::new(stargate.config(), NoRequests)
+        .unwrap()
+        .with_connected_stargates(registry)
+        .with_control_hook(relay.hook());
+    let (connection, peer, handshake) =
+        connect(&stargate, &client, ack_with_heartbeat(60_000)).await;
+    let (shutdown, serving) = serve(connection);
+    let mut acceptor = Acceptor::accept(peer, handshake).await;
+    let (_, full) = opening(&mut acceptor).await;
+    assert_eq!(total(&full, MODEL_A).queue_size, Some(4));
+    let proxy_entry = &update(&full).proxies[0];
+    assert_eq!(proxy_entry.replica_id, PROXY);
+    assert_eq!(proxy_entry.incarnation, Some((1_765_000_000_000 << 16) | 3));
+
+    // A change at the proxy reaches Stargate.
+    set(&accounting, 8);
+    feed_server.load_changed();
+    let changed = next_report_of(&mut acceptor, MODEL_A).await;
+    assert_eq!(changed.total.unwrap().queue_size, Some(8));
+
+    // The proxy's own drain reaches Stargate as draining, at the proxy replica's entry.
+    feed_server.set_draining(true);
+    let draining = loop {
+        let received = acceptor.frame().await;
+        if let Some(models) = proxy_models(&received)
+            && models
+                .iter()
+                .all(|model| model.status == Some(ModelStatus::Draining))
+        {
+            break models.clone();
+        }
+    };
+    assert_eq!(draining.len(), 2);
+    assert!(relay.stats().feed_reports >= 3);
+
+    shutdown.cancel();
+    within(serving).await.unwrap();
+    relay_shutdown.cancel();
+    within(feeding).await.unwrap();
+    proxy_shutdown.cancel();
+    within(proxy).await.unwrap();
 }

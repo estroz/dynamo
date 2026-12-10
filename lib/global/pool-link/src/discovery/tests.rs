@@ -4,8 +4,7 @@
 //! Tests of the replica-list follower and the tunnel set: an in-process WatchStargates server
 //! (tonic, the checked-in server stub) plays the environment seed with scripted lists, and the
 //! client's test Stargates (`crate::client::tests`) play the listed replicas. Where the relay
-//! role runs, the control stream is answered by the relay tests' acceptor
-//! (`crate::control::tests`).
+//! runs, the control stream is answered by the relay tests' acceptor (`crate::relay::tests`).
 //!
 //! The seed follows nvcf `control_plane/watch_stargates.rs` only as far as the reader sees it:
 //! every stream sends the current list, then the list again whenever the test changes it; a
@@ -40,8 +39,8 @@ use crate::client::{
     BackoffConfig, ConnectedStargates, ControlContext, ControlStreamHook, ReplicaStatus,
     TunnelClient,
 };
-use crate::control::tests::{Acceptor, Rules, TestLoad, declaration, member_of, wait_until};
-use crate::control::{MemberState, RelayRole};
+use crate::relay::tests::{Acceptor, Rules, declaration, member_of, test_relay, wait_until};
+use crate::relay::{MemberState, Relay};
 use crate::wire::HandshakeAck;
 
 // ---------------------------------------------------------------------------------------------
@@ -442,7 +441,7 @@ impl FakeReplica {
         acceptors
             .last()
             .expect("a control stream")
-            .go_away(crate::control::tests::now_unix_ms() + 5_000);
+            .go_away(crate::relay::tests::now_unix_ms() + 5_000);
     }
 }
 
@@ -1202,16 +1201,10 @@ async fn the_restart_backoff_resets_after_a_long_run() {
     running.stop().await;
 }
 
-/// A relay role and a client whose tunnels run it, against `fake`'s configuration.
-fn relay(fake: &FakeReplica) -> (RelayRole, TunnelClient<Echo>) {
+/// A relay and a client whose tunnels run it, against `fake`'s configuration.
+fn relay(fake: &FakeReplica) -> (Relay, TunnelClient<Echo>) {
     let connected = ConnectedStargates::new();
-    let role = RelayRole::builder(
-        declaration(),
-        Arc::new(TestLoad::default()),
-        connected.clone(),
-    )
-    .build()
-    .unwrap();
+    let (role, _pool) = test_relay(declaration(), connected.clone(), |builder| builder);
     let client = TunnelClient::new(fake.stargate.config(), Echo)
         .unwrap()
         .with_connected_stargates(connected)

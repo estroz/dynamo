@@ -87,13 +87,14 @@ pub fn draining_refusal() -> Refusal {
         .with_retry_after_ms(Some(DRAINING_RETRY_AFTER_MS))
 }
 
-// D-API-05 (SRD PRL-01, PRL-03, DSC-07): where the relay role (D-PRL-01..06) plugs in.
+// D-API-05 (SRD PRL-01, PRL-03, DSC-07): where the relay (D-PRL-01..04, D-PRL-09) plugs in.
 /// Runs the control stream of one tunnel connection.
 ///
-/// Without a hook a tunnel carries request streams only, as a v1 tunnel does. The relay role
-/// (`crate::control::RelayRole`) implements it: it opens the control stream with `open_bi` on
+/// Without a hook a tunnel carries request streams only, as a v1 tunnel does, and as every pool
+/// proxy's tunnel does from protocol version 4. The pool relay (`crate::relay::Relay`)
+/// implements it: it opens the control stream with `open_bi` on
 /// [`ControlContext::connection`] (the first stream this client opens after the handshake),
-/// sends `poolHello` and state, `tokenRefresh` before the token expires (D-SEC-03), cancels
+/// sends `poolHello` and the pool's state, `tokenRefresh` before the token expires (D-SEC-03), cancels
 /// [`ControlContext::drain`] on `goAway` (D-SG-21), and finishes the stream when
 /// [`ControlContext::closing`] is cancelled.
 ///

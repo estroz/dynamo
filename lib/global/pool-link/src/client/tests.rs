@@ -5,8 +5,8 @@
 //! with a test certificate that speaks Stargate's side of the handshake and of raw QUIC request
 //! streams (nvcf `stargate/src/tunnel/reverse/handshake.rs`, `raw_quic.rs`, `body.rs`).
 //!
-//! The harness (`TestStargate`, `Peer`, `connect`, `serve`, `Echo`, ...) is shared with the relay
-//! role's tests (`crate::control`).
+//! The harness (`TestStargate`, `Peer`, `connect`, `serve`, `Echo`, ...) is shared with the
+//! relay's tests (`crate::relay`).
 //!
 //! The compatibility test reads the client's handshake with the generated reader of the released
 //! v0.19.2 `quic.capnp` and answers with its writer, as a released Stargate does.

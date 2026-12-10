@@ -5,7 +5,7 @@
 //! DSC-05, OBS-11).
 //!
 //! Every [`crate::client::TunnelConnection`] that serves a session with a Stargate ID adds the ID
-//! for as long as it serves; the relay role (`crate::control`) reads the set and announces it in
+//! for as long as it serves; the relay (`crate::relay`) reads the set and announces it in
 //! `poolHello.connectedStargates` on every control stream, re-announcing when it changes. Stargate
 //! IDs (`<region>/<pod>`, D-DSC-01) are opaque strings here.
 //!

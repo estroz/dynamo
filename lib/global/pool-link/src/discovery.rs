@@ -7,7 +7,7 @@
 //! [`Discovery`] follows the list from the environment's one seed with WatchStargates v2;
 //! [`TunnelSet`] keeps one [`crate::client::ReplicaTunnel`] per listed replica that is not
 //! draining, all from one [`crate::client::TunnelClient`], so they share its token provider, its
-//! control-stream hook (the relay role, [`crate::control::RelayRole`]) and its
+//! control-stream hook (the relay's, [`crate::relay::Relay`]; a pool proxy has none) and its
 //! [`crate::client::ConnectedStargates`].
 //!
 //! Implements:
@@ -81,9 +81,10 @@
 //! tokio::join!(discovery.run(shutdown.clone()), tunnels.run(shutdown.clone()));
 //! ```
 //!
-//! Readiness (D-PXY-05): unready until an entry of `RelayRole::status` first becomes `Member`,
-//! then the proxy's own state only (a sticky gate), so an outage of the list or of Stargate never
-//! makes the pool NotReady.
+//! Readiness (D-PRL-09): a relay is unready until an entry of `Relay::status` first becomes
+//! `Member` ([`crate::relay::Relay::has_joined`]), then ready whatever happens (a sticky gate), so
+//! an outage of the list or of Stargate never makes the relay NotReady. A pool proxy (no control
+//! stream) gates on its tunnels instead.
 //!
 //! TLS provider: the seed's channel uses the process's default rustls provider when one is
 //! installed, else ring (tonic's `tls-ring`, as this crate's QUIC client). In Pylon, whose tonic

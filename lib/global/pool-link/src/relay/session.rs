@@ -1,22 +1,35 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! One control stream of the relay role: announce, publish, refresh, answer (SDD 3.6, D-PRL-01
-//! to D-PRL-03; SDD 3.8, D-API-05; SDD 4.7, D-SEC-03), and follow the pool's drain as this
-//! stream's Stargate replica sends it (SDD 3.4, D-SG-23; SDD 3.5, D-PXY-06).
+//! One control stream of the relay: announce, publish the pool's state, refresh the token,
+//! answer (SDD 3.6, D-PRL-01 to D-PRL-04, D-PRL-09; SDD 3.8, D-API-05; SDD 4.7, D-SEC-03), and
+//! follow the pool's drain as this stream's Stargate replica sends it (SDD 3.4, D-SG-23).
 //!
 //! The rules of the Stargate side this follows are in nvcf
-//! `src/libraries/rust/stargate/docs/pool-control-stream.md` ("What a Pool Proxy Must Send") and
-//! `crates/stargate/src/tunnel/reverse/control.rs`: every proxy frame gets an `ack`, in order; a
-//! frame is applied only if its revision is newer than the stream's (an empty `stateUpdate` may
-//! repeat it); a `stateUpdate` from a replica that is not a member is rejected with
-//! `not a member: send poolHello first`.
+//! `src/libraries/rust/stargate/docs/pool-control-stream.md` and
+//! `crates/stargate/src/tunnel/reverse/control.rs`: every sender frame gets an `ack`, in order; a
+//! frame is applied only if its revision is newer than the stream's (an empty update may repeat
+//! it); a state frame from a replica that is not a member is rejected with
+//! `not a member: send poolHello first`. Protocol version 4 replaces the proxies' `stateUpdate`
+//! with the relay's `poolState` (D-PRL-09) and adds `joined` to the hello's ack (D-PRL-03, Q-12).
 //!
-//! Events (a load change, a declaration change, a timer) only record what the stream wants to
-//! send; [`Session::pump`] sends it while fewer than [`MAX_UNANSWERED_FRAMES`] frames wait for
-//! their ack. Stargate handles a stream's frames one at a time, so pacing on its acks bounds what
-//! a slow Stargate has to work through, and state that changes meanwhile is sent once, as the
-//! latest value per model, when a slot frees.
+//! Events (a feed report, a change of the pool-wide state, a declaration change, a timer) only
+//! record what the stream wants to send; [`Session::pump`] sends it while fewer than
+//! [`MAX_UNANSWERED_FRAMES`] frames wait for their ack. Stargate handles a stream's frames one at
+//! a time, so pacing on its acks bounds what a slow Stargate has to work through, and state that
+//! changes meanwhile is sent once, as the latest value, when a slot frees. A full state larger
+//! than one frame ([`ENTRIES_PER_FRAME`]) goes out as consecutive frames, which may exceed the
+//! window by the extra frames.
+//!
+//! What a stream publishes, as deltas against what it sent before (D-PRL-09, D-PRL-04):
+//! - the roster, when it changes and with every full state;
+//! - a proxy replica's whole entry when its accounting or incarnation changed (or in a full
+//!   state); otherwise, at the heartbeat, an entry without models that only advances its time,
+//!   when its proxy reported again;
+//! - a model's pool-level entry when a value changed, and at the heartbeat when only its times
+//!   advanced;
+//! - at least one frame per heartbeat (an empty one renews the stream's liveness), and the full
+//!   state after every `poolHello`, on `joined`, and every [`crate::relay::RelayTiming::full_refresh`].
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::future::Future;
@@ -24,22 +37,24 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use tokio::sync::watch;
 use tokio::time::Instant;
 use tracing::{debug, info, warn};
 
 use crate::auth::refresh_time;
 use crate::client::{BackoffConfig, ControlContext, jittered_delay, random_unit};
-use crate::control::role::{
-    Counters, MemberState, NO_DECLARATION, RolePhase, Shared, is_higher_generation,
+use crate::relay::role::{
+    Counters, MemberState, NO_DECLARATION, RelayPhase, Shared, is_higher_generation,
 };
-use crate::state::PoolShare;
-use crate::wire::ProtocolError;
+use crate::relay::sources::PoolSnapshot;
+use crate::state::{ModelState, ModelStats, ModelStatus, same_model_values};
 use crate::wire::control::{
-    ControlFrame, Drain, ModelState, ModelStatus, PoolHello, StateUpdate, TokenRefresh, Withdraw,
-    read_control_frame, write_control_frame,
+    Ack, ControlFrame, Drain, MAX_PROXY_STATES_PER_FRAME, PoolHello, PoolModelState, PoolState,
+    ProxyState, RoleState, TokenRefresh, Withdraw, read_control_frame, write_control_frame,
 };
+use crate::wire::{ProtocolError, RELAY_PROTOCOL_VERSION};
 
-/// Prefix of Stargate's rejection of a `stateUpdate` from a replica that is not a member
+/// Prefix of Stargate's rejection of a state frame from a replica that is not a member
 /// (nvcf `tunnel/reverse/control.rs`: `not a member: send poolHello first`).
 pub(crate) const NOT_A_MEMBER: &str = "not a member";
 
@@ -54,14 +69,21 @@ const CREDENTIAL_REVOKED: &str = "credential revoked";
 pub const MAX_UNANSWERED_FRAMES: usize = 4;
 
 /// Heartbeat intervals without an ack, while frames wait, after which Stargate counts as
-/// unresponsive (with [`crate::control::RelayTiming::unresponsive_after`] as the floor).
+/// unresponsive (with [`crate::relay::RelayTiming::unresponsive_after`] as the floor).
 const UNRESPONSIVE_HEARTBEATS: u32 = 3;
+
+// D-SG-17 (SRD SEC-L2-08), D-PRL-09 (SRD PRL-04): frames the reader accepts.
+/// Most model entries the relay puts in one `poolState` frame (256; a quarter of the reader's
+/// [`crate::wire::control::MAX_STATE_ENTRIES_PER_FRAME`]): with full stats an entry is about
+/// 300 bytes, so a frame stays far below the control-frame cap. One proxy replica's entry is never
+/// split (it is whole by definition); it takes a frame of its own when it has more models.
+pub(crate) const ENTRIES_PER_FRAME: usize = 256;
 
 // D-PRL-01 (SRD PRL-01, DSC-04), D-SEC-05 (SRD PSA-08, PSA-09, PSA-10, DSC-10), D-SEC-07 (SRD
 // PSA-11), D-PRL-02 (SRD PRL-02, DSC-07): refusals a retry cannot fix.
 /// Prefixes of `poolHello` refusals that announcing again cannot fix: the identity, the routing
 /// key, the declaration or the incarnation is wrong, or the pool was withdrawn (Stargate holds its
-/// tombstone: [`POOL_WITHDRAWN`], which also withdraws the role) (nvcf `tunnel/reverse/control.rs`
+/// tombstone: [`POOL_WITHDRAWN`], which also withdraws the relay) (nvcf `tunnel/reverse/control.rs`
 /// `on_hello`, `routing_state/pool_view.rs` `AdmitRefusal`). Any other refusal is retried with
 /// backoff: `membership ended while joining; send poolHello again`; `pool already registers
 /// over the registration stream` (a migration in progress); and `pool is a member under another
@@ -139,15 +161,105 @@ fn unix_ms(time: SystemTime) -> u64 {
         .unwrap_or(0)
 }
 
-/// Whether two shares report the same state: observation times aside, which change with every
-/// sample and are refreshed by heartbeats anyway (D-SG-07).
-fn same_state(a: &PoolShare, b: &PoolShare) -> bool {
-    let values = |share: &PoolShare| {
-        let mut stats = share.stats.clone();
+// D-PRL-03 (SRD PRL-03, PRL-06): a change is a change of value, not of observation time.
+/// Whether two stats report the same values, the engine's own time aside.
+fn same_stats(a: &Option<ModelStats>, b: &Option<ModelStats>) -> bool {
+    let values = |stats: &Option<ModelStats>| {
+        let mut stats = stats.clone().unwrap_or_default();
         stats.stats_observed_at_unix_ms = None;
-        (share.status, share.admission, stats)
+        stats
     };
     values(a) == values(b)
+}
+
+/// Whether two pool-level entries report the same values: observation times aside.
+fn same_pool_values(a: &PoolModelState, b: &PoolModelState) -> bool {
+    a.model == b.model
+        && a.status == b.status
+        && same_stats(&a.total, &b.total)
+        && a.roles.len() == b.roles.len()
+        && a.roles
+            .iter()
+            .zip(&b.roles)
+            .all(|(a, b)| a.role == b.role && same_stats(&a.stats, &b.stats))
+}
+
+/// Whether two pool-level entries with the same values differ in an observation time.
+fn pool_times_differ(a: &PoolModelState, b: &PoolModelState) -> bool {
+    let times = |entry: &PoolModelState| {
+        (
+            entry.status_observed_at_unix_ms,
+            entry.total_observed_at_unix_ms,
+            entry
+                .roles
+                .iter()
+                .map(|role: &RoleState| role.observed_at_unix_ms)
+                .collect::<Vec<_>>(),
+        )
+    };
+    times(a) != times(b)
+}
+
+/// What a stream last sent about one proxy replica.
+#[derive(Debug, Clone)]
+struct SentProxy {
+    incarnation: Option<u64>,
+    observed_at_unix_ms: Option<u64>,
+    models: Vec<ModelState>,
+}
+
+/// What a stream has published; Stargate keeps it until a later entry, a roster without the
+/// proxy replica, or a `poolHello` without the model.
+#[derive(Debug, Default)]
+struct Published {
+    roster: Option<Vec<String>>,
+    proxies: BTreeMap<String, SentProxy>,
+    models: BTreeMap<String, PoolModelState>,
+}
+
+// D-PRL-09 (SRD PRL-04), D-SG-17 (SRD SEC-L2-08): a large state in several frames, each a valid
+// delta.
+/// Splits a publication into frames of at most [`ENTRIES_PER_FRAME`] model entries and
+/// [`MAX_PROXY_STATES_PER_FRAME`] proxy entries; the roster goes in the first. Returns no frame
+/// when there is nothing to send.
+fn chunk(
+    roster: Option<Vec<String>>,
+    proxies: Vec<ProxyState>,
+    models: Vec<PoolModelState>,
+    observed_at_unix_ms: u64,
+) -> Vec<PoolState> {
+    let fresh = || PoolState {
+        observed_at_unix_ms: Some(observed_at_unix_ms),
+        ..PoolState::default()
+    };
+    let mut frames = Vec::new();
+    let mut current = PoolState { roster, ..fresh() };
+    let mut entries = 0;
+    for proxy in proxies {
+        let count = proxy.models.as_ref().map_or(0, Vec::len);
+        if !current.proxies.is_empty()
+            && (entries + count > ENTRIES_PER_FRAME
+                || current.proxies.len() == MAX_PROXY_STATES_PER_FRAME)
+        {
+            frames.push(std::mem::replace(&mut current, fresh()));
+            entries = 0;
+        }
+        entries += count;
+        current.proxies.push(proxy);
+    }
+    for model in models {
+        let count = 1 + model.roles.len();
+        if entries + count > ENTRIES_PER_FRAME && !current.is_heartbeat() {
+            frames.push(std::mem::replace(&mut current, fresh()));
+            entries = 0;
+        }
+        entries += count;
+        current.models.push(model);
+    }
+    if !current.is_heartbeat() {
+        frames.push(current);
+    }
+    frames
 }
 
 /// A frame sent and not answered yet, with the stream's epoch when it was sent
@@ -165,10 +277,11 @@ enum Sent {
         models: BTreeSet<String>,
         /// The declaration generation announced.
         generation: Option<u64>,
+        /// The full state followed it, so a `joined` ack needs none more.
+        full_follows: bool,
     },
     State {
         revision: u64,
-        draining_report: bool,
     },
     Withdraw,
     TokenRefresh {
@@ -180,22 +293,25 @@ impl Sent {
     fn kind(&self) -> &'static str {
         match self {
             Self::Hello { .. } => "pool_hello",
-            Self::State { .. } => "state_update",
+            Self::State { .. } => "pool_state",
             Self::Withdraw => "withdraw",
             Self::TokenRefresh { .. } => "token_refresh",
         }
     }
 }
 
-/// What a `stateUpdate` carries, in increasing order of strength: wanting a stronger one
-/// includes the weaker.
+/// What a `poolState` publication carries, in increasing order of strength: wanting a stronger
+/// one includes the weaker.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Publish {
-    /// Changed models, or an empty update if none (it renews freshness).
-    Heartbeat,
-    /// Models whose state differs from what this stream last sent; nothing if none.
+    /// Entries whose values differ from what this stream last sent; nothing if none.
     Changes,
-    /// Every declared model.
+    /// The changes, plus time-only entries for the proxy replicas and models whose observation
+    /// times advanced, or an empty update if there is nothing (it renews the stream's liveness).
+    /// Sent every heartbeat, whatever changes went out meanwhile, so an idle proxy replica's
+    /// state stays fresh at Stargate while another one changes constantly.
+    Heartbeat,
+    /// Everything: the roster, every reporting proxy replica, every declared model.
     Full,
 }
 
@@ -225,10 +341,11 @@ enum End {
     Unresponsive(Duration),
 }
 
-// D-API-05 (SRD PRL-01, PRL-03, DSC-04, DSC-07): one control stream per v2 connection.
+// D-API-05 (SRD PRL-01, PRL-03, DSC-04, DSC-07), D-PRL-09 (SRD PRL-01): one control stream per
+// connection of protocol version 4 or later.
 /// Runs the control stream of one connection until the connection's serving ends. When the
 /// stream ends any other way (Stargate ended it, stopped answering, or it failed), drains the
-/// tunnel so the replica redials with backoff and a new stream.
+/// tunnel so the relay redials with backoff and a new stream.
 pub(crate) async fn run_session(shared: Arc<Shared>, ctx: ControlContext) {
     let id = shared.register_session();
     let stargate = ctx
@@ -236,13 +353,32 @@ pub(crate) async fn run_session(shared: Arc<Shared>, ctx: ControlContext) {
         .stargate_id
         .clone()
         .unwrap_or_else(|| ctx.session.target.server_name.clone());
-    shared.set_status(id, &stargate, MemberState::Joining);
     let mut registration = Registration {
         shared: shared.clone(),
         id,
         stargate: stargate.clone(),
         kept: None,
     };
+    // D-PRL-09 (SRD PRL-01): `poolState` exists from version 4; the client refuses versions 2 and
+    // 3, so this holds unless a Stargate selects a version this build does not know.
+    if ctx.session.protocol_version < RELAY_PROTOCOL_VERSION {
+        let reason = format!(
+            "Stargate speaks tunnel protocol {}; the relay needs {RELAY_PROTOCOL_VERSION}",
+            ctx.session.protocol_version
+        );
+        warn!(stargate_id = %stargate, reason, "not opening a control stream");
+        shared.update_session(id, |report| report.withdraw_reported = true);
+        shared.set_status(
+            id,
+            &stargate,
+            MemberState::NotMember {
+                reason: reason.clone(),
+            },
+        );
+        registration.kept = Some(MemberState::NotMember { reason });
+        return;
+    }
+    shared.set_status(id, &stargate, MemberState::Joining);
     let opened = tokio::select! {
         biased;
         () = ctx.closing.cancelled() => None,
@@ -284,9 +420,8 @@ pub(crate) async fn run_session(shared: Arc<Shared>, ctx: ControlContext) {
             ctx.drain.cancel();
             registration.kept = Some(not_member(reason));
         }
-        // D-PRL-03 (SRD PRL-06), D-PXY-06 (SRD PXY-09): a Stargate that stopped answering gets no
-        // new work from this replica; the tunnel drains (new streams refused, in-flight ones
-        // finish) and is redialed with backoff.
+        // D-PRL-03 (SRD PRL-06): a Stargate that stopped answering is left; the tunnel drains and
+        // is redialed with backoff.
         End::Unresponsive(bound) => {
             Counters::bump(&shared.counters.unresponsive);
             warn!(
@@ -300,7 +435,7 @@ pub(crate) async fn run_session(shared: Arc<Shared>, ctx: ControlContext) {
     }
 }
 
-/// A session's entries in the role's lifecycle reports and status, removed when the session
+/// A session's entries in the relay's lifecycle reports and status, removed when the session
 /// ends, also when the client aborts it (after its close linger): a lifecycle call must not wait
 /// for a stream that is gone.
 struct Registration {
@@ -324,14 +459,17 @@ impl Drop for Registration {
 struct Session {
     shared: Arc<Shared>,
     id: u64,
-    /// Key of this stream in [`crate::control::RelayRole::status`].
+    /// Key of this stream in [`crate::relay::Relay::status`].
     stargate: String,
     ctx: ControlContext,
     send: quinn::SendStream,
+    /// The pool-wide state, read at every publication.
+    source: watch::Receiver<PoolSnapshot>,
     heartbeat: Duration,
     /// No ack for this long while frames wait: Stargate is unresponsive.
     liveness: Duration,
-    /// Frames sent and not answered yet, oldest first; at most [`MAX_UNANSWERED_FRAMES`].
+    /// Frames sent and not answered yet, oldest first; at most [`MAX_UNANSWERED_FRAMES`] (a
+    /// state of several frames may exceed it by its extra frames).
     awaiting: VecDeque<Awaiting>,
     /// Rejoins so far ([`Self::rejoin`]). An answer to a frame sent in an earlier epoch is about
     /// the withdrawn announcement, which Stargate dropped at the `withdraw`: it no longer counts.
@@ -339,9 +477,8 @@ struct Session {
     /// Since when frames have waited without an ack (reset by every ack).
     waiting_since: Option<Instant>,
     wants: Wants,
-    /// What this stream last published per model; Stargate keeps it until a later entry or a
-    /// `poolHello` without the model.
-    published: BTreeMap<String, PoolShare>,
+    /// What this stream has published.
+    published: Published,
     /// Models of the last `poolHello` sent.
     announced: BTreeSet<String>,
     /// Models of the last `poolHello` Stargate accepted.
@@ -351,8 +488,8 @@ struct Session {
     last_hello_revision: u64,
     /// The declaration generation of the last `poolHello` sent on this stream.
     announced_generation: Option<u64>,
-    /// Stargate counts this replica a member: a hello was accepted and no "not a member" came
-    /// since.
+    /// Stargate counts this relay replica a member: a hello was accepted and no "not a member"
+    /// came since.
     member: bool,
     state: MemberState,
     /// Stargate's reason for refusing the announcement for good: nothing is announced on this
@@ -360,8 +497,13 @@ struct Session {
     refusal: Option<String>,
     hello_retry_at: Option<Instant>,
     hello_failures: u32,
+    /// When the last state frame went out (change-driven publications are coalesced from it).
     last_update_at: Instant,
+    /// When the last heartbeat (or full) publication went out.
+    last_refresh_at: Instant,
     coalesce_until: Option<Instant>,
+    /// When the next full state is due (D-PRL-03, Q-12); `None` until the first one went out.
+    full_refresh_at: Option<Instant>,
     /// Expiry of the credential Stargate holds for this stream: the handshake's token, then each
     /// refreshed one it accepted.
     token_expires_at: Option<SystemTime>,
@@ -378,6 +520,9 @@ struct Session {
     /// The latest `drain` this stream's Stargate replica sent (D-SG-23); not draining until one
     /// says so.
     drain: Drain,
+    /// When this stream received the `drain` that started the current drain, Unix ms: the
+    /// observation time of the `draining` status it reports.
+    drain_since_unix_ms: u64,
 }
 
 impl Session {
@@ -394,19 +539,21 @@ impl Session {
             .unwrap_or(shared.timing.default_heartbeat);
         let liveness = (heartbeat * UNRESPONSIVE_HEARTBEATS).max(shared.timing.unresponsive_after);
         let token_expires_at = ctx.session.token_expires_at;
+        let source = shared.source.clone();
         Self {
             shared,
             id,
             stargate,
             ctx,
             send,
+            source,
             heartbeat,
             liveness,
             awaiting: VecDeque::new(),
             epoch: 0,
             waiting_since: None,
             wants: Wants::default(),
-            published: BTreeMap::new(),
+            published: Published::default(),
             announced: BTreeSet::new(),
             accepted: BTreeSet::new(),
             last_hello: None,
@@ -418,7 +565,9 @@ impl Session {
             hello_retry_at: None,
             hello_failures: 0,
             last_update_at: Instant::now(),
+            last_refresh_at: Instant::now(),
             coalesce_until: None,
+            full_refresh_at: None,
             token_expires_at,
             next_token_check: None,
             token_in_flight: false,
@@ -427,10 +576,11 @@ impl Session {
             withdrawn: false,
             went_away: false,
             drain: Drain::default(),
+            drain_since_unix_ms: 0,
         }
     }
 
-    fn phase(&self) -> RolePhase {
+    fn phase(&self) -> RelayPhase {
         self.shared.phase.borrow().clone()
     }
 
@@ -455,11 +605,13 @@ impl Session {
     async fn run(&mut self, recv: quinn::RecvStream) -> End {
         let mut declaration = self.shared.declaration.subscribe();
         let mut phase = self.shared.phase.subscribe();
-        let mut load = self.shared.load_version.subscribe();
+        let mut load = self.shared.combiner.subscribe();
+        let mut source = self.shared.source.clone();
         let mut connected = self.shared.connected.subscribe();
         declaration.mark_unchanged();
         phase.mark_unchanged();
         load.mark_unchanged();
+        source.mark_unchanged();
         connected.current();
         let mut read = read_frame(recv);
         self.start();
@@ -467,8 +619,9 @@ impl Session {
             if let Err(end) = self.pump().await {
                 return end;
             }
-            let heartbeat_at =
-                (!self.quiet && self.can_publish()).then(|| self.last_update_at + self.heartbeat);
+            let publishing = !self.quiet && self.can_publish();
+            let heartbeat_at = publishing.then(|| self.last_refresh_at + self.heartbeat);
+            let full_refresh_at = self.full_refresh_at.filter(|_| publishing);
             let unresponsive_at = self.waiting_since.map(|since| since + self.liveness);
             tokio::select! {
                 biased;
@@ -513,32 +666,38 @@ impl Session {
                     want(&mut self.wants.hello, Publish::Changes);
                 }
                 _ = connected.changed() => want(&mut self.wants.hello, Publish::Changes),
-                // D-PRL-03 (SRD PRL-03, PRL-06): changes are sent at most once per coalescing
-                // window, measured from the last update (Pylon's `stats_update_coalesce`): the
-                // first change after a quiet period goes out at once.
+                // D-PRL-03 (SRD PRL-03, PRL-06), D-PRL-09 (SRD PRL-10): changes (a feed report, the
+                // roster, the pool-wide state) are sent at most once per coalescing window,
+                // measured from the last update: the first change after a quiet period goes out
+                // at once.
                 Ok(()) = load.changed(), if self.coalesce_until.is_none() => {
                     load.mark_unchanged();
-                    let send_at = self.last_update_at + self.shared.timing.coalesce;
-                    if Instant::now() >= send_at {
-                        want(&mut self.wants.state, Publish::Changes);
-                    } else {
-                        self.coalesce_until = Some(send_at);
-                    }
+                    self.on_change();
+                }
+                Ok(()) = source.changed(), if self.coalesce_until.is_none() => {
+                    source.mark_unchanged();
+                    self.on_change();
                 }
                 () = sleep_until_or_pending(self.coalesce_until) => {
                     self.coalesce_until = None;
                     // Everything changed until now is in this sample.
                     load.mark_unchanged();
+                    source.mark_unchanged();
                     want(&mut self.wants.state, Publish::Changes);
                 }
                 () = sleep_until_or_pending(heartbeat_at) => {
                     if self.awaiting.len() >= MAX_UNANSWERED_FRAMES {
-                        // No extra heartbeat while the window is full: the update that goes
-                        // out when an ack frees a slot renews freshness.
-                        self.last_update_at = Instant::now();
-                    } else {
-                        want(&mut self.wants.state, Publish::Heartbeat);
+                        // No extra heartbeat while the window is full: the one that goes out
+                        // when an ack frees a slot carries the refreshed times.
+                        self.last_refresh_at = Instant::now();
                     }
+                    want(&mut self.wants.state, Publish::Heartbeat);
+                }
+                // D-PRL-03 (SRD PRL-03), Q-12: the periodic full state, a safety net against any
+                // divergence of Stargate's copy.
+                () = sleep_until_or_pending(full_refresh_at) => {
+                    self.full_refresh_at = None;
+                    want(&mut self.wants.state, Publish::Full);
                 }
                 () = sleep_until_or_pending(self.next_token_check) => {
                     self.next_token_check = None;
@@ -553,14 +712,24 @@ impl Session {
         }
     }
 
-    // D-PRL-01 (SRD PRL-01, DSC-04), D-PRL-03 (SRD PRL-03): hello, then every model's state.
+    /// A value changed: wants the changes, at once or when the coalescing window ends.
+    fn on_change(&mut self) {
+        let send_at = self.last_update_at + self.shared.timing.coalesce;
+        if Instant::now() >= send_at {
+            want(&mut self.wants.state, Publish::Changes);
+        } else {
+            self.coalesce_until = Some(send_at);
+        }
+    }
+
+    // D-PRL-01 (SRD PRL-01, DSC-04), D-PRL-03 (SRD PRL-03): hello, then the full state.
     fn start(&mut self) {
         // D-PRL-02 (SRD PRL-02, DSC-07), D-DEP-12 (SRD MDL-16, OBS-11): the status reason, read
-        // with the phase it explains. A role that has had no declaration yet withdrew nothing: its
+        // with the phase it explains. A relay that has had no declaration yet withdrew nothing: its
         // streams read `NO_DECLARATION` (code `other`), never `pool withdrawn`.
         let withdrawn = {
             let phase = self.shared.phase.borrow();
-            matches!(*phase, RolePhase::Withdrawn { .. }).then(|| {
+            matches!(*phase, RelayPhase::Withdrawn { .. }).then(|| {
                 if self.shared.is_undeclared() {
                     NO_DECLARATION
                 } else {
@@ -573,10 +742,8 @@ impl Session {
             // withdraw.
             self.quiet = true;
             self.withdrawn = true;
-            self.shared.update_session(self.id, |report| {
-                report.withdraw_reported = true;
-                report.draining_reported = true;
-            });
+            self.shared
+                .update_session(self.id, |report| report.withdraw_reported = true);
             self.set_state(MemberState::NotMember {
                 reason: reason.to_owned(),
             });
@@ -678,6 +845,7 @@ impl Session {
         let sent = Sent::Hello {
             models: models.clone(),
             generation,
+            full_follows: publish == Publish::Full,
         };
         self.write(ControlFrame::PoolHello(hello), sent).await?;
         Counters::bump(&self.shared.counters.hellos);
@@ -688,112 +856,177 @@ impl Session {
         }
         self.announced = models;
         let announced = &self.announced;
-        self.published.retain(|model, _| announced.contains(model));
+        self.published
+            .models
+            .retain(|model, _| announced.contains(model));
         if publish == Publish::Full {
-            self.published.clear();
+            self.published = Published::default();
         }
         want(&mut self.wants.state, publish.max(Publish::Changes));
         Ok(())
     }
 
-    // D-PRL-03 (SRD PRL-03, PRL-06, PRL-10), D-PRL-05 (SRD PRL-07, PRL-09), D-PRL-08 (SRD PRL-03,
-    // SEL-04): state from the load source; unknown stays unknown.
+    // D-SG-23 (SRD MDL-07, DSC-11, UC-3): while this stream's Stargate replica drains the pool, an
+    // active model is reported draining to it; an inactive or unknown one stays so (Stargate routes
+    // continuing turns to a draining model during a pool drain).
+    /// `status` as this stream reports it: `Draining` for an active model while its Stargate
+    /// replica drains the pool, with the time the drain arrived.
+    fn drained(
+        &self,
+        status: Option<ModelStatus>,
+        observed: Option<u64>,
+    ) -> (Option<ModelStatus>, Option<u64>) {
+        if self.drain.draining && status == Some(ModelStatus::Active) {
+            (Some(ModelStatus::Draining), Some(self.drain_since_unix_ms))
+        } else {
+            (status, observed)
+        }
+    }
+
+    // D-PRL-09 (SRD PRL-03, PRL-04, PRL-07, PRL-10), D-PRL-04 (SRD PRL-04), D-PRL-03 (SRD PRL-03,
+    // PRL-06), D-PRL-08 (SRD SEL-04): the pool keyed by proxy replica, as deltas; unknown stays
+    // unknown.
+    /// Publishes what `publish` asks for (see the module docs), in as many `poolState` frames as
+    /// it takes; nothing for [`Publish::Changes`] when nothing changed.
     async fn publish(&mut self, publish: Publish) -> Result<(), End> {
-        let draining = match self.phase() {
-            RolePhase::Withdrawn { .. } => return Ok(()),
-            RolePhase::ReplicaDraining => true,
-            RolePhase::Serving => false,
-        };
-        let pool_draining = self.drain.draining;
-        let now_ms = unix_ms(SystemTime::now());
-        let mut shares: BTreeMap<String, PoolShare> = BTreeMap::new();
-        for share in self.shared.load.shares() {
-            shares.entry(share.model.clone()).or_insert(share);
-        }
-        let mut entries = Vec::new();
-        for model in &self.announced {
-            let mut share = shares
-                .remove(model)
-                .unwrap_or_else(|| PoolShare::unknown(model.clone()));
-            if draining {
-                // D-PRL-02 (SRD PRL-02), D-PXY-06 (SRD PXY-09): the replica's own drain is its
-                // models' status, never a pool-wide frame.
-                share.status = Some(ModelStatus::Draining);
-                share.state_observed_at_unix_ms = Some(now_ms);
-            } else if pool_draining && share.status == Some(ModelStatus::Active) {
-                // D-SG-23 (SRD MDL-07, DSC-11), D-PXY-06 (SRD PXY-09, MDL-09): this stream's
-                // Stargate drains the pool: an active model is reported draining to it. An
-                // inactive or unknown one stays so (Stargate routes continuing turns to a
-                // draining model during a pool drain). Admission is unchanged.
-                share.status = Some(ModelStatus::Draining);
-                share.state_observed_at_unix_ms = Some(now_ms);
-            }
-            let changed = publish == Publish::Full
-                || self
-                    .published
-                    .get(model)
-                    .is_none_or(|previous| !same_state(previous, &share));
-            if changed {
-                self.published.insert(model.clone(), share.clone());
-                entries.push(ModelState::from(share));
-            }
-        }
-        if entries.is_empty() && publish != Publish::Heartbeat {
+        if matches!(self.phase(), RelayPhase::Withdrawn { .. }) {
             return Ok(());
         }
-        // The declaration holds at most MAX_MODELS_PER_FRAME models, so one frame carries them.
-        let revision = self.shared.next_revision();
-        let empty = entries.is_empty();
-        let update = StateUpdate {
-            revision,
-            models: entries,
-            observed_at_unix_ms: Some(now_ms),
-        };
-        let sent = Sent::State {
-            revision,
-            draining_report: draining && publish == Publish::Full,
-        };
-        self.write(ControlFrame::StateUpdate(update), sent).await?;
-        Counters::bump(if empty {
-            &self.shared.counters.heartbeats
+        let full = publish == Publish::Full;
+        let refresh = publish >= Publish::Heartbeat;
+        let now_ms = unix_ms(SystemTime::now());
+        let snapshot = self.source.borrow().clone();
+        let view = self
+            .shared
+            .combiner
+            .view(Instant::now(), &snapshot, &self.announced);
+
+        // D-PXY-15 (SRD PXY-07): the roster; a proxy replica that left it is dropped at Stargate.
+        let roster = view.roster.clone().unwrap_or_default();
+        let send_roster = if full {
+            true
         } else {
-            &self.shared.counters.state_updates
-        });
-        self.last_update_at = Instant::now();
+            view.roster.is_some() && self.published.roster.as_ref() != Some(&roster)
+        };
+
+        // D-PRL-04 (SRD PRL-04): each proxy replica's state, whole, or its time alone.
+        let mut proxies = Vec::new();
+        for (replica_id, proxy) in &view.proxies {
+            let models: Vec<ModelState> = proxy
+                .models
+                .iter()
+                .filter(|state| self.announced.contains(&state.model))
+                .map(|state| {
+                    let (status, observed) =
+                        self.drained(state.status, state.state_observed_at_unix_ms);
+                    ModelState {
+                        status,
+                        state_observed_at_unix_ms: observed,
+                        ..state.clone()
+                    }
+                })
+                .collect();
+            let sent = self.published.proxies.get(replica_id);
+            let whole = full
+                || sent.is_none_or(|sent| {
+                    sent.incarnation != proxy.incarnation
+                        || !same_model_values(&sent.models, &models)
+                });
+            let advanced =
+                sent.is_some_and(|sent| sent.observed_at_unix_ms != proxy.observed_at_unix_ms);
+            if !(whole || refresh && advanced) {
+                continue;
+            }
+            proxies.push(ProxyState {
+                replica_id: replica_id.clone(),
+                incarnation: proxy.incarnation,
+                observed_at_unix_ms: proxy.observed_at_unix_ms,
+                models: whole.then(|| models.clone()),
+            });
+            self.published.proxies.insert(
+                replica_id.clone(),
+                SentProxy {
+                    incarnation: proxy.incarnation,
+                    observed_at_unix_ms: proxy.observed_at_unix_ms,
+                    models,
+                },
+            );
+        }
+        self.published
+            .proxies
+            .retain(|replica_id, _| view.proxies.contains_key(replica_id));
+
+        // D-PRL-09 (SRD PRL-03, PRL-07): per declared model, status, total and roles.
+        let mut models = Vec::new();
+        for model in &self.announced {
+            let mut entry = view.models.get(model).cloned().unwrap_or(PoolModelState {
+                model: model.clone(),
+                ..PoolModelState::default()
+            });
+            (entry.status, entry.status_observed_at_unix_ms) =
+                self.drained(entry.status, entry.status_observed_at_unix_ms);
+            let sent = self.published.models.get(model);
+            let changed = full || sent.is_none_or(|sent| !same_pool_values(sent, &entry));
+            let advanced = sent.is_some_and(|sent| pool_times_differ(sent, &entry));
+            if changed || (refresh && advanced) {
+                self.published.models.insert(model.clone(), entry.clone());
+                models.push(entry);
+            }
+        }
+
+        let roster = send_roster.then_some(roster);
+        if let Some(roster) = &roster {
+            self.published.roster = Some(roster.clone());
+        }
+        let mut frames = chunk(roster, proxies, models, now_ms);
+        if frames.is_empty() {
+            if !refresh {
+                return Ok(());
+            }
+            // A heartbeat with nothing to say renews the stream's liveness.
+            frames.push(PoolState {
+                observed_at_unix_ms: Some(now_ms),
+                ..PoolState::default()
+            });
+        }
+        for mut frame in frames {
+            let revision = self.shared.next_revision();
+            frame.revision = revision;
+            let heartbeat = frame.is_heartbeat();
+            self.write(ControlFrame::PoolState(frame), Sent::State { revision })
+                .await?;
+            Counters::bump(if heartbeat {
+                &self.shared.counters.heartbeats
+            } else {
+                &self.shared.counters.pool_states
+            });
+        }
+        let now = Instant::now();
+        self.last_update_at = now;
+        if refresh {
+            self.last_refresh_at = now;
+        }
+        if full {
+            Counters::bump(&self.shared.counters.full_states);
+            self.full_refresh_at = Some(now + self.shared.timing.full_refresh);
+        }
         Ok(())
     }
 
     fn on_phase(&mut self) {
-        let phase = self.phase();
-        if !matches!(phase, RolePhase::Withdrawn { .. }) {
-            // D-PRL-02 (SRD PRL-02, DSC-07): the withdrawal ended before this stream's `withdraw`
-            // found a free slot in the ack window. It is superseded: sent now, it would drop the
-            // pool the new declaration announces, and leave the stream quiet.
-            self.wants.withdraw = None;
-        }
-        match phase {
+        match self.phase() {
             // D-PRL-02 (SRD PRL-02, DSC-07): a declaration with a higher generation ended the
-            // withdrawal: announce it again, in full.
-            RolePhase::Serving => {
+            // withdrawal: announce it again, in full. A `withdraw` still waiting for a slot in the
+            // ack window is superseded: sent now, it would drop the pool the new declaration
+            // announces, and leave the stream quiet.
+            RelayPhase::Serving => {
+                self.wants.withdraw = None;
                 if self.withdrawn && !self.went_away {
                     self.rejoin();
-                }
-            }
-            RolePhase::ReplicaDraining => {
-                // D-PRL-02 (SRD PRL-02, DSC-07): a draining replica rejoins draining.
-                if self.withdrawn && !self.went_away {
-                    self.rejoin();
-                }
-                if self.quiet || !self.can_publish() {
-                    // Stargate does not route to this replica on this stream: nothing to report.
-                    self.shared
-                        .update_session(self.id, |report| report.draining_reported = true);
-                } else {
-                    want(&mut self.wants.state, Publish::Full);
                 }
             }
             // D-PRL-02 (SRD PRL-02, DSC-07): the declaration was deleted.
-            RolePhase::Withdrawn { reason, generation } => {
+            RelayPhase::Withdrawn { reason, generation } => {
                 if self.quiet {
                     self.withdrawn |= !self.went_away;
                     self.shared
@@ -809,7 +1042,7 @@ impl Session {
     }
 
     // D-PRL-02 (SRD PRL-02, DSC-07): rejoin after a withdrawal, with the new declaration.
-    /// The role left `Withdrawn`: Stargate dropped this pool at the withdraw, so the stream
+    /// The relay left `Withdrawn`: Stargate dropped this pool at the withdraw, so the stream
     /// starts over as a new member would, with a full `poolHello` (the new generation) and full
     /// state, and its lifecycle reports reset for a later draining report or withdraw. A new
     /// epoch begins: answers to frames sent before it no longer count ([`Self::on_ack`]).
@@ -829,15 +1062,13 @@ impl Session {
         self.quiet = false;
         self.member = false;
         self.accepted.clear();
-        self.published.clear();
         self.last_hello = None;
         self.refusal = None;
         self.hello_retry_at = None;
         self.hello_failures = 0;
-        self.shared.update_session(self.id, |report| {
-            report.withdraw_reported = false;
-            report.draining_reported = false;
-        });
+        self.published = Published::default();
+        self.shared
+            .update_session(self.id, |report| report.withdraw_reported = false);
         self.set_state(MemberState::Joining);
         self.schedule_token_check();
         want(&mut self.wants.hello, Publish::Full);
@@ -845,7 +1076,7 @@ impl Session {
 
     fn on_frame(&mut self, frame: ControlFrame) {
         match frame {
-            ControlFrame::Ack(ack) => self.on_ack(ack.rejected_reason),
+            ControlFrame::Ack(ack) => self.on_ack(ack),
             ControlFrame::Drain(drain) => self.on_drain(drain),
             // D-SG-21 (SRD RES-08, DSC-03, SVC-03): Stargate drains; so does this tunnel.
             ControlFrame::GoAway(go_away) => {
@@ -868,10 +1099,8 @@ impl Session {
                 self.set_state(MemberState::NotMember {
                     reason: "Stargate is going away".to_owned(),
                 });
-                self.shared.update_session(self.id, |report| {
-                    report.draining_reported = true;
-                    report.withdraw_reported = true;
-                });
+                self.shared
+                    .update_session(self.id, |report| report.withdraw_reported = true);
                 self.ctx.go_away.cancel();
                 self.ctx.drain.cancel();
             }
@@ -881,11 +1110,12 @@ impl Session {
         }
     }
 
-    // D-SG-23 (SRD MDL-07, DSC-11, UC-3), D-PXY-06 (SRD PXY-09, MDL-09): the pool's drain, top
+    // D-SG-23 (SRD MDL-07, DSC-11, UC-3): the pool's drain, top
     // down.
-    /// Stargate sent the pool's drain. It replaces this stream's earlier one, in the role's
-    /// shared state too ([`crate::control::RelayRole::pool_drain`]), and when it starts or ends a
-    /// drain, the models' status follows on this stream with the next update. Not an answer to
+    /// Stargate sent the pool's drain. It replaces this stream's earlier one, in the relay's
+    /// shared state too ([`crate::relay::Relay::pool_drain`]), and when it starts or ends a
+    /// drain, the models' status follows on this stream with the next update: the pool-level
+    /// status and every proxy replica's (D-SG-23; the proxies need no drain frame). Not an answer to
     /// anything: the ack window (`awaiting`) is untouched, and nothing is sent back.
     fn on_drain(&mut self, drain: Drain) {
         Counters::bump(&self.shared.counters.drains_received);
@@ -897,6 +1127,9 @@ impl Session {
             "drain received"
         );
         let changed = drain.draining != self.drain.draining;
+        if changed && drain.draining {
+            self.drain_since_unix_ms = unix_ms(SystemTime::now());
+        }
         self.shared
             .record_drain(self.id, &self.stargate, drain.clone());
         self.drain = drain;
@@ -905,7 +1138,12 @@ impl Session {
         }
     }
 
-    fn on_ack(&mut self, rejected_reason: Option<String>) {
+    fn on_ack(&mut self, ack: Ack) {
+        let Ack {
+            rejected_reason,
+            joined,
+            ..
+        } = ack;
         let Some(Awaiting { epoch, sent }) = self.awaiting.pop_front() else {
             self.note_rejection(None, "ack without a frame to answer");
             return;
@@ -918,31 +1156,29 @@ impl Session {
             return;
         }
         // Answered, accepted or not: the lifecycle waiters only need Stargate to have seen it.
-        match &sent {
-            Sent::State {
-                draining_report: true,
-                ..
-            } => self
-                .shared
-                .update_session(self.id, |report| report.draining_reported = true),
-            // D-PRL-02 (SRD PRL-02, DSC-07): Stargate dropped the pool, this replica included;
-            // the status says so before the waiter in `withdraw` returns.
-            Sent::Withdraw => {
-                self.member = false;
-                self.set_state(MemberState::NotMember {
-                    reason: POOL_WITHDRAWN.to_owned(),
-                });
-                self.shared
-                    .update_session(self.id, |report| report.withdraw_reported = true);
-            }
-            _ => {}
+        // D-PRL-02 (SRD PRL-02, DSC-07): Stargate dropped the pool, this relay replica included;
+        // the status says so before the waiter in `withdraw` returns.
+        if let Sent::Withdraw = &sent {
+            self.member = false;
+            self.set_state(MemberState::NotMember {
+                reason: POOL_WITHDRAWN.to_owned(),
+            });
+            self.shared
+                .update_session(self.id, |report| report.withdraw_reported = true);
         }
         match (sent, rejected_reason) {
             // D-PRL-02 (SRD PRL-02, DSC-07): an announcement answered after this stream withdrew
             // the pool (its `withdraw` sent, or the withdrawal learned from a refusal) does not
             // make it a member again: nothing more is announced on it.
             (Sent::Hello { .. }, None) if self.withdrawn => {}
-            (Sent::Hello { models, .. }, None) => {
+            (
+                Sent::Hello {
+                    models,
+                    full_follows,
+                    ..
+                },
+                None,
+            ) => {
                 self.member = true;
                 self.accepted = models;
                 // A later hello was accepted: an earlier refusal no longer applies.
@@ -950,6 +1186,20 @@ impl Session {
                 self.hello_retry_at = None;
                 self.hello_failures = 0;
                 self.set_state(MemberState::Member);
+                // D-PRL-03 (SRD PRL-03, PRL-06), Q-12: Stargate admitted this relay replica
+                // holding no state for it (it had dropped it, at the same generation): the full
+                // state goes at once, unless it already followed this hello.
+                if joined {
+                    Counters::bump(&self.shared.counters.joined);
+                    if !full_follows {
+                        info!(
+                            stargate_id = %self.stargate,
+                            "Stargate admitted this relay holding no state for it; sending the full state"
+                        );
+                        self.published = Published::default();
+                        want(&mut self.wants.state, Publish::Full);
+                    }
+                }
             }
             (Sent::Hello { generation, .. }, Some(reason)) => {
                 self.on_hello_refused(generation, reason);
@@ -997,17 +1247,18 @@ impl Session {
             // Stargate keeps the announcement it accepted last: keep publishing for its models.
             self.announced = self.accepted.clone();
             let announced = &self.announced;
-            self.published.retain(|model, _| announced.contains(model));
+            self.published
+                .models
+                .retain(|model, _| announced.contains(model));
             self.last_hello = None;
         } else {
             // Stargate holds no state of this stream: the next accepted hello is followed by all
             // of it.
             self.wants.state = None;
-            self.published.clear();
+            self.published = Published::default();
             self.set_state(MemberState::NotMember {
                 reason: reason.clone(),
             });
-            self.report_unrouted();
         }
         if is_permanent_refusal(&reason) {
             self.refusal = Some(reason.clone());
@@ -1034,7 +1285,7 @@ impl Session {
     /// withdraws at the tombstone's generation (named in the refusal; else the refused
     /// announcement's): this stream goes quiet and sends nothing (its Stargate replica knows),
     /// the other streams send `withdraw` at that generation ([`Self::on_phase`]) so Stargate
-    /// replicas without the tombstone get it, the embedder sees [`RolePhase::Withdrawn`] and
+    /// replicas without the tombstone get it, the binary sees [`RelayPhase::Withdrawn`] and
     /// closes its tunnels, and only a declaration with a higher generation rejoins. When the
     /// declaration is newer than the tombstone already, the refusal is of an older announcement:
     /// the new one goes out instead.
@@ -1058,12 +1309,12 @@ impl Session {
                 .update_session(self.id, |report| report.withdraw_reported = true);
             return;
         }
-        if matches!(self.phase(), RolePhase::Withdrawn { .. }) {
+        if matches!(self.phase(), RelayPhase::Withdrawn { .. }) {
             return;
         }
         self.member = false;
         self.wants.state = None;
-        self.published.clear();
+        self.published = Published::default();
         self.set_state(MemberState::NotMember { reason });
         want(&mut self.wants.hello, Publish::Full);
     }
@@ -1079,37 +1330,27 @@ impl Session {
         if self.quiet {
             return;
         }
-        self.published.clear();
+        self.published = Published::default();
         self.wants.state = None;
         if !self.can_announce() {
             // The latest hello was refused itself: it is retried on its own schedule, or (refused
             // for good) not at all. The status keeps the hello's refusal, the reason to act on.
-            self.note_rejection(Some("state_update"), &reason);
+            self.note_rejection(Some("pool_state"), &reason);
             if !matches!(self.state, MemberState::NotMember { .. }) {
                 let reason = self.refusal.clone().unwrap_or(reason);
                 self.set_state(MemberState::NotMember { reason });
             }
-            self.report_unrouted();
             return;
         }
         if !matches!(self.state, MemberState::NotMember { .. }) {
             Counters::bump(&self.shared.counters.reannouncements);
             info!(
                 stargate_id = %self.stargate,
-                "Stargate no longer counts this replica as a member; announcing again"
+                "Stargate no longer counts this relay replica as a member; announcing again"
             );
             self.set_state(MemberState::NotMember { reason });
         }
         want(&mut self.wants.hello, Publish::Full);
-    }
-
-    /// While the replica drains, a stream whose Stargate does not count it a member, and that
-    /// announces nothing for now, has nothing to report: Stargate routes nothing to it.
-    fn report_unrouted(&self) {
-        if self.phase() == RolePhase::ReplicaDraining {
-            self.shared
-                .update_session(self.id, |report| report.draining_reported = true);
-        }
     }
 
     /// Counts a rejection and logs it, the first few per stream at `warn`, then one in
@@ -1194,35 +1435,96 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::wire::control::{Admission, ModelStats};
 
-    fn share(queue: u64) -> PoolShare {
-        PoolShare {
+    fn entry(queue: u64, time: u64) -> PoolModelState {
+        PoolModelState {
             model: "model-a".to_owned(),
             status: Some(ModelStatus::Active),
-            admission: Some(Admission::Open),
-            state_observed_at_unix_ms: Some(1),
-            stats: ModelStats {
+            status_observed_at_unix_ms: Some(time),
+            total: Some(ModelStats {
                 queue_size: Some(queue),
-                stats_observed_at_unix_ms: Some(1),
+                stats_observed_at_unix_ms: Some(time),
                 ..ModelStats::default()
-            },
-            stats_observed_at_unix_ms: Some(1),
+            }),
+            total_observed_at_unix_ms: Some(time),
+            roles: vec![RoleState {
+                role: "decode".to_owned(),
+                stats: Some(ModelStats {
+                    max_engine_concurrency: Some(8),
+                    ..ModelStats::default()
+                }),
+                observed_at_unix_ms: Some(time),
+            }],
         }
     }
 
-    // D-PRL-03 (SRD PRL-03): a change is a change of value, not of observation time.
+    // D-PRL-03 (SRD PRL-03): a change is a change of value, not of observation time; a time-only
+    // difference is what the heartbeat refreshes.
     #[test]
     fn observation_times_alone_are_not_a_change() {
-        let mut later = share(3);
-        later.state_observed_at_unix_ms = Some(2);
-        later.stats_observed_at_unix_ms = Some(2);
-        later.stats.stats_observed_at_unix_ms = Some(2);
-        assert!(same_state(&share(3), &later));
-        assert!(!same_state(&share(3), &share(4)));
-        let mut draining = share(3);
+        assert!(same_pool_values(&entry(3, 1), &entry(3, 2)));
+        assert!(pool_times_differ(&entry(3, 1), &entry(3, 2)));
+        assert!(!pool_times_differ(&entry(3, 1), &entry(3, 1)));
+        assert!(!same_pool_values(&entry(3, 1), &entry(4, 1)));
+        let mut draining = entry(3, 1);
         draining.status = Some(ModelStatus::Draining);
-        assert!(!same_state(&share(3), &draining));
+        assert!(!same_pool_values(&entry(3, 1), &draining));
+        let mut no_total = entry(3, 1);
+        no_total.total = None;
+        assert!(!same_pool_values(&entry(3, 1), &no_total));
+    }
+
+    // D-PRL-09 (SRD PRL-04), D-SG-17 (SRD SEC-L2-08): a large publication splits into frames the
+    // reader accepts, the roster in the first, each proxy replica's entry whole.
+    #[test]
+    fn large_publications_split_into_frames() {
+        let proxy = |index: usize, models: usize| ProxyState {
+            replica_id: format!("p{index}"),
+            incarnation: Some(1),
+            observed_at_unix_ms: Some(1),
+            models: Some(vec![ModelState::default(); models]),
+        };
+        assert!(chunk(None, Vec::new(), Vec::new(), 1).is_empty());
+        let frames = chunk(
+            Some(vec!["p0".to_owned()]),
+            (0..10).map(|index| proxy(index, 100)).collect(),
+            vec![entry(1, 1); 3],
+            7,
+        );
+        assert_eq!(frames.len(), 5);
+        assert!(frames[0].roster.is_some());
+        assert!(frames[1..].iter().all(|frame| frame.roster.is_none()));
+        for frame in &frames {
+            assert!(
+                frame.entry_count() <= ENTRIES_PER_FRAME,
+                "{}",
+                frame.entry_count()
+            );
+            assert_eq!(frame.observed_at_unix_ms, Some(7));
+            crate::wire::encode_control_frame(&ControlFrame::PoolState(frame.clone())).unwrap();
+        }
+        assert_eq!(
+            frames
+                .iter()
+                .map(|frame| frame.proxies.len())
+                .sum::<usize>(),
+            10
+        );
+        // One proxy replica's entry is never split.
+        let frames = chunk(None, vec![proxy(0, 300)], Vec::new(), 1);
+        assert_eq!(frames.len(), 1);
+        // Time-only entries count no models.
+        let refresh = ProxyState {
+            models: None,
+            ..proxy(0, 0)
+        };
+        let frames = chunk(
+            None,
+            vec![refresh; MAX_PROXY_STATES_PER_FRAME + 1],
+            Vec::new(),
+            1,
+        );
+        assert_eq!(frames.len(), 2);
     }
 
     // D-PRL-01 (SRD PRL-01, DSC-04), D-PRL-02 (SRD PRL-02, DSC-07): Stargate's hello refusals
