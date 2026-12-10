@@ -28,7 +28,7 @@
 //! | `--l2-feed-cert-path` | `DYN_L2_FEED_CERT_PATH` | PEM certificate chain of the feed port, leaf first, for the frontend Service's DNS name (`<service>.<namespace>.svc`), which the relay verifies |
 //! | `--l2-feed-key-path` | `DYN_L2_FEED_KEY_PATH` | PEM private key of that certificate |
 //! | `--l2-feed-relay-account` | `DYN_L2_FEED_RELAY_ACCOUNT` | The only identity allowed to read the feed: the pool relay's service account, `<namespace>/<name>` |
-//! | `--l2-production-config-check` | `DYN_L2_PRODUCTION_CONFIG_CHECK` | Refuse to start with a development-only setting (below); truthy (`1`, `true`, `on`, `yes`). Off by default |
+//! | `--l2-production-config-check` | `DYN_L2_PRODUCTION_CONFIG_CHECK` | Refuse to start with a development-only setting (below). `1`, `true`, `on`, `yes` turn it on; `0`, `false`, `off`, `no` or blank leave it off (the default); any other value is a startup error when L2 is requested. The flag has no negation |
 //!
 //! D-PXY-13 (SRD PXY-12, PRC-03): L2 is requested only when a seed (either kind) or the pool
 //! config is set (a blank value counts as unset). With none, [`L2Settings::resolve`] returns
@@ -89,10 +89,17 @@
 //! - no pool token (`--l2-token-file`): the tunnels and the seed are unauthenticated (PSA-01);
 //! - a replica ID that is not this pod's UID: no `POD_UID` and no `--l2-replica-id` (the hostname
 //!   fallback), an explicit ID that differs from `POD_UID`, or an ID that is not a UUID (the
-//!   form of a Kubernetes pod UID). The pool relay keys its roster on the pod UID (D-PXY-15), and
-//!   Stargate tells replicas apart by the ID.
+//!   form of a Kubernetes pod UID: 36 characters, hyphenated, not nil). The pool relay keys its
+//!   roster on the pod UID (D-PXY-15), and Stargate tells replicas apart by the ID, so in
+//!   production the ID is the pod UID with or without the feed; the hostname fallback is for
+//!   development only.
 //!
-//! Without L2 requested the flag is ignored like every other auxiliary setting (D-PXY-13).
+//! The setting fails closed ([`ProductionConfigCheck`]): a value of
+//! `DYN_L2_PRODUCTION_CONFIG_CHECK` that is neither truthy nor falsy is a startup error, so a
+//! typo cannot turn the check off. The flag has no negation: the Python launcher turns the check
+//! on when the flag is given or the variable is truthy, and neither can cancel the other, as with
+//! Stargate's and the relay's `--production-config-check`. Without L2 requested the setting is
+//! ignored like every other auxiliary setting, a malformed value included (D-PXY-13).
 //!
 //! Design note (D-SEC-02): the feed has no insecure mode on the frontend's side: it always
 //! serves its certificate and checks the relay's token with TokenReview, so the check has no
@@ -267,6 +274,41 @@ pub enum L2ConfigError {
     Discovery(#[from] DiscoveryError),
 }
 
+// D-SEC-02 (SRD SEC-L2-02, PSA-01): the production check's setting, failing closed.
+/// `--l2-production-config-check` (`DYN_L2_PRODUCTION_CONFIG_CHECK`) as given.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum ProductionConfigCheck {
+    /// Not set, blank or falsy (`0`, `false`, `off`, `no`): no check.
+    #[default]
+    Off,
+    /// Truthy (`1`, `true`, `on`, `yes`) or the flag given: development-only settings fail
+    /// startup ([`L2Settings::production_config_violations`]).
+    On,
+    /// Any other value of the variable, as given. [`L2Settings::resolve`] refuses it when L2 is
+    /// requested, so a typo never leaves a production replica unchecked.
+    Malformed(String),
+}
+
+impl ProductionConfigCheck {
+    /// The setting a variable's value gives: absent, blank or falsy is off, truthy is on,
+    /// anything else is kept as malformed.
+    pub fn from_env_value(value: Option<&str>) -> Self {
+        match value {
+            None => Self::Off,
+            Some(value) if dynamo_runtime::config::is_truthy(value) => Self::On,
+            Some(value) if dynamo_runtime::config::is_falsey(value) => Self::Off,
+            Some(value) => Self::Malformed(value.to_owned()),
+        }
+    }
+}
+
+impl From<bool> for ProductionConfigCheck {
+    /// The flag as the Python launcher parsed it: `true` is on.
+    fn from(on: bool) -> Self {
+        if on { Self::On } else { Self::Off }
+    }
+}
+
 // D-PXY-13 (SRD PXY-12, PRC-03): the raw settings; nothing is read or started from them unless
 // L2 is requested.
 /// The `DYN_L2_*` settings as given, before any file is read. Blank values are `None`.
@@ -299,9 +341,9 @@ pub struct L2Settings {
     pub feed_key_path: Option<PathBuf>,
     /// `DYN_L2_FEED_RELAY_ACCOUNT`: `<namespace>/<name>`.
     pub feed_relay_account: Option<String>,
-    /// `DYN_L2_PRODUCTION_CONFIG_CHECK`, truthy: refuse development-only settings
-    /// ([`Self::production_config_violations`]).
-    pub production_config_check: bool,
+    /// `DYN_L2_PRODUCTION_CONFIG_CHECK`: refuse development-only settings
+    /// ([`Self::production_config_violations`]); a malformed value is refused at resolve.
+    pub production_config_check: ProductionConfigCheck,
 }
 
 impl L2Settings {
@@ -330,8 +372,9 @@ impl L2Settings {
             feed_cert_path: lookup(DYN_L2_FEED_CERT_PATH).map(PathBuf::from),
             feed_key_path: lookup(DYN_L2_FEED_KEY_PATH).map(PathBuf::from),
             feed_relay_account: lookup(DYN_L2_FEED_RELAY_ACCOUNT),
-            production_config_check: lookup(DYN_L2_PRODUCTION_CONFIG_CHECK)
-                .is_some_and(|value| dynamo_runtime::config::is_truthy(&value)),
+            production_config_check: ProductionConfigCheck::from_env_value(
+                lookup(DYN_L2_PRODUCTION_CONFIG_CHECK).as_deref(),
+            ),
         }
         .normalized()
     }
@@ -405,7 +448,7 @@ impl L2Settings {
     /// and its variable (module docs): an `http` discovery seed, `--l2-tls-insecure`, no pool
     /// token, and a replica ID that is not this pod's UID. Empty when there is none. Reads only
     /// the settings and, through `lookup`, `POD_UID`; no file. Independent of
-    /// [`Self::production_config_check`]: [`Self::resolve`] calls it only with that set.
+    /// [`Self::production_config_check`]: [`Self::resolve`] calls it only when that is on.
     pub fn production_config_violations(
         &self,
         lookup: impl Fn(&str) -> Option<String>,
@@ -457,11 +500,20 @@ impl L2Settings {
             return Ok(None);
         }
         // D-SEC-02 (SRD SEC-L2-02, PSA-01): a production replica never starts with a
-        // development-only setting; every violation is named at once.
-        if self.production_config_check {
-            let violations = self.production_config_violations(&lookup);
-            if !violations.is_empty() {
-                return Err(L2ConfigError::Production(violations));
+        // development-only setting; every violation is named at once. The setting fails closed.
+        match &self.production_config_check {
+            ProductionConfigCheck::Off => {}
+            ProductionConfigCheck::On => {
+                let violations = self.production_config_violations(&lookup);
+                if !violations.is_empty() {
+                    return Err(L2ConfigError::Production(violations));
+                }
+            }
+            ProductionConfigCheck::Malformed(value) => {
+                return Err(L2ConfigError::Invalid(format!(
+                    "--l2-production-config-check ({DYN_L2_PRODUCTION_CONFIG_CHECK}) is \
+                     {value:?}: expected one of 1/0, true/false, on/off, yes/no"
+                )));
             }
         }
         let invalid = |message: String| Err(L2ConfigError::Invalid(message));
@@ -795,13 +847,19 @@ fn replica_id_violation(
             "--l2-replica-id ({DYN_L2_REPLICA_ID}) {id:?} is not this pod's UID ({POD_UID} \
              {pod_uid:?}): the pool relay keys its roster on the pod UID"
         )),
-        (Some(id), _) | (None, Some(id)) => (uuid::Uuid::try_parse(id).is_err()).then(|| {
+        (Some(id), _) | (None, Some(id)) => (!is_pod_uid(id)).then(|| {
             format!(
                 "the replica ID {id:?} is not a pod UID (a UUID): set {POD_UID} or \
                  --l2-replica-id ({DYN_L2_REPLICA_ID}) from the downward API (metadata.uid)"
             )
         }),
     }
+}
+
+/// Whether `id` has the form of a Kubernetes pod UID: a hyphenated UUID (36 characters), not
+/// nil. The braced, `urn:uuid:` and 32-digit forms `Uuid::try_parse` also takes are refused.
+fn is_pod_uid(id: &str) -> bool {
+    id.len() == 36 && uuid::Uuid::try_parse(id).is_ok_and(|uid| !uid.is_nil())
 }
 
 /// Which seed the settings name, before the trust is read.
@@ -1376,7 +1434,7 @@ mod tests {
             (DYN_L2_TLS_INSECURE, "1"),
             (DYN_L2_PRODUCTION_CONFIG_CHECK, "true"),
         ]));
-        assert!(settings.production_config_check);
+        assert_eq!(settings.production_config_check, ProductionConfigCheck::On);
         let error = settings
             .resolve(lookup(&[(HOSTNAME, "frontend-0")]))
             .unwrap_err();
@@ -1400,7 +1458,7 @@ mod tests {
 
         // Without the check the same settings pass it (and fail on the missing directory).
         let mut unchecked = settings.clone();
-        unchecked.production_config_check = false;
+        unchecked.production_config_check = ProductionConfigCheck::Off;
         assert!(matches!(
             unchecked.resolve(lookup(&[(HOSTNAME, "frontend-0")])),
             Err(L2ConfigError::Declaration(_))
@@ -1479,6 +1537,11 @@ mod tests {
         for not_a_uid in [
             violation(Some("frontend-0"), &[]),
             violation(None, &[(POD_UID, "frontend-0")]),
+            // Forms a UUID parser takes but a pod UID never has.
+            violation(Some("00000000-0000-0000-0000-000000000000"), &[]),
+            violation(Some("6f1c0b4e2d7a4c1e9b8f3a5d2e7c9f01"), &[]),
+            violation(Some("{6f1c0b4e-2d7a-4c1e-9b8f-3a5d2e7c9f01}"), &[]),
+            violation(Some("urn:uuid:6f1c0b4e-2d7a-4c1e-9b8f-3a5d2e7c9f01"), &[]),
         ] {
             assert!(not_a_uid.unwrap().contains("is not a pod UID"));
         }
@@ -1493,11 +1556,55 @@ mod tests {
         assert!(!is_plain_http("https://stargate.l2.test"));
         assert!(!is_plain_http("http"));
         let settings = L2Settings::from_lookup(lookup(&[(DYN_L2_PRODUCTION_CONFIG_CHECK, "on")]));
-        assert!(settings.production_config_check);
+        assert_eq!(settings.production_config_check, ProductionConfigCheck::On);
         assert!(!settings.is_requested());
         assert!(settings.resolve(lookup(&[])).unwrap().is_none());
-        let off = L2Settings::from_lookup(lookup(&[(DYN_L2_PRODUCTION_CONFIG_CHECK, "0")]));
-        assert!(!off.production_config_check);
+        for off in ["0", " ", "No"] {
+            let settings =
+                L2Settings::from_lookup(lookup(&[(DYN_L2_PRODUCTION_CONFIG_CHECK, off)]));
+            assert_eq!(
+                settings.production_config_check,
+                ProductionConfigCheck::Off,
+                "{off:?}"
+            );
+        }
+        assert_eq!(ProductionConfigCheck::from(true), ProductionConfigCheck::On);
+        assert_eq!(
+            ProductionConfigCheck::from(false),
+            ProductionConfigCheck::Off
+        );
+    }
+
+    // D-SEC-02 (SRD SEC-L2-02, PSA-01): the setting fails closed: a value that is neither truthy
+    // nor falsy is a startup error with L2 requested, even for a configuration that would pass
+    // the check; without L2 it is ignored like every L2 setting (D-PXY-13).
+    #[test]
+    fn a_malformed_production_check_value_fails_startup() {
+        let pool = pool_file(POOL);
+        for typo in ["enabled", "ture", "2"] {
+            let settings = L2Settings::from_lookup(lookup(&[
+                (DYN_L2_SEED, "127.0.0.1:4433"),
+                (DYN_L2_POOL_CONFIG, pool.path().to_str().unwrap()),
+                (DYN_L2_TLS_INSECURE, "1"),
+                (DYN_L2_REPLICA_ID, "pod-1"),
+                (DYN_L2_PRODUCTION_CONFIG_CHECK, typo),
+            ]));
+            assert_eq!(
+                settings.production_config_check,
+                ProductionConfigCheck::Malformed(typo.to_owned())
+            );
+            let error = settings.resolve(lookup(&[])).unwrap_err();
+            assert!(matches!(error, L2ConfigError::Invalid(_)), "{error}");
+            let message = error.to_string();
+            assert!(
+                message.contains(DYN_L2_PRODUCTION_CONFIG_CHECK)
+                    && message.contains(&format!("{typo:?}")),
+                "{message}"
+            );
+        }
+        let unrequested =
+            L2Settings::from_lookup(lookup(&[(DYN_L2_PRODUCTION_CONFIG_CHECK, "enabled")]));
+        assert!(unrequested.resolve(lookup(&[])).unwrap().is_none());
     }
 
     // D-PXY-15 (SRD PXY-07, PRL-07): with the feed, the replica ID must be the pod UID (or set

@@ -37,7 +37,7 @@ use std::time::Duration;
 
 use dynamo_discovery::engines::make_echo_engine;
 use dynamo_llm::entrypoint::{EngineConfig, HttpFrontend};
-use dynamo_llm::l2::L2Settings;
+use dynamo_llm::l2::{L2Settings, ProductionConfigCheck};
 use dynamo_model_card::local_model::LocalModelBuilder;
 use dynamo_pool_link::wire::RecvBodyFrame;
 use dynamo_runtime::{DistributedRuntime, Runtime, distributed::DistributedConfig};
@@ -263,7 +263,7 @@ async fn the_production_check_fails_startup_with_every_violation() {
     let insecure = L2Settings {
         tls_ca_path: None,
         tls_insecure: true,
-        production_config_check: true,
+        production_config_check: ProductionConfigCheck::On,
         ..settings(&stargate, &files)
     };
     let error = within(

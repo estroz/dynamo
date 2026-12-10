@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! The tunnels, the replica-list follower, the accounting feed and the tunnel handler's refusals
-//! as Prometheus metrics (SDD 4.6, D-OBS-02; SDD 3.5, D-PXY-01, D-PXY-03, D-PXY-05, D-PXY-15;
-//! SDD 3.2, D-SG-03; SDD 3.7, D-DSC-03, D-DSC-04; SDD 5, D-DEP-12). SRD OBS-02, OBS-11, MDL-16,
+//! as Prometheus metrics (SDD 4.6, D-OBS-04; SDD 3.5, D-PXY-01, D-PXY-03, D-PXY-05, D-PXY-15;
+//! SDD 3.2, D-SG-03; SDD 3.7, D-DSC-03, D-DSC-04; SDD 5, D-DEP-12). SRD OBS-04, OBS-11, MDL-16,
 //! PXY-04, PXY-07, ING-09.
 //!
 //! Registered into the HTTP service's registry when the L2 tunnels start, so a frontend without

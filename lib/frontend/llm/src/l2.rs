@@ -19,11 +19,11 @@
 //! | Module | SDD items | Purpose |
 //! |---|---|---|
 //! | [`config`] | 3.5 D-PXY-13, D-PXY-15; 3.6 D-PRL-01, D-PRL-02; 2.1 D-DEP-01; 3.7 D-DSC-02; 4.7 D-SEC-02, D-SEC-03 | `--l2-*` settings (explicit, or `DYN_L2_*`), the pool declaration file, and the production configuration check (`--l2-production-config-check`) |
-//! | [`crate::http::service::l2_tunnel`] | 3.5 D-PXY-02, D-PXY-03, D-PXY-06, D-PXY-07, D-PXY-08, D-PXY-12; 3.1 D-API-10; 3.2 D-SG-03, D-SG-05; 4.6 D-OBS-02 | The tunnel handler: the frontend's router as a tower service, header policy, refusals and their counts, Stargate's deadline (a retryable `queue_deadline` refusal, as Pylon's) and cancellation |
+//! | [`crate::http::service::l2_tunnel`] | 3.5 D-PXY-02, D-PXY-03, D-PXY-06, D-PXY-07, D-PXY-08, D-PXY-12; 3.1 D-API-10; 3.2 D-SG-03, D-SG-05; 4.6 D-OBS-04 | The tunnel handler: the frontend's router as a tower service, header policy, refusals and their counts, Stargate's deadline (a retryable `queue_deadline` refusal, as Pylon's) and cancellation |
 //! | [`load`] | 3.6 D-PRL-01, D-PRL-05, D-PRL-08; 3.5 D-PXY-04, D-PXY-05 | The feed's load source: one `PoolShare` per declared model from `frontend_load` |
 //! | [`feed`] | 3.5 D-PXY-15; 4.7 D-SEC-05, D-SEC-10 | The TokenReview check of the pool relay's feed token |
 //! | [`start`] | 3.5 D-PXY-01, D-PXY-05, D-PXY-06, D-PXY-13, D-PXY-15; 3.7 D-DSC-02, D-DSC-03 | The replica-list follower, the tunnels and the feed: start, the first-tunnel readiness gate, load triggers, declaration watch, draining report and drain |
-//! | [`metrics`] | 4.6 D-OBS-02; 3.5 D-PXY-03, D-PXY-15; 3.7 D-DSC-03, D-DSC-04; 5 D-DEP-12 | The tunnels, the follower, the feed and the tunnel handler's refusals as Prometheus metrics |
+//! | [`metrics`] | 4.6 D-OBS-04; 3.5 D-PXY-03, D-PXY-15; 3.7 D-DSC-03, D-DSC-04; 5 D-DEP-12 | The tunnels, the follower, the feed and the tunnel handler's refusals as Prometheus metrics |
 //!
 //! SRD requirements: PXY-01 to PXY-05, PXY-07 to PXY-09, PXY-12, PXY-14, PRL-01, PRL-02,
 //! PRL-05, PRL-07, PRL-09, PRL-10, DSC-02, DSC-09, BKD-01 to BKD-03, BKD-08, PRC-03, ING-09,
@@ -67,7 +67,9 @@ pub mod metrics;
 pub mod start;
 
 pub use crate::http::service::l2_tunnel::{DeclaredModels, FrontendTunnelHandler, TunnelRefusals};
-pub use config::{L2Config, L2ConfigError, L2FeedConfig, L2Settings, L2Target};
+pub use config::{
+    L2Config, L2ConfigError, L2FeedConfig, L2Settings, L2Target, ProductionConfigCheck,
+};
 pub use feed::TokenReviewValidator;
 pub use load::{FrontendLoadSource, LoadSource};
 pub use start::{

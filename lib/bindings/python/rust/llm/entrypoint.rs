@@ -828,7 +828,7 @@ impl L2Args {
             feed_cert_path: self.feed_cert_path.clone(),
             feed_key_path: self.feed_key_path.clone(),
             feed_relay_account: self.feed_relay_account.clone(),
-            production_config_check: self.production_config_check,
+            production_config_check: self.production_config_check.into(),
         }
         .normalized()
     }

@@ -61,7 +61,7 @@
 //!   its own deadline; both are logged at `warn` and counted ([`TunnelRefusals`]). A malformed
 //!   value is a non-retryable 400 `invalid_request`. Without the header nothing changes
 //!   (released Stargates).
-//! - SDD 3.5, D-PXY-03 (SRD PXY-04, OVL-03), SDD 4.6, D-OBS-02 (SRD OBS-02): every refusal the
+//! - SDD 3.5, D-PXY-03 (SRD PXY-04, OVL-03), SDD 4.6, D-OBS-04 (SRD OBS-04): every refusal the
 //!   handler sends (draining, the declared-model 503, a mapped frontend response, the deadline
 //!   refusal) is counted by reason and status ([`TunnelRefusals`]), exported as
 //!   `dynamo_frontend_l2_refusals_total` (`crate::l2::metrics`), the counterpart of Pylon's
@@ -117,6 +117,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::body::Body;
@@ -182,18 +183,29 @@ impl DeclaredModels {
 /// about this replica, and the pool's other replicas keep serving.
 pub const DEFAULT_REFUSAL_RETRY_AFTER_MS: u64 = DRAINING_RETRY_AFTER_MS;
 
-// D-PXY-03 (SRD PXY-04, OVL-03), D-OBS-02 (SRD OBS-02), D-SG-03 (SRD ING-09): the refusals a
+// D-PXY-03 (SRD PXY-04, OVL-03), D-OBS-04 (SRD OBS-04), D-SG-03 (SRD ING-09): the refusals a
 // pool proxy replica sends, counted as Pylon counts its retryable responses.
 /// The refusals a [`FrontendTunnelHandler`] sent to Stargate, by retry reason (pool-link's
 /// [`RetryReason`] wire value) and HTTP status. Cheap to clone; clones share the counts, so the
 /// L2 metrics read what the handler records (`crate::l2::metrics`).
 ///
-/// The series a handler can produce exist from its construction, at zero ([`Self::seeded`]);
-/// every reason pool-link adds later would appear on its first use, so the label set stays
-/// bounded by pool-link's reasons and the statuses the frontend maps (at most a few series).
-/// Recording takes a short lock on the refusal path only; successful requests never touch it.
+/// The series a handler can produce exist from its construction, at zero ([`Self::seeded`]),
+/// each with its own atomic counter, so recording one takes no lock even in an overload storm,
+/// when refusals are most frequent. A pair that was not seeded (a reason pool-link adds later)
+/// is counted under a lock and appears on its first use, so the label set stays bounded by
+/// pool-link's reasons and the statuses the frontend maps (at most a few series). Successful
+/// requests never touch the counts.
 #[derive(Clone, Debug, Default)]
-pub struct TunnelRefusals(Arc<Mutex<BTreeMap<(&'static str, u16), u64>>>);
+pub struct TunnelRefusals(Arc<RefusalCounts>);
+
+/// The counts behind [`TunnelRefusals`].
+#[derive(Debug, Default)]
+struct RefusalCounts {
+    /// The seeded pairs, fixed at construction; at most six, so a linear search finds one.
+    seeded: Vec<((&'static str, u16), AtomicU64)>,
+    /// Pairs that were not seeded.
+    other: Mutex<BTreeMap<(&'static str, u16), u64>>,
+}
 
 impl TunnelRefusals {
     /// Counts with every (reason, status) pair a handler mapping `overload_status` can send, at
@@ -202,57 +214,72 @@ impl TunnelRefusals {
     /// overload status) and 504 (Stargate's deadline, D-SG-03), and
     /// `upstream_model_unregistered` 404.
     pub fn seeded(overload_status: StatusCode) -> Self {
-        let refusals = Self::default();
-        {
-            let mut counts = refusals.0.lock();
-            let mut seed = |reason: RetryReason, status: StatusCode| {
-                counts
-                    .entry((reason.as_str(), status.as_u16()))
-                    .or_insert(0);
-            };
-            seed(RetryReason::Draining, StatusCode::SERVICE_UNAVAILABLE);
-            seed(
+        let mut pairs = vec![
+            (RetryReason::Draining, StatusCode::SERVICE_UNAVAILABLE),
+            (
                 RetryReason::UpstreamUnavailable,
                 StatusCode::SERVICE_UNAVAILABLE,
-            );
-            seed(RetryReason::UpstreamOverloaded, overload_status);
-            if overload_status != StatusCode::TOO_MANY_REQUESTS {
-                seed(RetryReason::QueueDeadline, StatusCode::TOO_MANY_REQUESTS);
-            }
-            seed(RetryReason::QueueDeadline, StatusCode::GATEWAY_TIMEOUT);
-            seed(
+            ),
+            (RetryReason::UpstreamOverloaded, overload_status),
+            (RetryReason::QueueDeadline, StatusCode::GATEWAY_TIMEOUT),
+            (
                 RetryReason::UpstreamModelUnregistered,
                 StatusCode::NOT_FOUND,
-            );
+            ),
+        ];
+        if overload_status != StatusCode::TOO_MANY_REQUESTS {
+            pairs.push((RetryReason::QueueDeadline, StatusCode::TOO_MANY_REQUESTS));
         }
-        refusals
+        let mut seeded: Vec<((&'static str, u16), AtomicU64)> = Vec::with_capacity(pairs.len());
+        for (reason, status) in pairs {
+            let key = (reason.as_str(), status.as_u16());
+            if seeded.iter().all(|(seen, _)| *seen != key) {
+                seeded.push((key, AtomicU64::new(0)));
+            }
+        }
+        Self(Arc::new(RefusalCounts {
+            seeded,
+            other: Mutex::default(),
+        }))
     }
 
     /// Counts one refusal sent.
     pub fn record(&self, refusal: &Refusal) {
-        *self
-            .0
-            .lock()
-            .entry((refusal.reason.as_str(), refusal.status.as_u16()))
-            .or_insert(0) += 1;
+        let key = (refusal.reason.as_str(), refusal.status.as_u16());
+        match self.0.seeded.iter().find(|(seeded, _)| *seeded == key) {
+            Some((_, count)) => {
+                count.fetch_add(1, Ordering::Relaxed);
+            }
+            None => *self.0.other.lock().entry(key).or_insert(0) += 1,
+        }
     }
 
     /// Every (reason, status, count), ordered by reason, then status.
     pub fn counts(&self) -> Vec<(&'static str, u16, u64)> {
-        self.0
-            .lock()
+        let mut counts: Vec<_> = self
+            .0
+            .seeded
             .iter()
-            .map(|(&(reason, status), &count)| (reason, status, count))
-            .collect()
+            .map(|((reason, status), count)| (*reason, *status, count.load(Ordering::Relaxed)))
+            .chain(
+                self.0
+                    .other
+                    .lock()
+                    .iter()
+                    .map(|(&(reason, status), &count)| (reason, status, count)),
+            )
+            .collect();
+        counts.sort_unstable_by_key(|&(reason, status, _)| (reason, status));
+        counts
     }
 
     /// Refusals sent with `reason` and `status`; 0 for a pair never sent.
     pub fn count(&self, reason: RetryReason, status: StatusCode) -> u64 {
-        self.0
-            .lock()
-            .get(&(reason.as_str(), status.as_u16()))
-            .copied()
-            .unwrap_or(0)
+        let key = (reason.as_str(), status.as_u16());
+        match self.0.seeded.iter().find(|(seeded, _)| *seeded == key) {
+            Some((_, count)) => count.load(Ordering::Relaxed),
+            None => self.0.other.lock().get(&key).copied().unwrap_or(0),
+        }
     }
 }
 
@@ -352,7 +379,7 @@ impl FrontendTunnelHandler {
         self.overload_status.status()
     }
 
-    // D-PXY-03 (SRD PXY-04, OVL-03), D-OBS-02 (SRD OBS-02): the counts the L2 metrics export.
+    // D-PXY-03 (SRD PXY-04, OVL-03), D-OBS-04 (SRD OBS-04): the counts the L2 metrics export.
     /// The refusals this handler has sent, shared: take it before the tunnel client takes the
     /// handler, and every later refusal shows in it.
     pub fn refusals(&self) -> TunnelRefusals {
@@ -991,7 +1018,7 @@ mod tests {
         assert_eq!(body["error"]["code"], "queue_deadline");
     }
 
-    // D-PXY-03 (SRD PXY-04, OVL-03), D-OBS-02 (SRD OBS-02): every series a handler can produce
+    // D-PXY-03 (SRD PXY-04, OVL-03), D-OBS-04 (SRD OBS-04): every series a handler can produce
     // exists at zero; a recorded refusal counts under its reason and status.
     #[test]
     fn refusals_are_seeded_and_counted_by_reason_and_status() {
@@ -1035,5 +1062,24 @@ mod tests {
         assert!(pairs.contains(&("upstream_overloaded", 429)));
         assert!(pairs.contains(&("queue_deadline", 504)));
         assert!(!pairs.contains(&("queue_deadline", 429)));
+
+        // A pair that was not seeded (a reason pool-link adds later) is counted on first use.
+        let unseeded = Refusal::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            RetryReason::ModelGenerationUnavailable,
+        );
+        assert_eq!(
+            refusals.count(unseeded.reason, StatusCode::SERVICE_UNAVAILABLE),
+            0
+        );
+        refusals.record(&unseeded);
+        refusals.record(&unseeded);
+        assert_eq!(
+            refusals.count(unseeded.reason, StatusCode::SERVICE_UNAVAILABLE),
+            2
+        );
+        let counts = refusals.counts();
+        assert!(counts.contains(&("model_generation_unavailable", 503, 2)));
+        assert!(counts.is_sorted_by_key(|&(reason, status, _)| (reason, status)));
     }
 }

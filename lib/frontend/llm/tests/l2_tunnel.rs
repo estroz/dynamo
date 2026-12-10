@@ -141,6 +141,19 @@ async fn connect_with_feed(
     (tunnel, connection, relay, cert)
 }
 
+/// Asserts that `frontend`'s `/metrics` has `dynamo_frontend_l2_refusals_total` at exactly
+/// `count` for `reason` and `status` (one whole exposition line).
+async fn assert_refusals(frontend: &Frontend, reason: &str, status: u16, count: u64) {
+    let (_, metrics) = get(frontend, "/metrics").await;
+    let series = format!(
+        "dynamo_frontend_l2_refusals_total{{reason=\"{reason}\",status=\"{status}\"}} {count}"
+    );
+    assert!(
+        metrics.lines().any(|line| line == series),
+        "{series}: {metrics}"
+    );
+}
+
 // ---------------------------------------------------------------------------------------------
 // Tests
 
@@ -206,6 +219,8 @@ async fn unregistered_model_404_is_an_evict_refusal() {
     );
     // The frontend's own error body, as a direct client gets it.
     assert_eq!(response.json()["code"], 404);
+    // D-PXY-03 (SRD PXY-04, OVL-03), D-OBS-04 (SRD OBS-04): counted by reason and status.
+    assert_refusals(&frontend, "upstream_model_unregistered", 404, 1).await;
 
     tunnel.stop().await;
 }
@@ -223,6 +238,8 @@ async fn registered_model_404_passes_through() {
     assert_eq!(response.status, 404, "{}", response.text());
     assert_no_internal_headers(&response.headers);
     assert!(!response.signal().retryable);
+    // D-OBS-04 (SRD OBS-04): an answer, not a refusal, so not counted.
+    assert_refusals(&frontend, "upstream_model_unregistered", 404, 0).await;
 
     tunnel.stop().await;
 }
@@ -264,17 +281,17 @@ async fn overload_deadline_and_unavailable_become_refusals() {
         }
     }
 
-    // D-PXY-03 (SRD PXY-04, OVL-03), D-OBS-02 (SRD OBS-02): every refusal is counted by reason
+    // D-PXY-03 (SRD PXY-04, OVL-03), D-OBS-04 (SRD OBS-04): every refusal is counted by reason
     // and status; Stargate's deadline (504) is told from the frontend's own queue deadline (429).
-    let (_, metrics) = get(&frontend, "/metrics").await;
-    for series in [
-        "dynamo_frontend_l2_refusals_total{reason=\"upstream_overloaded\",status=\"529\"} 2",
-        "dynamo_frontend_l2_refusals_total{reason=\"queue_deadline\",status=\"429\"} 2",
-        "dynamo_frontend_l2_refusals_total{reason=\"upstream_unavailable\",status=\"503\"} 2",
-        "dynamo_frontend_l2_refusals_total{reason=\"queue_deadline\",status=\"504\"} 0",
-        "dynamo_frontend_l2_refusals_total{reason=\"draining\",status=\"503\"} 0",
+    for (reason, status, count) in [
+        ("upstream_overloaded", 529, 2),
+        ("queue_deadline", 429, 2),
+        ("upstream_unavailable", 503, 2),
+        ("queue_deadline", 504, 0),
+        ("draining", 503, 0),
+        ("upstream_model_unregistered", 404, 0),
     ] {
-        assert!(metrics.contains(series), "{series}: {metrics}");
+        assert_refusals(&frontend, reason, status, count).await;
     }
 
     tunnel.stop().await;
@@ -492,6 +509,9 @@ async fn draining_frontend_refuses_tunnel_requests() {
     let refused = chat(&connection, "req-draining", ECHO_MODEL, &[], true).await;
     assert_draining_refusal(&refused, "req-draining");
     assert!(frontend.echo.seen.lock().unwrap().is_empty());
+    // D-PXY-03 (SRD PXY-04, OVL-03), D-OBS-04 (SRD OBS-04): the handler's draining refusal is
+    // counted.
+    assert_refusals(&frontend, "draining", 503, 1).await;
 
     tunnel.stop().await;
 }
@@ -523,6 +543,9 @@ async fn declared_model_missing_here_is_a_transient_refusal() {
     assert_eq!(headers["x-request-id"], "req-declared");
     assert_eq!(response.signal().effective_scope(), RefusalScope::Transient);
     assert_eq!(response.json()["error"]["code"], "upstream_unavailable");
+    // D-PXY-03 (SRD PXY-04, OVL-03), D-OBS-04 (SRD OBS-04): counted, and not as an eviction.
+    assert_refusals(&frontend, "upstream_unavailable", 503, 1).await;
+    assert_refusals(&frontend, "upstream_model_unregistered", 404, 0).await;
 
     tunnel.stop().await;
 }
@@ -933,10 +956,6 @@ fn assert_deadline_refusal(response: &l2_stargate::TestResponse, request_id: &st
     assert_eq!(body["error"]["origin"], "l2");
 }
 
-/// The frontend's `dynamo_frontend_l2_refusals_total` series for Stargate's deadline.
-const DEADLINE_REFUSALS: &str =
-    "dynamo_frontend_l2_refusals_total{reason=\"queue_deadline\",status=\"504\"}";
-
 // D-SG-03 (SRD ING-09, OVL-04), D-SG-05 (SRD ING-10): Stargate's deadline ends a request that has
 // no response head by then: the engine request is cancelled and Stargate gets Pylon's retryable
 // 504 `queue_deadline` refusal, counted, so it can try another pool within its own deadline.
@@ -964,11 +983,7 @@ async fn stargates_deadline_cancels_the_engine_request() {
         started.elapsed()
     );
     frontend.silent.kills.wait().await;
-    let (_, metrics) = get(&frontend, "/metrics").await;
-    assert!(
-        metrics.contains(&format!("{DEADLINE_REFUSALS} 1")),
-        "{metrics}"
-    );
+    assert_refusals(&frontend, "queue_deadline", 504, 1).await;
 
     // A deadline far enough ahead changes nothing.
     let later = deadline_header(60_000);
@@ -1019,11 +1034,7 @@ async fn a_passed_or_malformed_deadline_never_reaches_the_engine() {
     assert_eq!(response.headers["x-stargate-error-code"], "invalid_request");
     assert!(!response.signal().retryable);
     assert!(frontend.echo.seen.lock().unwrap().is_empty());
-    let (_, metrics) = get(&frontend, "/metrics").await;
-    assert!(
-        metrics.contains(&format!("{DEADLINE_REFUSALS} 1")),
-        "{metrics}"
-    );
+    assert_refusals(&frontend, "queue_deadline", 504, 1).await;
     tunnel.stop().await;
 }
 

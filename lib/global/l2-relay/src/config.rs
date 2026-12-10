@@ -33,8 +33,14 @@
 //!   (audience `l2-feed`) goes to any peer at a roster address;
 //! - no `--stargate-token`: the announcement and the seed are unauthenticated (PSA-01);
 //! - a replica ID that is not this pod's UID: neither `POD_UID` nor `--replica-id`, an explicit
-//!   ID other than `POD_UID`, or an ID that is not a UUID (the form of a Kubernetes pod UID).
-//!   Stargate tells relay replicas apart by it, so two replicas with one ID displace each other.
+//!   ID other than `POD_UID`, or an ID that is not a UUID (the form of a Kubernetes pod UID: 36
+//!   characters, hyphenated, not nil). Stargate tells relay replicas apart by it, so two replicas
+//!   with one ID displace each other.
+//!
+//! The flag has no negation and its variable fails closed: `L2_RELAY_PRODUCTION_CONFIG_CHECK`
+//! with a value that is neither truthy nor falsy is a command-line error, so a typo cannot turn
+//! the check off. `--stargate` (one replica, without the list) is not a violation: it is
+//! TLS-verified like the list's replicas and only skips discovery.
 //!
 //! Design note (D-PRL-09): the SDD says the graph's namespaces come "from the declaration". The
 //! declaration file is the format both pool kinds share (pool-link `control::declaration`, with
@@ -465,13 +471,19 @@ fn replica_id_violation(
             "--replica-id (L2_RELAY_REPLICA_ID) {id:?} is not this pod's UID (POD_UID \
              {pod_uid:?}): Stargate tells relay replicas apart by it"
         )),
-        (Some(id), _) | (None, Some(id)) => uuid::Uuid::try_parse(id).is_err().then(|| {
+        (Some(id), _) | (None, Some(id)) => (!is_pod_uid(id)).then(|| {
             format!(
                 "the replica ID {id:?} is not a pod UID (a UUID): set POD_UID or --replica-id \
                  (L2_RELAY_REPLICA_ID) from the downward API (metadata.uid)"
             )
         }),
     }
+}
+
+/// Whether `id` has the form of a Kubernetes pod UID: a hyphenated UUID (36 characters), not
+/// nil. The braced, `urn:uuid:` and 32-digit forms `Uuid::try_parse` also takes are refused.
+fn is_pod_uid(id: &str) -> bool {
+    id.len() == 36 && uuid::Uuid::try_parse(id).is_ok_and(|uid| !uid.is_nil())
 }
 
 fn pool_link(error: impl std::fmt::Display) -> RelayConfigError {
@@ -855,11 +867,19 @@ mod tests {
         )
         .unwrap();
         assert!(other.contains("is not this pod's UID"), "{other}");
-        assert!(
-            violation(Some("relay-0"), &[])
-                .unwrap()
-                .contains("is not a pod UID")
-        );
+        for not_a_uid in [
+            "relay-0",
+            "00000000-0000-0000-0000-000000000000",
+            "0d4e8a2c5b7f4e1a9c3d6f2b8e1a7c45",
+            "urn:uuid:0d4e8a2c-5b7f-4e1a-9c3d-6f2b8e1a7c45",
+        ] {
+            assert!(
+                violation(Some(not_a_uid), &[])
+                    .unwrap()
+                    .contains("is not a pod UID"),
+                "{not_a_uid}"
+            );
+        }
     }
 
     // D-SEC-02 (SRD SEC-L2-02): the flag's variable is the one the crate docs give the operator.
@@ -876,6 +896,21 @@ mod tests {
             Some("L2_RELAY_PRODUCTION_CONFIG_CHECK")
         );
         assert!(!args(&[]).production_config_check);
+        // The variable fails closed: the flag's parser (`BoolishValueParser`) takes only
+        // true/false spellings. Checked on the parser itself: setting the variable here would
+        // race the other tests' parsing.
+        use clap::builder::TypedValueParser as _;
+        let parse = |value: &str| {
+            clap::builder::BoolishValueParser::new().parse_ref(
+                &command,
+                None,
+                std::ffi::OsStr::new(value),
+            )
+        };
+        assert!(parse("true").unwrap() && !parse("0").unwrap());
+        for typo in ["enabled", "ture"] {
+            assert!(parse(typo).is_err(), "{typo}");
+        }
     }
 
     // D-DSC-02 (SRD DSC-02): the seed is read with the Stargate token.
