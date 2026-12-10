@@ -103,9 +103,11 @@ impl<H: TunnelHandler> TunnelClient<H> {
         })
     }
 
-    // D-API-05 (SRD PRL-01, PRL-03): seam for the control stream; nothing uses it in this slice.
-    /// Sets the hook that runs the control stream on connections that negotiated protocol
-    /// version 2 or later (see [`ControlStreamHook`]). Without one, no control stream is opened.
+    // D-API-05 (SRD PRL-01, PRL-03), D-PRL-09 (SRD PRL-01): the relay's control stream.
+    /// Sets the hook that runs the control stream on every connection that is not a legacy v1
+    /// session (see [`ControlStreamHook`]): the pool relay's (`crate::relay::Relay::hook`).
+    /// Without one, no control stream is opened, as on every pool proxy's tunnel from protocol
+    /// version 4.
     pub fn with_control_hook(mut self, hook: Arc<dyn ControlStreamHook>) -> Self {
         self.control = Some(hook);
         self
@@ -471,7 +473,9 @@ impl TunnelSession {
         crate::wire::is_legacy_protocol_version(self.protocol_version)
     }
 
-    /// Whether this connection carries a control stream (D-API-05): protocol version 2 or later.
+    /// Whether this connection may carry a control stream (D-API-05): not a legacy v1 session.
+    /// From protocol version 4 only a relay opens one (its client has a control hook); a pool
+    /// proxy's client has none, so its tunnels carry requests only (D-PRL-09).
     pub fn control_stream_negotiated(&self) -> bool {
         !self.is_legacy()
     }

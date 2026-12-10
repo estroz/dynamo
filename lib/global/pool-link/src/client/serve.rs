@@ -99,8 +99,8 @@ pub fn draining_refusal() -> Refusal {
 /// [`ControlContext::closing`] is cancelled.
 ///
 /// [`TunnelConnection::serve`] calls [`Self::run`] once, after the handshake and before it
-/// accepts the first request stream, only when the session negotiated protocol version 2 or
-/// later ([`TunnelSession::control_stream_negotiated`]). The future runs in its own task beside
+/// accepts the first request stream, only when the session is not a legacy v1 session
+/// ([`TunnelSession::control_stream_negotiated`]). The future runs in its own task beside
 /// the request streams; when serving ends the client cancels `closing`, waits up to the close
 /// linger for the future, then cancels it.
 pub trait ControlStreamHook: Send + Sync + 'static {
