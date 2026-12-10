@@ -44,6 +44,17 @@ pub const OVERLOADED_MODEL: &str = "overloaded-model";
 pub const DEADLINE_MODEL: &str = "deadline-model";
 pub const UNAVAILABLE_MODEL: &str = "unavailable-model";
 pub const NOT_FOUND_MODEL: &str = "not-found-model";
+/// Fails as the router does when no worker can be reached (`CannotConnect`): 503.
+pub const CANNOT_CONNECT_MODEL: &str = "cannot-connect-model";
+/// Fails as the router does when a worker's connection was lost (`Disconnected`): 503.
+pub const DISCONNECTED_MODEL: &str = "disconnected-model";
+/// Fails as the router does when the addressed worker does not serve it (`WorkerUnavailable`):
+/// 503.
+pub const WORKER_UNAVAILABLE_MODEL: &str = "worker-unavailable-model";
+/// Fails as the router does when connecting to a worker timed out (`ConnectionTimeout`): 504.
+pub const CONNECT_TIMEOUT_MODEL: &str = "connect-timeout-model";
+/// Fails with an internal error: 500.
+pub const INTERNAL_MODEL: &str = "internal-model";
 
 pub async fn within<T>(future: impl Future<Output = T>) -> T {
     tokio::time::timeout(WAIT, future)
@@ -201,11 +212,18 @@ pub struct Frontend {
 }
 
 /// Dynamo's HTTP service with the test engines and one extension route that answers with the
-/// headers it received (and two headers the tunnel must not relay back).
+/// headers it received (and two headers the tunnel must not relay back). The Anthropic Messages
+/// endpoint is off, as in a frontend without `DYN_ENABLE_ANTHROPIC_API`.
 pub fn frontend() -> Frontend {
+    frontend_with_anthropic(false)
+}
+
+/// Like [`frontend`], with the Anthropic Messages endpoint on or off.
+pub fn frontend_with_anthropic(anthropic: bool) -> Frontend {
     let service = HttpService::builder()
         .host("127.0.0.1")
         .enable_chat_endpoints(true)
+        .enable_anthropic_endpoints(anthropic)
         .add_frontend_route_extension(|_context| {
             Ok(FrontendRouteSet::builder()
                 .route(
@@ -271,6 +289,23 @@ pub fn frontend() -> Frontend {
             failure(DynamoErrorType::Unavailable, None),
         ),
         (NOT_FOUND_MODEL, failure(DynamoErrorType::NotFound, None)),
+        (
+            CANNOT_CONNECT_MODEL,
+            failure(DynamoErrorType::CannotConnect, None),
+        ),
+        (
+            DISCONNECTED_MODEL,
+            failure(DynamoErrorType::Disconnected, None),
+        ),
+        (
+            WORKER_UNAVAILABLE_MODEL,
+            failure(DynamoErrorType::WorkerUnavailable, None),
+        ),
+        (
+            CONNECT_TIMEOUT_MODEL,
+            failure(DynamoErrorType::ConnectionTimeout, None),
+        ),
+        (INTERNAL_MODEL, failure(DynamoErrorType::Internal, None)),
     ] {
         manager
             .add_chat_completions_model(model, model, Arc::new(Failing(error)))
@@ -279,6 +314,11 @@ pub fn frontend() -> Frontend {
     service
         .enable_model_endpoint(EndpointType::Chat, true)
         .unwrap();
+    if anthropic {
+        service
+            .enable_model_endpoint(EndpointType::AnthropicMessages, true)
+            .unwrap();
+    }
     Frontend {
         service,
         echo,

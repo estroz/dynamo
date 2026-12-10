@@ -15,7 +15,8 @@
 //! (`lib/global/l2-relay`), tested there.
 //!
 //! Covers D-PXY-01, D-PXY-02, D-PXY-03, D-PXY-05, D-PXY-06, D-PXY-07, D-PXY-08, D-PXY-12,
-//! D-PXY-15, D-SG-03, D-SG-05 and D-API-10; build with `--features l2`:
+//! D-PXY-14, D-PXY-15, D-SG-03, D-SG-05 and D-API-10 (the refusals cases are listed in nvcf
+//! `stargate/docs/l2-verify/refusals.md`); build with `--features l2`:
 //!
 //! ```text
 //! cargo test -p dynamo-llm --features l2 --test l2_tunnel
@@ -50,8 +51,9 @@ use dynamo_pool_link::state::ModelStatus;
 use dynamo_pool_link::wire::{self, RecvBodyFrame};
 use l2_feed::{FeedCert, TestRelay, feed_cert, test_feed};
 use l2_frontend::{
-    DEADLINE_MODEL, ECHO_MODEL, Frontend, NOT_FOUND_MODEL, OVERLOADED_MODEL, SILENT_MODEL, Seen,
-    UNAVAILABLE_MODEL, frontend, get, within,
+    CANNOT_CONNECT_MODEL, CONNECT_TIMEOUT_MODEL, DEADLINE_MODEL, DISCONNECTED_MODEL, ECHO_MODEL,
+    Frontend, INTERNAL_MODEL, NOT_FOUND_MODEL, OVERLOADED_MODEL, SILENT_MODEL, Seen,
+    UNAVAILABLE_MODEL, WORKER_UNAVAILABLE_MODEL, frontend, frontend_with_anthropic, get, within,
 };
 use l2_stargate::{
     REPLICA_ID, SERVER_NAME, TestStargate, assert_draining_refusal, assert_no_control_stream,
@@ -548,6 +550,129 @@ async fn declared_model_missing_here_is_a_transient_refusal() {
     assert_refusals(&frontend, "upstream_model_unregistered", 404, 0).await;
 
     tunnel.stop().await;
+}
+
+// D-PXY-03 (SRD PXY-04, OVL-03), D-API-10 (SRD PXY-04, BKD-08), D-SG-04 (SRD ING-08, SEL-08),
+// refusals case 2: an engine that cannot be reached (no worker connection, a worker's connection
+// lost, the addressed worker not serving the endpoint) is the frontend's 503, which the tunnel
+// sends as a transient `upstream_unavailable` refusal before any byte, for streaming and
+// unary requests alike, so Stargate retries it on another replica or pool.
+#[tokio::test]
+async fn an_unreachable_engine_is_a_transient_refusal() {
+    let frontend = frontend();
+    let stargate = TestStargate::start();
+    let shutdown = CancellationToken::new();
+    let (tunnel, connection) = connect(&frontend, &stargate, &shutdown).await;
+
+    for model in [
+        CANNOT_CONNECT_MODEL,
+        DISCONNECTED_MODEL,
+        WORKER_UNAVAILABLE_MODEL,
+        UNAVAILABLE_MODEL,
+    ] {
+        for stream in [true, false] {
+            let response = chat(&connection, "req-unreachable", model, &[], stream).await;
+            assert_eq!(response.status, 503, "{model}: {}", response.text());
+            let headers = &response.headers;
+            assert_eq!(headers["x-stargate-retryable"], "true", "{model}");
+            assert_eq!(
+                headers["x-stargate-retry-reason"], "upstream_unavailable",
+                "{model}"
+            );
+            assert_eq!(headers["x-stargate-refusal-scope"], "transient", "{model}");
+            assert_eq!(headers["x-stargate-retry-after-ms"], "1000", "{model}");
+            assert!(response.signal().retryable, "{model}");
+        }
+    }
+    assert_refusals(&frontend, "upstream_unavailable", 503, 8).await;
+
+    tunnel.stop().await;
+}
+
+// D-PXY-03 (SRD PXY-04, OVL-03), refusals case 2: GAP, characterised so the fix flips this test.
+// An engine whose connection attempt timed out is the frontend's 504, and an internal failure its
+// 500; neither is a refusal today, so Stargate does not retry them and the caller gets the
+// frontend's own answer. A connect timeout happens before any byte reaches the engine, so it
+// could be retried like the 503 above, but the tunnel sees only the status, which a response
+// timeout (the engine accepted the request) shares.
+#[tokio::test]
+async fn an_engine_that_timed_out_or_failed_is_not_a_refusal_today() {
+    let frontend = frontend();
+    let stargate = TestStargate::start();
+    let shutdown = CancellationToken::new();
+    let (tunnel, connection) = connect(&frontend, &stargate, &shutdown).await;
+
+    for (model, status) in [(CONNECT_TIMEOUT_MODEL, 504), (INTERNAL_MODEL, 500)] {
+        let response = chat(&connection, "req-timeout", model, &[], true).await;
+        assert_eq!(response.status, status, "{model}: {}", response.text());
+        assert!(!response.signal().retryable, "{model}");
+        assert!(
+            !response.headers.contains_key("x-stargate-retry-reason"),
+            "{model}"
+        );
+    }
+    assert_refusals(&frontend, "upstream_unavailable", 503, 0).await;
+    assert_refusals(&frontend, "queue_deadline", 504, 0).await;
+
+    tunnel.stop().await;
+}
+
+// D-PXY-14 (SRD PXY-16, BKD-02), D-PXY-03 (SRD PXY-04), refusals case 5: with the Anthropic
+// Messages endpoint on (`DYN_ENABLE_ANTHROPIC_API`, which the Dynamo operator sets on L2
+// frontends, D-DEP-10) a Messages request is served, translated by the frontend. With it off, a
+// registered model's Messages request is the frontend's 404 for an unmatched route, which is
+// not a refusal: GAP, characterised so the fix flips this test. Stargate does not retry it,
+// although a replica of the same pool with the endpoint on could serve it; the operator's flag
+// is what keeps this from happening. An unregistered model is still the evict refusal.
+#[tokio::test]
+async fn the_messages_format_is_served_when_enabled_and_a_404_when_not() {
+    let messages = |model: &str| {
+        json!({
+            "model": model,
+            "max_tokens": 16,
+            "messages": [{"role": "user", "content": "hello"}],
+        })
+    };
+    for enabled in [true, false] {
+        let frontend = frontend_with_anthropic(enabled);
+        let stargate = TestStargate::start();
+        let shutdown = CancellationToken::new();
+        let (tunnel, connection) = connect(&frontend, &stargate, &shutdown).await;
+
+        let send = |request_id: &'static str, model: &'static str| {
+            let connection = connection.clone();
+            let body = messages(model);
+            async move {
+                let recv = send_request(
+                    &connection,
+                    "/v1/messages",
+                    &stargate_headers(request_id, model),
+                    &body,
+                )
+                .await;
+                read_response(recv).await
+            }
+        };
+        let served = send("req-messages", ECHO_MODEL).await;
+        if enabled {
+            assert_eq!(served.status, 200, "{}", served.text());
+            assert_eq!(served.json()["type"], "message");
+            assert!(!served.signal().retryable);
+        } else {
+            assert_eq!(served.status, 404, "{}", served.text());
+            assert!(
+                !served.signal().retryable,
+                "no format_not_served refusal yet"
+            );
+            assert!(!served.headers.contains_key("x-stargate-retry-reason"));
+        }
+        // A model this frontend does not serve is refused either way (no Messages-specific
+        // signal: the model manager's answer decides).
+        let unknown = send("req-messages-unknown", "no-such-model").await;
+        assert_eq!(unknown.status, 404, "{}", unknown.text());
+        assert!(unknown.signal().retryable, "{}", unknown.text());
+        tunnel.stop().await;
+    }
 }
 
 // D-PXY-12 (SRD ING-11, PXY-06): the required and typed headers are checked as Pylon checks them;
