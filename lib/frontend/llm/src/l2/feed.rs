@@ -18,9 +18,12 @@
 //!   connection is refused as "could not be checked" and the relay retries with backoff.
 //! - The client is built on the first relay connection, not at start (D-PXY-13: nothing is
 //!   opened before it is used); a failure to build it is retried on the next connection.
-//! - D-SEC-10: the token is never logged, and neither is the API server's answer (a TokenReview
-//!   response echoes the token in `spec.token`), so the answer is read as text and parsed here,
-//!   never through a path that logs a body it fails to parse.
+//! - D-SEC-10: the token is never logged, and neither is a successful answer (a TokenReview
+//!   response echoes the token in `spec.token`): a 2xx answer is read as text and parsed here,
+//!   never through kube's typed path, which logs a body it fails to parse. An error answer
+//!   (4xx, 5xx) is reported by its status code only: kube itself may log an error body that is
+//!   not a Kubernetes `Status` at `warn`, but the API server answers a TokenReview error with a
+//!   `Status`, which echoes no token.
 //!
 //! Design note (D-PXY-15): every relay connection costs one TokenReview, and a relay reconnects
 //! only when its token expires or the connection breaks, so a pool of `N` frontends with `R`
@@ -116,7 +119,15 @@ impl TokenReviewValidator {
         let text = match tokio::time::timeout(self.timeout, client.request_text(request)).await {
             Ok(Ok(text)) => text,
             Ok(Err(error)) => {
-                let reason = format!("the TokenReview API refused or failed: {error}");
+                // D-SEC-10 (SRD SEC-L2-06): an API error is reported by its code, never its body.
+                let reason = match &error {
+                    kube::Error::Api(response) => format!(
+                        "the TokenReview API answered {} {}",
+                        response.code, response.reason
+                    ),
+                    // A transport error carries no response body.
+                    other => format!("the TokenReview API could not be reached: {other}"),
+                };
                 if matches!(&error, kube::Error::Api(response) if response.code == 401 || response.code == 403)
                 {
                     tracing::warn!(

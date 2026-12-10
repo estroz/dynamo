@@ -19,7 +19,7 @@
 //! | `--l2-seed` | `DYN_L2_SEED` | `host:port` of one Stargate replica (or its regional ingress) to dial, without the replica list: tests and single-replica setups |
 //! | `--l2-pool-config` | `DYN_L2_POOL_CONFIG` | Path of the pool declaration file (JSON, below) |
 //! | `--l2-token-file` | `DYN_L2_TOKEN_FILE` | Projected service-account token (audience `stargate`), re-read on every handshake |
-//! | `--l2-replica-id` | `DYN_L2_REPLICA_ID` | This replica's ID; default `POD_UID`, else `HOSTNAME`, else `/etc/hostname`. Must be unique per frontend process: two processes with one ID displace each other at Stargate (the newer incarnation wins), so set `POD_UID` from the downward API (`metadata.uid`) and never rely on `HOSTNAME` where two frontends share a hostname |
+//! | `--l2-replica-id` | `DYN_L2_REPLICA_ID` | This replica's ID; default `POD_UID`, else `HOSTNAME`, else `/etc/hostname`. Must be unique per frontend process: two processes with one ID displace each other at Stargate (the newer incarnation wins), so set `POD_UID` from the downward API (`metadata.uid`) and never rely on `HOSTNAME` where two frontends share a hostname. With the accounting feed (`--l2-feed-*`) the hostname fallbacks are refused: the pool relay keys its roster on the pod UID (the EndpointSlice's `targetRef.uid`), so the replica ID must be `POD_UID` or set explicitly to it |
 //! | `--l2-tls-ca-path` | `DYN_L2_TLS_CA_PATH` | PEM bundle of the L2 private CA that signs Stargate's certificates: the tunnels' and the discovery seed's |
 //! | `--l2-tls-server-name` | `DYN_L2_TLS_SERVER_NAME` | With `--l2-seed` only: TLS SNI and certificate name of that replica; default its host (`stargate` for an IP or `localhost`). Listed replicas are dialed with the SNI the list names |
 //! | `--l2-tls-insecure` | `DYN_L2_TLS_INSECURE` | Skip the tunnels' certificate verification; local development only |
@@ -475,8 +475,9 @@ impl L2Settings {
             );
         }
 
-        let replica_id = match &self.replica_id {
-            Some(replica_id) => replica_id.clone(),
+        let feed = self.resolve_feed()?;
+        let (replica_id, from_hostname) = match &self.replica_id {
+            Some(replica_id) => (replica_id.clone(), false),
             None => default_replica_id(&lookup).ok_or_else(|| {
                 L2ConfigError::Invalid(format!(
                     "no replica ID: set --l2-replica-id ({DYN_L2_REPLICA_ID}), {POD_UID} or \
@@ -484,6 +485,24 @@ impl L2Settings {
                 ))
             })?,
         };
+        // D-PXY-15 (SRD PXY-07, PRL-07): the relay's roster keys on the pod UID, and the feed
+        // client refuses a proxy whose replica ID is another one.
+        if from_hostname {
+            if feed.is_some() {
+                return invalid(format!(
+                    "the L2 accounting feed needs the pod UID as this replica's ID: set \
+                     {POD_UID} from the downward API (metadata.uid), or --l2-replica-id \
+                     ({DYN_L2_REPLICA_ID}) to it; the pool relay keys its roster on the \
+                     EndpointSlice's targetRef.uid, so a frontend known by its hostname is never \
+                     read"
+                ));
+            }
+            tracing::warn!(
+                %replica_id,
+                "the L2 replica ID falls back to the hostname ({POD_UID} is not set): use it for \
+                 development only"
+            );
+        }
 
         let target = match seed {
             Seed::Replica(target) => L2Target::Replica(target),
@@ -513,8 +532,6 @@ impl L2Settings {
                  number of input tokens per second"
             ));
         }
-
-        let feed = self.resolve_feed()?;
 
         // D-PRL-01 (SRD PRL-01, DSC-04), D-DEP-01 (SRD PRC-03): pool-link's bounded reader, with
         // the `poolHello` size check (the relay announces this same file).
@@ -662,20 +679,24 @@ enum Seed<'a> {
     Replica(ReplicaTarget),
 }
 
-/// `POD_UID`, else `HOSTNAME`, else `/etc/hostname`; blank values are skipped.
-fn default_replica_id(lookup: &impl Fn(&str) -> Option<String>) -> Option<String> {
+/// `POD_UID`, else `HOSTNAME`, else `/etc/hostname`; blank values are skipped. The flag is
+/// whether the ID came from a hostname.
+fn default_replica_id(lookup: &impl Fn(&str) -> Option<String>) -> Option<(String, bool)> {
     let nonblank = |value: String| {
         let value = value.trim().to_owned();
         (!value.is_empty()).then_some(value)
     };
-    lookup(POD_UID)
+    if let Some(pod_uid) = lookup(POD_UID).and_then(nonblank) {
+        return Some((pod_uid, false));
+    }
+    lookup(HOSTNAME)
         .and_then(nonblank)
-        .or_else(|| lookup(HOSTNAME).and_then(nonblank))
         .or_else(|| {
             std::fs::read_to_string("/etc/hostname")
                 .ok()
                 .and_then(nonblank)
         })
+        .map(|hostname| (hostname, true))
 }
 
 // D-DSC-02 (SRD DSC-02), D-PXY-01 (SRD PXY-01): where the tunnels go.
@@ -1209,5 +1230,40 @@ mod tests {
         bad_key[2] = (DYN_L2_FEED_KEY_PATH, cert.path().to_str().unwrap());
         bad_key.push((DYN_L2_FEED_RELAY_ACCOUNT, "team-a/pool-a-relay"));
         assert!(matches!(resolve(&bad_key), Err(L2ConfigError::Feed(_))));
+    }
+
+    // D-PXY-15 (SRD PXY-07, PRL-07): with the feed, the replica ID must be the pod UID (or set
+    // explicitly): the relay's roster keys on it, so the hostname fallback is refused.
+    #[test]
+    fn the_feed_needs_the_pod_uid() {
+        let pool = pool_file(POOL);
+        let (cert, key) = feed_files();
+        let resolve = |env: &[(&str, &str)], explicit: Option<&str>| {
+            let mut vars = vec![
+                (DYN_L2_SEED, "127.0.0.1:4433"),
+                (DYN_L2_POOL_CONFIG, pool.path().to_str().unwrap()),
+                (DYN_L2_TLS_INSECURE, "1"),
+                (DYN_L2_FEED_LISTEN, "4434"),
+                (DYN_L2_FEED_CERT_PATH, cert.path().to_str().unwrap()),
+                (DYN_L2_FEED_KEY_PATH, key.path().to_str().unwrap()),
+                (DYN_L2_FEED_RELAY_ACCOUNT, "team-a/pool-a-relay"),
+            ];
+            if let Some(explicit) = explicit {
+                vars.push((DYN_L2_REPLICA_ID, explicit));
+            }
+            L2Settings::from_lookup(lookup(&vars)).resolve(lookup(env))
+        };
+        let error = resolve(&[(HOSTNAME, "frontend-0")], None)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(POD_UID), "{error}");
+        let config = resolve(&[(POD_UID, "uid-1"), (HOSTNAME, "frontend-0")], None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(config.replica_id, "uid-1");
+        let config = resolve(&[(HOSTNAME, "frontend-0")], Some("uid-2"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(config.replica_id, "uid-2");
     }
 }

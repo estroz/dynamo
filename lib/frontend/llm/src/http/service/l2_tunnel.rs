@@ -42,8 +42,8 @@
 //! - SDD 3.5, D-PXY-06 (SRD PXY-09, MDL-09): a draining frontend answers every new tunnel request
 //!   with pool-link's `draining` refusal before the router; the tunnel client does the same for
 //!   streams that arrive after its own shutdown started.
-//! - SDD 3.2, D-SG-05 (SRD ING-10, BKD-02: stop work on cancellation): when Stargate stops or
-//!   resets the stream, the router future or the response body is dropped, which cancels the
+//! - SDD 3.2, D-SG-05 (SRD ING-10; also BKD-02, stop work on cancellation): when Stargate stops
+//!   or resets the stream, the router future or the response body is dropped, which cancels the
 //!   request exactly as an HTTP client disconnect does (`dynamo_http_server::disconnect`). The
 //!   same happens when one response write waits longer than the write-idle timeout
 //!   (`DYN_HTTP_WRITE_IDLE_TIMEOUT_SECS`, default 120 s, the HTTP listener's bound on a stalled
@@ -426,8 +426,8 @@ impl TunnelHandler for FrontendTunnelHandler {
                 }
             };
 
-        // D-SG-05 (SRD ING-10, BKD-02): Stargate cancelled before the head; dropping the router
-        // future cancels the request as an HTTP disconnect does. D-SG-03 (SRD ING-09): so does
+        // D-SG-05 (SRD ING-10): Stargate cancelled before the head; dropping the router future
+        // cancels the request as an HTTP disconnect does (BKD-02). D-SG-03 (SRD ING-09): so does
         // Stargate's deadline, answered with a 504 `upstream_timeout`.
         let routed = tokio::select! {
             biased;

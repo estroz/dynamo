@@ -1349,7 +1349,9 @@ class FrontendArgGroup(ArgGroup):
                 "This replica's L2 ID. Default: POD_UID, else HOSTNAME, else "
                 "/etc/hostname. Must be unique per frontend process: two frontends "
                 "with one ID displace each other at Stargate. In Kubernetes set "
-                "POD_UID from the downward API (metadata.uid)."
+                "POD_UID from the downward API (metadata.uid). With the accounting "
+                "feed (--l2-feed-*) the hostname fallbacks are refused: the pool "
+                "relay keys its roster on the pod UID."
             ),
             env=self.env,
         )
@@ -1414,7 +1416,8 @@ class FrontendArgGroup(ArgGroup):
                 "Where the L2 accounting feed listens (QUIC over UDP): a port, bound "
                 "on 0.0.0.0, or a socket address such as [::]:4434. The pool relay's "
                 "replicas dial it to read this replica's accounting. Needs the other "
-                "--l2-feed-* settings; without any, no relay can read this replica."
+                "--l2-feed-* settings, and the pod UID as the replica ID (POD_UID or "
+                "--l2-replica-id); without any, no relay can read this replica."
             ),
             env=self.env,
         )

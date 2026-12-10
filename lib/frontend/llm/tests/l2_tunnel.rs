@@ -1088,8 +1088,9 @@ async fn another_identity_cannot_read_the_feed() {
 }
 
 // D-PXY-06 (SRD PXY-09, MDL-09), D-PXY-15 (SRD PXY-07): on the frontend's shutdown the feed
-// reports every declared model draining while the tunnel still serves; the
-// tunnel drains after the relays had time to publish it, and then closes.
+// reports every declared model draining while the tunnel still serves (an in-flight request
+// finishes, a new one is answered); the tunnel drains after the relays had time to publish it,
+// and then closes.
 #[tokio::test]
 async fn shutdown_reports_draining_on_the_feed_before_the_tunnel_closes() {
     let frontend = frontend();
@@ -1097,6 +1098,18 @@ async fn shutdown_reports_draining_on_the_feed_before_the_tunnel_closes() {
     let shutdown = CancellationToken::new();
     let (tunnel, connection, relay, _cert) =
         connect_with_feed(&frontend, &stargate, &shutdown, options(&shutdown)).await;
+
+    // An in-flight request: about 1.5 s of output at 10 ms per character.
+    let prompt = "s".repeat(150);
+    let mut in_flight = send_request(
+        &connection,
+        "/v1/chat/completions",
+        &stargate_headers("req-in-flight", ECHO_MODEL),
+        &chat_body(ECHO_MODEL, &prompt, true),
+    )
+    .await;
+    let (status, _) = read_head(&mut in_flight).await;
+    assert_eq!(status, 200);
 
     let started = std::time::Instant::now();
     shutdown.cancel();
@@ -1114,6 +1127,24 @@ async fn shutdown_reports_draining_on_the_feed_before_the_tunnel_closes() {
         connection.close_reason().is_none(),
         "the tunnel closed before the relays could publish the draining report"
     );
+    // During the publish grace the tunnel still serves: a new request is answered (served, or
+    // refused with the retryable `draining` once the drain started), never reset.
+    let during_grace = chat(&connection, "req-during-grace", ECHO_MODEL, &[], true).await;
+    if during_grace.status == 200 {
+        assert_eq!(streamed_content(&during_grace.text()), "hello");
+    } else {
+        assert_draining_refusal(&during_grace, "req-during-grace");
+    }
+    // The in-flight request finishes whole.
+    let mut text = String::new();
+    loop {
+        match within(in_flight.recv_body()).await.unwrap() {
+            RecvBodyFrame::Body(chunk) => text.push_str(std::str::from_utf8(&chunk).unwrap()),
+            RecvBodyFrame::End => break,
+            RecvBodyFrame::TrailersReady => panic!("no trailers"),
+        }
+    }
+    assert_eq!(streamed_content(&text), prompt);
     within(connection.closed()).await;
     assert!(
         started.elapsed() >= Duration::from_millis(900),
