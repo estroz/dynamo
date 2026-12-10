@@ -65,6 +65,7 @@ NO_L2 = {
     "feed_cert_path": None,
     "feed_key_path": None,
     "feed_relay_account": None,
+    "production_config_check": False,
 }
 
 
@@ -104,6 +105,7 @@ def test_l2_cli_flags_become_binding_args() -> None:
         "feed_cert_path": None,
         "feed_key_path": None,
         "feed_relay_account": None,
+        "production_config_check": False,
     }
 
 
@@ -272,6 +274,26 @@ def test_l2_feed_flags_become_binding_args(monkeypatch: pytest.MonkeyPatch) -> N
     config = parse_frontend_config([*L2_ARGS, "--l2-tls-insecure"])
     assert config.l2_args()["feed_listen"] == "[::]:4434"
     assert config.l2_args()["feed_relay_account"] == "team-a/relay"
+
+
+# D-SEC-02 (SRD SEC-L2-02, PSA-01): the production check reaches Rust from the flag or
+# DYN_L2_PRODUCTION_CONFIG_CHECK, and the flag's negation wins over the variable. The
+# check itself runs in Rust, so an insecure setting still parses here.
+def test_l2_production_config_check_becomes_a_binding_arg(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config = parse_frontend_config(
+        [*DISCOVERY_ARGS, "--l2-tls-ca-path", "/ca.pem", "--l2-production-config-check"]
+    )
+    assert config.l2_args()["production_config_check"] is True
+    monkeypatch.setenv("DYN_L2_PRODUCTION_CONFIG_CHECK", "1")
+    config = parse_frontend_config([*L2_ARGS, "--l2-tls-insecure"])
+    assert config.l2_production_config_check is True
+    assert config.l2_args()["production_config_check"] is True
+    config = parse_frontend_config(
+        [*L2_ARGS, "--l2-tls-insecure", "--no-l2-production-config-check"]
+    )
+    assert config.l2_args()["production_config_check"] is False
 
 
 # D-PXY-15 (SRD PXY-07): some of the feed flags without the others is a flag error.

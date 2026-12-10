@@ -61,6 +61,7 @@ L2_ENV_VARS = {
     "l2_feed_cert_path": "DYN_L2_FEED_CERT_PATH",
     "l2_feed_key_path": "DYN_L2_FEED_KEY_PATH",
     "l2_feed_relay_account": "DYN_L2_FEED_RELAY_ACCOUNT",
+    "l2_production_config_check": "DYN_L2_PRODUCTION_CONFIG_CHECK",
 }
 
 
@@ -302,6 +303,9 @@ class FrontendConfig(RouterConfigBase, KvRouterConfigBase, AisPerfConfigBase):
     l2_feed_cert_path: Optional[str] = None
     l2_feed_key_path: Optional[str] = None
     l2_feed_relay_account: Optional[str] = None
+    # SDD 4.7, D-SEC-02: refuse development-only L2 settings at start. Checked in Rust
+    # only (lib/frontend/llm/src/l2/config.rs), so the list of violations has one source.
+    l2_production_config_check: bool = False
 
     _VALID_TOKENIZER_BACKENDS = {"default", "fastokens", "basetenkenizer"}
 
@@ -579,6 +583,7 @@ class FrontendConfig(RouterConfigBase, KvRouterConfigBase, AisPerfConfigBase):
             "feed_cert_path": self.l2_feed_cert_path,
             "feed_key_path": self.l2_feed_key_path,
             "feed_relay_account": self.l2_feed_relay_account,
+            "production_config_check": bool(self.l2_production_config_check),
         }
 
 
@@ -1451,6 +1456,20 @@ class FrontendArgGroup(ArgGroup):
                 "'l2-feed') is checked with the Kubernetes TokenReview API, so the "
                 "frontend's service account needs create on tokenreviews "
                 "(system:auth-delegator)."
+            ),
+            env=self.env,
+        )
+        add_negatable_bool_argument(
+            l2,
+            flag_name="--l2-production-config-check",
+            env_var="DYN_L2_PRODUCTION_CONFIG_CHECK",
+            default=False,
+            help=(
+                "Refuse to start the L2 pool proxy with a development-only setting, and "
+                "name every one: an http --l2-discovery-seed, --l2-tls-insecure, no "
+                "--l2-token-file, or a replica ID that is not this pod's UID (no POD_UID "
+                "and no --l2-replica-id, an ID other than POD_UID, or one that is not a "
+                "UUID). Set it in production. Ignored without L2."
             ),
             env=self.env,
         )

@@ -38,6 +38,7 @@ def test_native_binding_accepts_l2_args() -> None:
             pool_config="/pool.json",
             tls_ca_path="/ca.pem",
             input_tps_capacity=8000.0,
+            production_config_check=True,
         ),
         L2Args,
     )

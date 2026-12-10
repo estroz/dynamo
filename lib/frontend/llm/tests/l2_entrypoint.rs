@@ -252,6 +252,45 @@ async fn invalid_l2_configuration_fails_startup() {
     drt.shutdown();
 }
 
+// D-SEC-02 (SRD SEC-L2-02, PSA-01): with the production check, development-only settings fail
+// startup before anything is built or bound, and the error names every one of them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn the_production_check_fails_startup_with_every_violation() {
+    let stargate = TestStargate::start();
+    let files = l2_files(&stargate);
+    let drt = runtime().await;
+    let insecure = L2Settings {
+        tls_ca_path: None,
+        tls_insecure: true,
+        production_config_check: true,
+        ..settings(&stargate, &files)
+    };
+    let error = within(
+        HttpFrontend::default()
+            .l2_settings(insecure)
+            .run(drt.clone(), engine_config().await),
+    )
+    .await
+    .unwrap_err()
+    .to_string();
+    // The test's replica ID is no pod UID, whether or not POD_UID is set here.
+    for expected in [
+        "L2 production configuration check failed",
+        "--l2-tls-insecure",
+        "--l2-token-file",
+        "pod UID",
+    ] {
+        assert!(error.contains(expected), "{expected}: {error}");
+    }
+    assert_eq!(
+        stargate.endpoint.open_connections(),
+        0,
+        "a tunnel was dialed"
+    );
+    drt.shutdown();
+}
+
 /// The first answer to a new tunnel request that is not served: once the runtime's shutdown
 /// reached the tunnel handler or the tunnel, the pool-link `draining` refusal.
 async fn refused_when_draining(connection: &quinn::Connection) -> TestResponse {

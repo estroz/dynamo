@@ -1,10 +1,10 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! L2 configuration of the Dynamo frontend: the `--l2-*` settings and the pool declaration file
-//! (SDD 3.5, D-PXY-13, D-PXY-15; SDD 3.6, D-PRL-01, D-PRL-02; SDD 2.1, D-DEP-01; SDD 3.7,
-//! D-DSC-02; SDD 4.7, D-SEC-02, D-SEC-03). SRD PXY-07, PXY-12, PRC-03, PRL-01, PRL-02, DSC-02,
-//! SEC-L2-02, PSA-02.
+//! L2 configuration of the Dynamo frontend: the `--l2-*` settings, the pool declaration file and
+//! the production configuration check (SDD 3.5, D-PXY-13, D-PXY-15; SDD 3.6, D-PRL-01, D-PRL-02;
+//! SDD 2.1, D-DEP-01; SDD 3.7, D-DSC-02; SDD 4.7, D-SEC-02, D-SEC-03). SRD PXY-07, PXY-12,
+//! PRC-03, PRL-01, PRL-02, DSC-02, SEC-L2-02, PSA-01, PSA-02.
 //!
 //! The Python launcher (`components/src/dynamo/frontend/frontend_args.py`) parses the flags, with
 //! the variables below as their defaults, and passes the result explicitly through the Python
@@ -28,6 +28,7 @@
 //! | `--l2-feed-cert-path` | `DYN_L2_FEED_CERT_PATH` | PEM certificate chain of the feed port, leaf first, for the frontend Service's DNS name (`<service>.<namespace>.svc`), which the relay verifies |
 //! | `--l2-feed-key-path` | `DYN_L2_FEED_KEY_PATH` | PEM private key of that certificate |
 //! | `--l2-feed-relay-account` | `DYN_L2_FEED_RELAY_ACCOUNT` | The only identity allowed to read the feed: the pool relay's service account, `<namespace>/<name>` |
+//! | `--l2-production-config-check` | `DYN_L2_PRODUCTION_CONFIG_CHECK` | Refuse to start with a development-only setting (below); truthy (`1`, `true`, `on`, `yes`). Off by default |
 //!
 //! D-PXY-13 (SRD PXY-12, PRC-03): L2 is requested only when a seed (either kind) or the pool
 //! config is set (a blank value counts as unset). With none, [`L2Settings::resolve`] returns
@@ -71,6 +72,35 @@
 //! insecure mode is the tunnels' only and never reaches the seed: with it, an `https` seed is
 //! verified against the platform's roots (logged), and an `http` seed (development only) is read
 //! without TLS.
+//!
+//! # Production configuration check (D-SEC-02)
+//!
+//! D-SEC-02 (SRD SEC-L2-02, PSA-01): with `--l2-production-config-check`
+//! (`DYN_L2_PRODUCTION_CONFIG_CHECK`) a frontend that requests L2 refuses to start when its
+//! settings allow a link that is not TLS-verified and authenticated at both ends, or a replica
+//! ID the pool relay and Stargate cannot rely on, and names every violation at once
+//! ([`L2Settings::production_config_violations`], [`L2ConfigError::Production`]), as Stargate's
+//! `--production-config-check` does. The check runs before any file is read. Violations:
+//!
+//! - an `http` discovery seed (`--l2-discovery-seed http://...`): the pool token and the replica
+//!   list cross the network without TLS;
+//! - `--l2-tls-insecure`: Stargate's certificates are not verified (pool-link
+//!   `TlsTrust::InsecureSkipVerify`), so the pool token goes to any peer at the dialed address;
+//! - no pool token (`--l2-token-file`): the tunnels and the seed are unauthenticated (PSA-01);
+//! - a replica ID that is not this pod's UID: no `POD_UID` and no `--l2-replica-id` (the hostname
+//!   fallback), an explicit ID that differs from `POD_UID`, or an ID that is not a UUID (the
+//!   form of a Kubernetes pod UID). The pool relay keys its roster on the pod UID (D-PXY-15), and
+//!   Stargate tells replicas apart by the ID.
+//!
+//! Without L2 requested the flag is ignored like every other auxiliary setting (D-PXY-13).
+//!
+//! Design note (D-SEC-02): the feed has no insecure mode on the frontend's side: it always
+//! serves its certificate and checks the relay's token with TokenReview, so the check has no
+//! feed trust to refuse here; the relay's `--feed-insecure` is refused by the relay's own check
+//! (`dynamo-l2-relay --production-config-check`). The check does not require the feed: without
+//! it the pool's load is unknown to Stargate, which is a degraded pool, not an insecure link.
+//! The check is the frontend's only: the Python launcher passes the flag through and does not
+//! repeat it, so the one list of violations stays in Rust.
 //!
 //! # Pool declaration file
 //!
@@ -170,9 +200,11 @@ pub const DYN_L2_FEED_CERT_PATH: &str = "DYN_L2_FEED_CERT_PATH";
 pub const DYN_L2_FEED_KEY_PATH: &str = "DYN_L2_FEED_KEY_PATH";
 /// `--l2-feed-relay-account`: the pool relay's service account, `<namespace>/<name>`.
 pub const DYN_L2_FEED_RELAY_ACCOUNT: &str = "DYN_L2_FEED_RELAY_ACCOUNT";
+/// `--l2-production-config-check`: refuse development-only settings at start (D-SEC-02).
+pub const DYN_L2_PRODUCTION_CONFIG_CHECK: &str = "DYN_L2_PRODUCTION_CONFIG_CHECK";
 
 /// Every L2 variable, in the order of the module table.
-pub const L2_ENV_VARS: [&str; 13] = [
+pub const L2_ENV_VARS: [&str; 14] = [
     DYN_L2_DISCOVERY_SEED,
     DYN_L2_SEED,
     DYN_L2_POOL_CONFIG,
@@ -186,6 +218,7 @@ pub const L2_ENV_VARS: [&str; 13] = [
     DYN_L2_FEED_CERT_PATH,
     DYN_L2_FEED_KEY_PATH,
     DYN_L2_FEED_RELAY_ACCOUNT,
+    DYN_L2_PRODUCTION_CONFIG_CHECK,
 ];
 
 /// The address the feed binds when `--l2-feed-listen` is a bare port.
@@ -221,6 +254,14 @@ pub enum L2ConfigError {
     /// The seed, server name or trust bundle was refused by the tunnel client.
     #[error("invalid L2 tunnel setting: {0}")]
     Tunnel(#[from] TunnelError),
+    /// `--l2-production-config-check` found development-only settings: every violation, each a
+    /// sentence naming the flag and its variable (D-SEC-02).
+    #[error(
+        "L2 production configuration check failed (--l2-production-config-check, \
+         DYN_L2_PRODUCTION_CONFIG_CHECK):\n- {}",
+        .0.join("\n- ")
+    )]
+    Production(Vec<String>),
     /// The discovery seed or its trust bundle was refused by the replica-list follower.
     #[error("invalid L2 discovery setting: {0}")]
     Discovery(#[from] DiscoveryError),
@@ -258,6 +299,9 @@ pub struct L2Settings {
     pub feed_key_path: Option<PathBuf>,
     /// `DYN_L2_FEED_RELAY_ACCOUNT`: `<namespace>/<name>`.
     pub feed_relay_account: Option<String>,
+    /// `DYN_L2_PRODUCTION_CONFIG_CHECK`, truthy: refuse development-only settings
+    /// ([`Self::production_config_violations`]).
+    pub production_config_check: bool,
 }
 
 impl L2Settings {
@@ -286,6 +330,8 @@ impl L2Settings {
             feed_cert_path: lookup(DYN_L2_FEED_CERT_PATH).map(PathBuf::from),
             feed_key_path: lookup(DYN_L2_FEED_KEY_PATH).map(PathBuf::from),
             feed_relay_account: lookup(DYN_L2_FEED_RELAY_ACCOUNT),
+            production_config_check: lookup(DYN_L2_PRODUCTION_CONFIG_CHECK)
+                .is_some_and(|value| dynamo_runtime::config::is_truthy(&value)),
         }
         .normalized()
     }
@@ -323,6 +369,7 @@ impl L2Settings {
             feed_cert_path: path(self.feed_cert_path),
             feed_key_path: path(self.feed_key_path),
             feed_relay_account: text(self.feed_relay_account),
+            production_config_check: self.production_config_check,
         }
     }
 
@@ -353,6 +400,44 @@ impl L2Settings {
         *self != Self::default()
     }
 
+    // D-SEC-02 (SRD SEC-L2-02, PSA-01): what a production pool proxy must not run with.
+    /// Every way these settings fall short of production, one sentence each naming the flag
+    /// and its variable (module docs): an `http` discovery seed, `--l2-tls-insecure`, no pool
+    /// token, and a replica ID that is not this pod's UID. Empty when there is none. Reads only
+    /// the settings and, through `lookup`, `POD_UID`; no file. Independent of
+    /// [`Self::production_config_check`]: [`Self::resolve`] calls it only with that set.
+    pub fn production_config_violations(
+        &self,
+        lookup: impl Fn(&str) -> Option<String>,
+    ) -> Vec<String> {
+        let mut violations = Vec::new();
+        if let Some(seed) = &self.discovery_seed
+            && is_plain_http(seed)
+        {
+            violations.push(format!(
+                "--l2-discovery-seed ({DYN_L2_DISCOVERY_SEED}) {seed:?} is plain http: the pool \
+                 token and the replica list cross the network without TLS; use an https seed"
+            ));
+        }
+        if self.tls_insecure {
+            violations.push(format!(
+                "--l2-tls-insecure ({DYN_L2_TLS_INSECURE}) skips the verification of Stargate's \
+                 certificates, so the pool token goes to any peer at the dialed address; use \
+                 --l2-tls-ca-path ({DYN_L2_TLS_CA_PATH})"
+            ));
+        }
+        if self.token_file.is_none() {
+            violations.push(format!(
+                "no pool token (--l2-token-file, {DYN_L2_TOKEN_FILE}): the tunnels and the \
+                 discovery seed would be unauthenticated"
+            ));
+        }
+        if let Some(violation) = replica_id_violation(self.replica_id.as_deref(), &lookup) {
+            violations.push(violation);
+        }
+        violations
+    }
+
     /// Checks the settings and reads the files they name: the pool declaration and the CA
     /// bundle. `None` when L2 is not requested (D-PXY-13); auxiliary settings given without it
     /// are logged and ignored. `lookup` is the environment, read only for the replica ID
@@ -370,6 +455,14 @@ impl L2Settings {
                 );
             }
             return Ok(None);
+        }
+        // D-SEC-02 (SRD SEC-L2-02, PSA-01): a production replica never starts with a
+        // development-only setting; every violation is named at once.
+        if self.production_config_check {
+            let violations = self.production_config_violations(&lookup);
+            if !violations.is_empty() {
+                return Err(L2ConfigError::Production(violations));
+            }
         }
         let invalid = |message: String| Err(L2ConfigError::Invalid(message));
         let Some(pool_path) = &self.pool_config else {
@@ -459,7 +552,7 @@ impl L2Settings {
         // D-SEC-03 (SRD PSA-02, PSA-06): the projected token, read on every handshake.
         let token = self.token_file.clone().map(TokenProvider::File);
         // D-SEC-02 (SRD SEC-L2-02), D-SEC-10 (SRD SEC-L2-06): an unverified peer receives the
-        // token. The frontend has no production-mode flag to refuse this under, so it is loud.
+        // token. `--l2-production-config-check` refuses this; without it, it is loud.
         if token.is_some() && self.tls_insecure {
             tracing::warn!(
                 "SECURITY: {DYN_L2_TLS_INSECURE} is set together with {DYN_L2_TOKEN_FILE}: the \
@@ -671,6 +764,44 @@ fn declaration_dir(path: &Path) -> &Path {
 
 fn is_directory(path: &Path) -> bool {
     std::fs::metadata(path).is_ok_and(|metadata| metadata.is_dir())
+}
+
+/// Whether a discovery seed URL is plain `http` (any case of the scheme).
+fn is_plain_http(seed: &str) -> bool {
+    seed.get(..7)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("http://"))
+}
+
+// D-SEC-02 (SRD PSA-01), D-PXY-15 (SRD PXY-07, PRL-07): in production the replica ID is this
+// pod's UID.
+/// Why the replica ID would not be this pod's UID, if it would not: no `POD_UID` and no
+/// explicit ID (the hostname fallback), an explicit ID other than `POD_UID`, or an ID that is
+/// not a UUID. Blank values count as unset, as [`default_replica_id`] reads them.
+fn replica_id_violation(
+    explicit: Option<&str>,
+    lookup: &impl Fn(&str) -> Option<String>,
+) -> Option<String> {
+    let pod_uid = lookup(POD_UID)
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty());
+    let explicit = explicit.map(str::trim).filter(|value| !value.is_empty());
+    match (explicit, pod_uid.as_deref()) {
+        (None, None) => Some(format!(
+            "no pod UID: neither {POD_UID} nor --l2-replica-id ({DYN_L2_REPLICA_ID}) is set, so \
+             the replica ID falls back to the hostname; set {POD_UID} from the downward API \
+             (metadata.uid)"
+        )),
+        (Some(id), Some(pod_uid)) if id != pod_uid => Some(format!(
+            "--l2-replica-id ({DYN_L2_REPLICA_ID}) {id:?} is not this pod's UID ({POD_UID} \
+             {pod_uid:?}): the pool relay keys its roster on the pod UID"
+        )),
+        (Some(id), _) | (None, Some(id)) => (uuid::Uuid::try_parse(id).is_err()).then(|| {
+            format!(
+                "the replica ID {id:?} is not a pod UID (a UUID): set {POD_UID} or \
+                 --l2-replica-id ({DYN_L2_REPLICA_ID}) from the downward API (metadata.uid)"
+            )
+        }),
+    }
 }
 
 /// Which seed the settings name, before the trust is read.
@@ -1230,6 +1361,143 @@ mod tests {
         bad_key[2] = (DYN_L2_FEED_KEY_PATH, cert.path().to_str().unwrap());
         bad_key.push((DYN_L2_FEED_RELAY_ACCOUNT, "team-a/pool-a-relay"));
         assert!(matches!(resolve(&bad_key), Err(L2ConfigError::Feed(_))));
+    }
+
+    /// A Kubernetes pod UID, as the downward API gives it.
+    const POD_UID_VALUE: &str = "6f1c0b4e-2d7a-4c1e-9b8f-3a5d2e7c9f01";
+
+    // D-SEC-02 (SRD SEC-L2-02, PSA-01): the production check names every violation at once, before
+    // any file is read (the declaration's directory here does not even exist).
+    #[test]
+    fn the_production_check_lists_every_violation() {
+        let settings = L2Settings::from_lookup(lookup(&[
+            (DYN_L2_DISCOVERY_SEED, "HTTP://stargate.l2.test:50051"),
+            (DYN_L2_POOL_CONFIG, "/nonexistent-l2-dir/pool.json"),
+            (DYN_L2_TLS_INSECURE, "1"),
+            (DYN_L2_PRODUCTION_CONFIG_CHECK, "true"),
+        ]));
+        assert!(settings.production_config_check);
+        let error = settings
+            .resolve(lookup(&[(HOSTNAME, "frontend-0")]))
+            .unwrap_err();
+        let L2ConfigError::Production(violations) = &error else {
+            panic!("expected the production check to fail: {error}");
+        };
+        assert_eq!(violations.len(), 4, "{violations:#?}");
+        let message = error.to_string();
+        for expected in [
+            "L2 production configuration check failed",
+            DYN_L2_PRODUCTION_CONFIG_CHECK,
+            "--l2-discovery-seed (DYN_L2_DISCOVERY_SEED) \"HTTP://stargate.l2.test:50051\" is \
+             plain http",
+            "--l2-tls-insecure (DYN_L2_TLS_INSECURE)",
+            "no pool token (--l2-token-file, DYN_L2_TOKEN_FILE)",
+            "no pod UID",
+        ] {
+            assert!(message.contains(expected), "{expected}: {message}");
+        }
+        assert_eq!(message.matches("\n- ").count(), 4, "{message}");
+
+        // Without the check the same settings pass it (and fail on the missing directory).
+        let mut unchecked = settings.clone();
+        unchecked.production_config_check = false;
+        assert!(matches!(
+            unchecked.resolve(lookup(&[(HOSTNAME, "frontend-0")])),
+            Err(L2ConfigError::Declaration(_))
+        ));
+    }
+
+    // D-SEC-02 (SRD SEC-L2-02, PSA-01): a production configuration (an https seed verified with
+    // the CA, a pool token, the pod UID as the replica ID, the feed) passes the check.
+    #[test]
+    fn a_production_configuration_passes_the_check() {
+        let pool = pool_file(POOL);
+        let certified = rcgen::generate_simple_self_signed(vec!["stargate".to_owned()]).unwrap();
+        let ca = pool_file(&certified.cert.pem());
+        let (cert, key) = feed_files();
+        let vars = [
+            (DYN_L2_DISCOVERY_SEED, "https://stargate.l2.test:443"),
+            (DYN_L2_POOL_CONFIG, pool.path().to_str().unwrap()),
+            (DYN_L2_TOKEN_FILE, "/var/run/secrets/stargate/token"),
+            (DYN_L2_TLS_CA_PATH, ca.path().to_str().unwrap()),
+            (DYN_L2_FEED_LISTEN, "4434"),
+            (DYN_L2_FEED_CERT_PATH, cert.path().to_str().unwrap()),
+            (DYN_L2_FEED_KEY_PATH, key.path().to_str().unwrap()),
+            (DYN_L2_FEED_RELAY_ACCOUNT, "team-a/pool-a-relay"),
+            (DYN_L2_PRODUCTION_CONFIG_CHECK, "1"),
+        ];
+        let settings = L2Settings::from_lookup(lookup(&vars));
+        let env = [(POD_UID, POD_UID_VALUE), (HOSTNAME, "frontend-0")];
+        assert!(
+            settings
+                .production_config_violations(lookup(&env))
+                .is_empty()
+        );
+        let config = settings.resolve(lookup(&env)).unwrap().unwrap();
+        assert_eq!(config.replica_id, POD_UID_VALUE);
+        assert!(config.feed.is_some());
+
+        // The operator's way: the ID bound straight from metadata.uid, POD_UID set or not.
+        let mut explicit = vars.to_vec();
+        explicit.push((DYN_L2_REPLICA_ID, POD_UID_VALUE));
+        let settings = L2Settings::from_lookup(lookup(&explicit));
+        assert!(
+            settings
+                .production_config_violations(lookup(&env))
+                .is_empty()
+        );
+        assert!(
+            settings
+                .production_config_violations(lookup(&[]))
+                .is_empty()
+        );
+        settings.resolve(lookup(&[])).unwrap().unwrap();
+    }
+
+    // D-SEC-02 (SRD PSA-01), D-PXY-15 (SRD PXY-07, PRL-07): in production the replica ID is this
+    // pod's UID: never the hostname fallback, never another value than POD_UID, always a UUID.
+    #[test]
+    fn the_production_check_needs_the_pod_uid_as_replica_id() {
+        let violation = |explicit: Option<&str>, env: &[(&str, &str)]| {
+            replica_id_violation(explicit, &lookup(env))
+        };
+        assert_eq!(violation(None, &[(POD_UID, POD_UID_VALUE)]), None);
+        assert_eq!(violation(Some(POD_UID_VALUE), &[]), None);
+        assert_eq!(
+            violation(Some(POD_UID_VALUE), &[(POD_UID, POD_UID_VALUE)]),
+            None
+        );
+        // Blank values are unset, as the replica ID fallbacks read them.
+        let hostname_only = violation(Some(" "), &[(POD_UID, ""), (HOSTNAME, "frontend-0")]);
+        assert!(hostname_only.unwrap().contains("no pod UID"));
+        let other = violation(
+            Some("7a2d9c3e-0b1f-4e6a-8c5d-1f2e3a4b5c6d"),
+            &[(POD_UID, POD_UID_VALUE)],
+        )
+        .unwrap();
+        assert!(other.contains("is not this pod's UID"), "{other}");
+        for not_a_uid in [
+            violation(Some("frontend-0"), &[]),
+            violation(None, &[(POD_UID, "frontend-0")]),
+        ] {
+            assert!(not_a_uid.unwrap().contains("is not a pod UID"));
+        }
+    }
+
+    // D-SEC-02 (SRD SEC-L2-02), D-PXY-13 (SRD PXY-12, PRC-03): only an http discovery seed is
+    // refused (any case), and the flag alone requests nothing.
+    #[test]
+    fn the_production_check_flag_alone_requests_nothing() {
+        assert!(is_plain_http("http://127.0.0.1:50051"));
+        assert!(is_plain_http("Http://stargate"));
+        assert!(!is_plain_http("https://stargate.l2.test"));
+        assert!(!is_plain_http("http"));
+        let settings = L2Settings::from_lookup(lookup(&[(DYN_L2_PRODUCTION_CONFIG_CHECK, "on")]));
+        assert!(settings.production_config_check);
+        assert!(!settings.is_requested());
+        assert!(settings.resolve(lookup(&[])).unwrap().is_none());
+        let off = L2Settings::from_lookup(lookup(&[(DYN_L2_PRODUCTION_CONFIG_CHECK, "0")]));
+        assert!(!off.production_config_check);
     }
 
     // D-PXY-15 (SRD PXY-07, PRL-07): with the feed, the replica ID must be the pod UID (or set
