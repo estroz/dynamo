@@ -281,6 +281,24 @@ Registered only when the frontend runs as an L2 pool proxy (`--l2-pool-config` w
 | `dynamo_frontend_l2_feed_connections` | gauge | none | Pool relay connections to the accounting feed open now (one per relay replica when all is well). | Experimental |
 | `dynamo_frontend_l2_feed_events_total` | counter | `event` | Accounting-feed events since start: `accepted` and `refused` relay connections (a refused one presented a token the TokenReview API did not authenticate, or another identity than `--l2-feed-relay-account`), `report` (whole accounting sent), `heartbeat` (reports that only advanced the time) and `token_expiry` (connections ended when the relay's token expired; the relay redials at once). | Experimental |
 
+### L2 Pool Relay
+
+Exported by the `dynamo-l2-relay` Pods (the separate pool relay of a DynamoGraphDeployment with `spec.l2`) on their HTTP port's `/metrics`, read from the relay at scrape time. The names are pool-link's (`relay::metrics`), shared with the Pylon relay; the operators read membership from them. Every series exists, at zero, from the start; the `l2_relay_discovery_*` series only with a discovery seed.
+
+| Metric | Type | Labels | Description | Status |
+|---|---|---|---|---|
+| `l2_relay_stargate_replicas` | gauge | `state`, `refusal` | Stargate replicas by what they make of this relay replica: `joining`, `member`, `not_member` (with the refusal code: `pool_withdrawn`, `not_authorized`, `routing_key_conflict`, `stale_incarnation`, `registration_conflict`, `invalid_announcement`, `other`) or `unresponsive`. | Experimental |
+| `l2_relay_events_total` | counter | `event` | Relay events since start: control streams, frames sent, refusals, the feed's reports. | Experimental |
+| `l2_relay_dropped_entries_total` | counter | none | Pool state entries over the control-frame cap, dropped (should stay 0). | Experimental |
+| `l2_relay_withdrawn` | gauge | `cause` | 1 for why the pool is withdrawn on this relay replica (`deleted`, `refused`, `undeclared`), 0 for the others. | Experimental |
+| `l2_relay_withdrawn_generation` | gauge | none | The declaration generation the pool is withdrawn at; 0 while not withdrawn. | Experimental |
+| `l2_relay_ready` | gauge | none | 1 once the relay replica has a declaration and has been a member of a Stargate replica (its readiness). | Experimental |
+| `l2_relay_proxies` | gauge | `state` | Frontend replicas in the roster (`expected`), with a connected feed (`connected`) and a fresh report (`fresh`). | Experimental |
+| `l2_relay_roster_known` | gauge | none | 1 once the frontend Service's EndpointSlices were listed. | Experimental |
+| `l2_relay_tunnels` | gauge | `state` | Tunnels to Stargate replicas by state, as `dynamo_frontend_l2_tunnels`. | Experimental |
+| `l2_relay_discovery_status` | gauge | `status` | 1 for where the replica-list follower stands. | Experimental |
+| `l2_relay_discovery_listed_replicas` | gauge | none | Stargate replicas in the followed replica list. | Experimental |
+
 ### Async Runtime and Request Plane
 
 Health of the frontend's Tokio async runtime and of its request path to workers. Frontend only.
