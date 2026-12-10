@@ -27,7 +27,7 @@ const REWATCH_INITIAL: Duration = Duration::from_millis(100);
 const REWATCH_MAX: Duration = Duration::from_secs(5);
 
 /// Change to one roster, from its discovery watch.
-pub(super) enum RosterEvent {
+pub(crate) enum RosterEvent {
     Added(u64),
     Removed(u64),
     /// The complete registered set.
@@ -37,7 +37,7 @@ pub(super) enum RosterEvent {
 }
 
 /// One roster per key, each fed by its own discovery watch.
-pub(super) struct Rosters<K> {
+pub(crate) struct Rosters<K> {
     watches: StreamMap<K, BoxStream<'static, RosterEvent>>,
     /// First time the Relay saw each registered publisher. A key is absent
     /// until its watch delivers a complete set, and again after it is lost.
@@ -56,7 +56,7 @@ impl<K> Default for Rosters<K> {
 impl<K: Clone + Eq + Hash + Unpin> Rosters<K> {
     /// Watches exactly `keys`, keeping existing watches; `query` builds the
     /// discovery query of a new key.
-    pub(super) fn sync(
+    pub(crate) fn sync(
         &mut self,
         keys: HashSet<K>,
         query: impl Fn(&K) -> EventChannelQuery,
@@ -80,11 +80,11 @@ impl<K: Clone + Eq + Hash + Unpin> Rosters<K> {
         }
     }
 
-    pub(super) async fn next(&mut self) -> Option<(K, RosterEvent)> {
+    pub(crate) async fn next(&mut self) -> Option<(K, RosterEvent)> {
         self.watches.next().await
     }
 
-    pub(super) fn apply(&mut self, key: K, event: RosterEvent, now: Instant) {
+    pub(crate) fn apply(&mut self, key: K, event: RosterEvent, now: Instant) {
         match event {
             // Before the first `Resync` the roster is unknown, and that `Resync`
             // repeats every initial `Added`.
@@ -114,7 +114,7 @@ impl<K: Clone + Eq + Hash + Unpin> Rosters<K> {
 
     /// Publishers first seen within `freshness`, per key with a known roster.
     /// Older ones are expected only while they report.
-    pub(super) fn recent(&self, freshness: Duration, now: Instant) -> HashMap<K, HashSet<u64>> {
+    pub(crate) fn recent(&self, freshness: Duration, now: Instant) -> HashMap<K, HashSet<u64>> {
         self.registered
             .iter()
             .map(|(key, registered)| {
@@ -129,14 +129,14 @@ impl<K: Clone + Eq + Hash + Unpin> Rosters<K> {
     }
 
     /// Whether `publisher` is registered under `key`, however long ago.
-    pub(super) fn contains(&self, key: &K, publisher: u64) -> bool {
+    pub(crate) fn contains(&self, key: &K, publisher: u64) -> bool {
         self.registered
             .get(key)
             .is_some_and(|registered| registered.contains_key(&publisher))
     }
 
     /// Whether any key has a registered publisher, however old.
-    pub(super) fn any_registered(&self) -> bool {
+    pub(crate) fn any_registered(&self) -> bool {
         self.registered
             .values()
             .any(|registered| !registered.is_empty())

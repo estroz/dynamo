@@ -7,6 +7,9 @@
 //!
 //! `docs/architecture.md` and `docs/grpc-contract.md` next to this file describe it. The
 //! crate depends on `dynamo-state-sync` and never on `dynamo-llm` or `dynamo-discovery`.
+//!
+//! [`serving_state`] exposes the readiness and load sources without the host, for the separate
+//! L2 pool relay (`lib/global/l2-relay`).
 
 pub use dynamo_global_common::PoolKey as RoutingPoolKey;
 
@@ -22,6 +25,7 @@ mod publication;
 mod resolution;
 mod routing_pool;
 mod serving_load;
+pub mod serving_state;
 mod topology;
 pub mod wan;
 
