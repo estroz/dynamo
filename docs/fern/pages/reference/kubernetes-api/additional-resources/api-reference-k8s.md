@@ -2727,8 +2727,12 @@ _Appears in:_
 
 L2Spec opts a DynamoGraphDeployment in to L2 as one pool: the operator
 compiles it into the graph's single frontend, which then joins L2 as the
-pool's proxy (SDD 5, D-DEP-10). Every field is optional; an empty object
+pool's proxy, and renders the pool's separate relay (a Deployment
+`<dgd>-l2-relay`), which announces the pool to L2 and publishes its state
+(SDD 5, D-DEP-10, D-PRL-09). Every field is optional; an empty object
 declares the pool with the graph's served model and no optional features.
+A graph that uses `globalDynamoNamespace` or discovery other than
+Kubernetes pod mode is refused (L2Accepted False).
 
 
 
@@ -4522,7 +4526,8 @@ _Appears in:_
 
 
 L2Configuration holds the platform settings the operator compiles into the
-frontend of every DynamoGraphDeployment that sets spec.l2. L2 is available
+frontend and the pool relay of every DynamoGraphDeployment that sets
+spec.l2. L2 is available
 to graphs only when DiscoverySeed or Seed is set; otherwise spec.l2 is
 reported as not accepted.
 
@@ -4535,12 +4540,33 @@ _Appears in:_
 | --- | --- | --- | --- |
 | `discoverySeed` _string_ | DiscoverySeed is the `https://host[:port]` URL of the L2 environment's<br />Stargate replica list. L2 frontends receive it as DYN_L2_DISCOVERY_SEED<br />and dial every listed Stargate replica. Mutually exclusive with Seed. |  | Optional: \{\} <br /> |
 | `seed` _string_ | Seed is the `host:port` of a single Stargate replica (or its regional<br />ingress), dialed without the replica list. L2 frontends receive it as<br />DYN_L2_SEED. For tests and single-replica environments such as a local<br />k3d harness. Mutually exclusive with DiscoverySeed. |  | Optional: \{\} <br /> |
-| `tls` _[L2TLSConfiguration](#l2tlsconfiguration)_ | TLS configures how L2 frontends verify Stargate's certificate. |  | Optional: \{\} <br /> |
+| `tls` _[L2TLSConfiguration](#l2tlsconfiguration)_ | TLS configures how L2 frontends and pool relays verify Stargate's<br />certificate. |  | Optional: \{\} <br /> |
+| `feed` _[L2FeedConfiguration](#l2feedconfiguration)_ | Feed configures how each pool relay verifies the certificates of its<br />frontends' accounting feed (D-PXY-15). The certificates themselves are a<br />prerequisite per pool: a Secret `<dgd>-l2-feed-tls` with `tls.crt` and<br />`tls.key` for the frontend Service's DNS name<br />(`<service>.<namespace>.svc`), issued by this CA. |  | Optional: \{\} <br /> |
+| `relayImage` _string_ | RelayImage is the image of the pool relay Deployment, which runs the<br />command `dynamo-l2-relay`. Unset, the relay uses the main container<br />image of the graph's frontend, which must then contain the binary. |  | Optional: \{\} <br /> |
 | `clusterID` _string_ | ClusterID names this cluster in the pool ID the operator reports in<br />status (`<clusterID>/<namespace>/<dgd>-l2`). Stargate takes the cluster<br />from the token issuer, so this value is informational and should equal<br />the cluster ID of this cluster's issuer registry entry. |  | Optional: \{\} <br /> |
 | `defaultInputTPSCapacity` _float_ | DefaultInputTPSCapacity is each L2 frontend replica's prefill capacity in<br />input tokens per second, published to L2 as the replica's maximum input<br />rate (DYN_L2_INPUT_TPS_CAPACITY). Unset, L2 weighs the pool by its<br />measured rate. Must be positive. |  | Optional: \{\} <br /> |
 | `allowedFeatures` _string array_ | AllowedFeatures lists the L2 optimization features the platform allows<br />pools on this cluster to declare, by pool-link wire name (for example<br />`kv_aware_selection`). A pool declares a feature only when it is<br />supported by the Dynamo frontend, listed here and requested in the<br />graph's spec.l2.features. Empty allows none. |  | Optional: \{\} <br /> |
 | `withdrawalTimeout` _[Duration](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.28/#duration-v1-meta)_ | WithdrawalTimeout bounds how long the operator waits, after removing a<br />pool's declaration, for every frontend replica to report that it left<br />L2 before it releases the `l2.nvidia.com/pool` finalizer anyway. | 2m | Optional: \{\} <br /> |
 | `statusInterval` _[Duration](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.28/#duration-v1-meta)_ | StatusInterval is how often the operator re-reads the frontends' L2<br />membership metrics while a graph has spec.l2 or is being withdrawn. | 15s | Optional: \{\} <br /> |
+
+
+#### L2FeedConfiguration
+
+
+
+L2FeedConfiguration configures how the pool relay verifies the frontends'
+accounting-feed certificates. Exactly one of CABundle and Insecure must be
+set when L2 is available.
+
+
+
+_Appears in:_
+- [L2Configuration](#l2configuration)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `caBundle` _string_ | CABundle is the PEM bundle of the CA that signs the frontends' feed<br />certificates. The operator copies it into each pool's platform ConfigMap<br />and points the relay at it (L2_RELAY_FEED_CA). |  | Optional: \{\} <br /> |
+| `insecure` _boolean_ | Insecure skips verification of the frontends' feed certificates<br />(L2_RELAY_FEED_INSECURE). For local development only; the relay's feed<br />token is then presented to any peer at a roster address. |  | Optional: \{\} <br /> |
 
 
 #### L2TLSConfiguration

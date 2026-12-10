@@ -10,13 +10,13 @@ subtitle: Full Kubernetes CRD + operator-config API reference, generated from th
 > [!WARNING]
 > **Auto-generated from source.** This page is regenerated from the Dynamo operator CRDs by `docs/fern/scripts/gen_kubernetes_api.py` and covers **every** type across all three API packages: the deprecated `nvidia.com/v1alpha1` surface, the supported `nvidia.com/v1beta1` surface, and the operator's own `operator.config.dynamo.nvidia.com/v1alpha1` configuration. The trimmed [DGD](dynamo-graph-deployment.mdx), [DGDR](dynamo-graph-deployment-request.mdx), and [DCD](dynamo-component-deployment.mdx) references cover only user-facing `v1beta1` fields. To edit the surface, change the Go types under `deploy/operator/api/` and let CI regenerate this page.
 
-Dynamo publishes 4 Kubernetes API packages with 233 typed CRD and config sections.
+Dynamo publishes 4 Kubernetes API packages with 234 typed CRD and config sections.
 
 <CardGroup cols={3}>
 <Card title="nvidia.com/v1alpha1" href="#nvidia-com-v1alpha1">74 types</Card>
 <Card title="nvidia.com/v1beta1" href="#nvidia-com-v1beta1">84 types</Card>
 <Card title="nvidia.com/v1beta2" href="#nvidia-com-v1beta2">42 types</Card>
-<Card title="operator.config.dynamo.nvidia.com/v1alpha1" href="#operator-config-dynamo-nvidia-com-v1alpha1">33 types</Card>
+<Card title="operator.config.dynamo.nvidia.com/v1alpha1" href="#operator-config-dynamo-nvidia-com-v1alpha1">34 types</Card>
 </CardGroup>
 
 <div id="nvidia-com-v1alpha1" />
@@ -4216,8 +4216,12 @@ ttlSeconds is the idle time after which a session's worker binding expires. Defa
 <Accordion id="l2spec" title="L2Spec">
 L2Spec opts a DynamoGraphDeployment in to L2 as one pool: the operator
 compiles it into the graph's single frontend, which then joins L2 as the
-pool's proxy (SDD 5, D-DEP-10). Every field is optional; an empty object
+pool's proxy, and renders the pool's separate relay (a Deployment
+`<dgd>-l2-relay`), which announces the pool to L2 and publishes its state
+(SDD 5, D-DEP-10, D-PRL-09). Every field is optional; an empty object
 declares the pool with the graph's served model and no optional features.
+A graph that uses `globalDynamoNamespace` or discovery other than
+Kubernetes pod mode is refused (L2Accepted False).
 
 
 **Kind:** `type`
@@ -6402,7 +6406,8 @@ Enabled overrides auto-detection. nil = auto-detect.
 
 <Accordion id="l2configuration" title="L2Configuration">
 L2Configuration holds the platform settings the operator compiles into the
-frontend of every DynamoGraphDeployment that sets spec.l2. L2 is available
+frontend and the pool relay of every DynamoGraphDeployment that sets
+spec.l2. L2 is available
 to graphs only when DiscoverySeed or Seed is set; otherwise spec.l2 is
 reported as not accepted.
 
@@ -6421,8 +6426,19 @@ Seed is the `host:port` of a single Stargate replica (or its regional ingress), 
 </ParamField>
 
 <ParamField path="tls" type="L2TLSConfiguration">
-TLS configures how L2 frontends verify Stargate's certificate.
+TLS configures how L2 frontends and pool relays verify Stargate's certificate.
 See [L2TLSConfiguration](#l2tlsconfiguration).
+**Validation:** Optional: \&#123;\&#125;
+</ParamField>
+
+<ParamField path="feed" type="L2FeedConfiguration">
+Feed configures how each pool relay verifies the certificates of its frontends' accounting feed (D-PXY-15). The certificates themselves are a prerequisite per pool: a Secret `<dgd>-l2-feed-tls` with `tls.crt` and `tls.key` for the frontend Service's DNS name (`<service>.<namespace>.svc`), issued by this CA.
+See [L2FeedConfiguration](#l2feedconfiguration).
+**Validation:** Optional: \&#123;\&#125;
+</ParamField>
+
+<ParamField path="relayImage" type="string">
+RelayImage is the image of the pool relay Deployment, which runs the command `dynamo-l2-relay`. Unset, the relay uses the main container image of the graph's frontend, which must then contain the binary.
 **Validation:** Optional: \&#123;\&#125;
 </ParamField>
 
@@ -6450,6 +6466,26 @@ See [Duration](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.
 <ParamField path="statusInterval" type="Duration" default="15s">
 StatusInterval is how often the operator re-reads the frontends' L2 membership metrics while a graph has spec.l2 or is being withdrawn.
 See [Duration](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.28/#duration-v1-meta).
+**Validation:** Optional: \&#123;\&#125;
+</ParamField>
+</Accordion>
+
+<Accordion id="l2feedconfiguration" title="L2FeedConfiguration">
+L2FeedConfiguration configures how the pool relay verifies the frontends'
+accounting-feed certificates. Exactly one of CABundle and Insecure must be
+set when L2 is available.
+
+
+**Kind:** `type`
+**Appears in:** [L2Configuration](#l2configuration)
+
+<ParamField path="caBundle" type="string">
+CABundle is the PEM bundle of the CA that signs the frontends' feed certificates. The operator copies it into each pool's platform ConfigMap and points the relay at it (L2_RELAY_FEED_CA).
+**Validation:** Optional: \&#123;\&#125;
+</ParamField>
+
+<ParamField path="insecure" type="boolean">
+Insecure skips verification of the frontends' feed certificates (L2_RELAY_FEED_INSECURE). For local development only; the relay's feed token is then presented to any peer at a roster address.
 **Validation:** Optional: \&#123;\&#125;
 </ParamField>
 </Accordion>
