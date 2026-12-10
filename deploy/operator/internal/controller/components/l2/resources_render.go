@@ -16,6 +16,9 @@ import (
 )
 
 const (
+	// valueTrue is the value of a boolean environment variable that is on.
+	valueTrue = "true"
+
 	// ManagedByLabelValue is the `app.kubernetes.io/managed-by` value of every
 	// object this package renders (D-DEP-14).
 	ManagedByLabelValue = "dynamo-operator"
@@ -82,8 +85,9 @@ func RenderWithdrawnDeclarationConfigMap(dgd *v1beta1.DynamoGraphDeployment) *co
 // per-environment settings, never the owner's.
 //
 // RenderPlatformConfigMap renders `<dgd>-l2-platform`: one key per platform
-// variable the frontend reads through a configMapKeyRef (keys named after the
-// variables; an unset setting has no key) and the CA bundle file. dgd and
+// variable the frontend and the relay read through a configMapKeyRef (keys
+// named after the variables; an unset setting has no key) and the two CA
+// bundle files (Stargate's and the feed's). dgd and
 // platform must not be nil.
 func RenderPlatformConfigMap(dgd *v1beta1.DynamoGraphDeployment, platform *configv1alpha1.L2Configuration) *corev1.ConfigMap {
 	data := map[string]string{}
@@ -101,7 +105,40 @@ func RenderPlatformConfigMap(dgd *v1beta1.DynamoGraphDeployment, platform *confi
 		data[EnvTLSServerName] = platform.TLS.ServerName
 	}
 	if platform.TLS.Insecure {
-		data[EnvTLSInsecure] = "true"
+		data[EnvTLSInsecure] = valueTrue
+	}
+	// D-PRL-09, D-DEP-10: the relay reads the same platform settings under its own names.
+	if platform.DiscoverySeed != "" {
+		data[EnvRelaySeed] = platform.DiscoverySeed
+	}
+	if platform.Seed != "" {
+		data[EnvRelayStargate] = platform.Seed
+	}
+	if platform.TLS.CABundle != "" {
+		data[EnvRelayStargateCA] = relayPlatformMount + "/" + CAFileKey
+	}
+	if platform.TLS.ServerName != "" {
+		data[EnvRelayStargateName] = platform.TLS.ServerName
+	}
+	if platform.TLS.Insecure {
+		data[EnvRelayStargateInsec] = valueTrue
+	}
+	// D-SEC-02 (SRD SEC-L2-02): the production check, for the frontend and the relay.
+	if platform.ProductionConfigCheck {
+		data[EnvProductionConfigCheck] = valueTrue
+		data[EnvRelayProductionCheck] = valueTrue
+	}
+	// D-PXY-15 (SRD PXY-07): the frontends' feed bind, and how the relay verifies their certificates.
+	data[EnvFeedListen] = "4434"
+	if platform.Feed.Listen != "" {
+		data[EnvFeedListen] = platform.Feed.Listen
+	}
+	if platform.Feed.CABundle != "" {
+		data[FeedCAFileKey] = platform.Feed.CABundle
+		data[EnvRelayFeedCA] = relayPlatformMount + "/" + FeedCAFileKey
+	}
+	if platform.Feed.Insecure {
+		data[EnvRelayFeedInsecure] = valueTrue
 	}
 	if platform.DefaultInputTPSCapacity != nil {
 		data[EnvInputTPSCapacity] = strconv.FormatFloat(*platform.DefaultInputTPSCapacity, 'g', -1, 64)

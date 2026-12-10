@@ -284,6 +284,7 @@ rules:
   resources:
   - ingressclasses
   - ingresses
+  - networkpolicies
   verbs:
   - create
   - delete
@@ -372,15 +373,9 @@ rules:
 - apiGroups:
   - rbac.authorization.k8s.io
   resources:
-  - clusterroles
-  verbs:
-  - get
-  - list
-  - watch
-- apiGroups:
-  - rbac.authorization.k8s.io
-  resources:
+  - clusterrolebindings
   - rolebindings
+  - roles
   verbs:
   - create
   - delete
@@ -392,13 +387,10 @@ rules:
 - apiGroups:
   - rbac.authorization.k8s.io
   resources:
-  - roles
+  - clusterroles
   verbs:
-  - create
   - get
   - list
-  - patch
-  - update
   - watch
 - apiGroups:
   - resource.k8s.io

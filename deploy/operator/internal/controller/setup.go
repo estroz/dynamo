@@ -33,8 +33,8 @@ type DynamoGraphDeploymentSetupOptions struct {
 	SetupOptions
 	DockerSecretRetriever DockerSecretRetriever
 	SSHKeyManager         *secret.SSHKeyManager
-	// L2Membership reads frontend Pods' L2 membership for the L2 Observer; nil
-	// selects l2.ScrapeFrontendMembership, the HTTP scrape of each Pod's
+	// L2Membership reads relay Pods' L2 membership for the L2 Observer; nil
+	// selects l2.ScrapeRelayMembership, the HTTP scrape of each Pod's
 	// /metrics.
 	L2Membership l2.MembershipScraper
 }
@@ -65,7 +65,7 @@ func (o DynamoGraphDeploymentSetupOptions) l2Membership() l2.MembershipScraper {
 	if o.L2Membership != nil {
 		return o.L2Membership
 	}
-	return l2.ScrapeFrontendMembership
+	return l2.ScrapeRelayMembership
 }
 
 func (o DynamoGraphDeploymentRequestSetupOptions) gpuDiscoveryCache() *gpu.GPUDiscoveryCache {

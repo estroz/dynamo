@@ -1055,11 +1055,17 @@ Kubernetes: `>=1.30.0-0`
 | dynamo-operator.l2.tls.caBundle | string | `""` | PEM bundle of the L2 private CA that signs Stargate's certificates. Load it from a file with helm's set-file option. Required unless insecure. |
 | dynamo-operator.l2.tls.serverName | string | `""` | TLS server name of the seed replica; valid only with seed. |
 | dynamo-operator.l2.tls.insecure | bool | `false` | DEVELOPMENT ONLY: skip verification of Stargate's certificate. Mutually exclusive with caBundle. |
+| dynamo-operator.l2.feed.caBundle | string | `""` | PEM bundle of the CA that signs the frontends' accounting-feed certificates (the Secret `<dgd>-l2-feed-tls` of each pool, which the platform or cert-manager provides). The pool relay verifies them with it. Load it from a file with helm's set-file option. Required unless insecure. |
+| dynamo-operator.l2.feed.insecure | bool | `false` | DEVELOPMENT ONLY: skip verification of the frontends' feed certificates. Mutually exclusive with caBundle. |
+| dynamo-operator.l2.feed.listen | string | `""` | Bind of the frontends' feed (DYN_L2_FEED_LISTEN): `4434`, or `[::]:4434` on an IPv6-only cluster. Empty binds 4434 on 0.0.0.0. |
+| dynamo-operator.l2.feed.networkPolicy | bool | `false` | Render a NetworkPolicy `<dgd>-l2-feed` that admits UDP 4434 to the frontends only from the relay Pods (defence in depth; the feed is protected by TLS and the relay token's TokenReview). A policy isolates the Pods it selects for ingress: enable it only where the platform already allows the frontends' other ingress. |
+| dynamo-operator.l2.productionConfigCheck | bool | `true` | Make L2 frontends and relays refuse to start with a development-only setting (an http seed, verification off, no token, a replica ID that is not the Pod UID). Requires l2.tls.insecure and l2.feed.insecure to be false. Set it to false only for local development. |
+| dynamo-operator.l2.relayImage | string | `""` | Image of the pool relay Deployment, which runs `dynamo-l2-relay`. Empty uses each graph's frontend image, which must contain the binary. |
 | dynamo-operator.l2.clusterID | string | `""` | Cluster ID shown in the pool ID the operator reports in DGD status; should match this cluster's L2 issuer registry entry. |
 | dynamo-operator.l2.defaultInputTPSCapacity | string | `""` | Default per-replica prefill capacity in input tokens per second (DYN_L2_INPUT_TPS_CAPACITY); empty leaves it unset. |
 | dynamo-operator.l2.allowedFeatures | list | `[]` | L2 optimization features pools on this cluster may declare (pool-link names, e.g. kv_aware_selection, token_input). |
-| dynamo-operator.l2.withdrawalTimeout | string | `"2m"` | Longest wait for a removed pool's frontends to leave L2 before its finalizer is released. |
-| dynamo-operator.l2.statusInterval | string | `"15s"` | How often the operator re-reads L2 frontends' membership metrics. |
+| dynamo-operator.l2.withdrawalTimeout | string | `"2m"` | Longest wait for a removed pool's relays to leave L2 before its finalizer is released. |
+| dynamo-operator.l2.statusInterval | string | `"15s"` | How often the operator re-reads L2 pool relays' membership metrics. |
 | dynamo-operator.namespaceRestriction | object | `{"enabled":false,"lease":{"duration":"30s","renewInterval":"10s"},"targetNamespace":null}` | DEVELOPMENT AND TESTING ONLY: Namespace-restricted mode is not supported for production. Use cluster-wide mode for production deployments. |
 | dynamo-operator.namespaceRestriction.enabled | bool | `false` | DEVELOPMENT AND TESTING ONLY: Enable namespace-restricted reconciliation and admission. Not supported for production. |
 | dynamo-operator.namespaceRestriction.targetNamespace | string | `nil` | DEVELOPMENT AND TESTING ONLY: Target namespace. Defaults to the Helm release namespace. |

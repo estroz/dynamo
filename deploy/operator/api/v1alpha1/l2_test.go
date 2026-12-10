@@ -23,7 +23,7 @@ func TestL2NativeConversion(t *testing.T) {
 	}{
 		{name: "absent"},
 		{name: "empty declares the served model", spec: &v1beta1.L2Spec{}, status: &v1beta1.L2Status{PoolID: "cluster-a/ns/graph-l2", RoutingKey: "function-7", Generation: 1796119200000,
-			DeclaredAt: new(metav1.NewTime(time.Date(2026, 12, 6, 9, 0, 0, 0, time.UTC)))}},
+			FeedCertificate: true, DeclaredAt: new(metav1.NewTime(time.Date(2026, 12, 6, 9, 0, 0, 0, time.UTC)))}},
 		{name: "withdrawn in place keeps its pool ID, generation and declaration time", status: &v1beta1.L2Status{PoolID: "ns/graph-l2", Generation: 1796119200000,
 			WithdrawnAt: new(metav1.NewTime(time.Date(2026, 12, 6, 10, 0, 0, 0, time.UTC))),
 			DeclaredAt:  new(metav1.NewTime(time.Date(2026, 12, 6, 9, 0, 0, 0, time.UTC)))}},

@@ -19,72 +19,70 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
-// frontendL2Metrics is an exposition in the older shape of the frontend's
-// `RelayMetrics` collector (lib/frontend/llm/src/l2/metrics.rs): one series
-// per state, no refusal code and no withdrawal gauges, with neighbouring
-// frontend series around it.
-const frontendL2Metrics = `# HELP dynamo_frontend_requests_total Total requests
+// relayMetricsWithoutRefusals is an exposition of a relay from before the
+// `refusal` label and the withdrawal gauges (the parser stays tolerant of it):
+// one series per state, with neighbouring series of another collector around it.
+const relayMetricsWithoutRefusals = `# HELP dynamo_frontend_requests_total Total requests
 # TYPE dynamo_frontend_requests_total counter
 dynamo_frontend_requests_total{model="m"} 12
-# HELP dynamo_frontend_l2_stargate_replicas Stargate replicas by what they make of this L2 pool proxy replica
-# TYPE dynamo_frontend_l2_stargate_replicas gauge
-dynamo_frontend_l2_stargate_replicas{state="joining"} 1
-dynamo_frontend_l2_stargate_replicas{state="member"} 2
-dynamo_frontend_l2_stargate_replicas{state="not_member"} 3
-dynamo_frontend_l2_stargate_replicas{state="unresponsive"} 4
-# HELP dynamo_frontend_l2_discovery_listed_replicas Stargate replicas in the followed L2 replica list
-# TYPE dynamo_frontend_l2_discovery_listed_replicas gauge
-dynamo_frontend_l2_discovery_listed_replicas 10
+# HELP l2_relay_stargate_replicas Stargate replicas by what they make of this L2 pool proxy replica
+# TYPE l2_relay_stargate_replicas gauge
+l2_relay_stargate_replicas{state="joining"} 1
+l2_relay_stargate_replicas{state="member"} 2
+l2_relay_stargate_replicas{state="not_member"} 3
+l2_relay_stargate_replicas{state="unresponsive"} 4
+# HELP l2_relay_discovery_listed_replicas Stargate replicas in the followed L2 replica list
+# TYPE l2_relay_discovery_listed_replicas gauge
+l2_relay_discovery_listed_replicas 10
 `
 
-// frontendL2MetricsWithRefusals is an exposition in the newer shape of the
-// frontend's `RelayMetrics` collector (lib/frontend/llm/src/l2/metrics.rs at
-// l2/frontend-2): ten `stargate_replicas` series, `not_member` once per
+// relayMetricsWithRefusals is the relay's exposition
+// (lib/global/pool-link/src/relay/metrics.rs, `dynamo-l2-relay`): ten `stargate_replicas` series, `not_member` once per
 // refusal code, and the withdrawal gauges, all present from the start. The
 // replica is a member of one Stargate replica, refused by two for a routing
 // key conflict and by one for another reason, and not withdrawn.
-const frontendL2MetricsWithRefusals = `# HELP dynamo_frontend_l2_stargate_replicas Stargate replicas by what they make of this L2 pool proxy replica, and why not a member
-# TYPE dynamo_frontend_l2_stargate_replicas gauge
-dynamo_frontend_l2_stargate_replicas{refusal="",state="joining"} 0
-dynamo_frontend_l2_stargate_replicas{refusal="",state="member"} 1
-dynamo_frontend_l2_stargate_replicas{refusal="",state="unresponsive"} 0
-dynamo_frontend_l2_stargate_replicas{refusal="invalid_announcement",state="not_member"} 0
-dynamo_frontend_l2_stargate_replicas{refusal="not_authorized",state="not_member"} 0
-dynamo_frontend_l2_stargate_replicas{refusal="other",state="not_member"} 1
-dynamo_frontend_l2_stargate_replicas{refusal="pool_withdrawn",state="not_member"} 0
-dynamo_frontend_l2_stargate_replicas{refusal="registration_conflict",state="not_member"} 0
-dynamo_frontend_l2_stargate_replicas{refusal="routing_key_conflict",state="not_member"} 2
-dynamo_frontend_l2_stargate_replicas{refusal="stale_incarnation",state="not_member"} 0
-# HELP dynamo_frontend_l2_withdrawn Why the L2 pool is withdrawn on this pool proxy replica: 1 for the current cause, 0 for the others; all 0 while it is not withdrawn
-# TYPE dynamo_frontend_l2_withdrawn gauge
-dynamo_frontend_l2_withdrawn{cause="deleted"} 0
-dynamo_frontend_l2_withdrawn{cause="refused"} 0
-dynamo_frontend_l2_withdrawn{cause="undeclared"} 0
-# HELP dynamo_frontend_l2_withdrawn_generation The declaration generation the L2 pool is withdrawn at on this pool proxy replica; 0 while it is not withdrawn, or withdrawn without a generation
-# TYPE dynamo_frontend_l2_withdrawn_generation gauge
-dynamo_frontend_l2_withdrawn_generation 0
+const relayMetricsWithRefusals = `# HELP l2_relay_stargate_replicas Stargate replicas by what they make of this L2 pool proxy replica, and why not a member
+# TYPE l2_relay_stargate_replicas gauge
+l2_relay_stargate_replicas{refusal="",state="joining"} 0
+l2_relay_stargate_replicas{refusal="",state="member"} 1
+l2_relay_stargate_replicas{refusal="",state="unresponsive"} 0
+l2_relay_stargate_replicas{refusal="invalid_announcement",state="not_member"} 0
+l2_relay_stargate_replicas{refusal="not_authorized",state="not_member"} 0
+l2_relay_stargate_replicas{refusal="other",state="not_member"} 1
+l2_relay_stargate_replicas{refusal="pool_withdrawn",state="not_member"} 0
+l2_relay_stargate_replicas{refusal="registration_conflict",state="not_member"} 0
+l2_relay_stargate_replicas{refusal="routing_key_conflict",state="not_member"} 2
+l2_relay_stargate_replicas{refusal="stale_incarnation",state="not_member"} 0
+# HELP l2_relay_withdrawn Why the L2 pool is withdrawn on this pool proxy replica: 1 for the current cause, 0 for the others; all 0 while it is not withdrawn
+# TYPE l2_relay_withdrawn gauge
+l2_relay_withdrawn{cause="deleted"} 0
+l2_relay_withdrawn{cause="refused"} 0
+l2_relay_withdrawn{cause="undeclared"} 0
+# HELP l2_relay_withdrawn_generation The declaration generation the L2 pool is withdrawn at on this pool proxy replica; 0 while it is not withdrawn, or withdrawn without a generation
+# TYPE l2_relay_withdrawn_generation gauge
+l2_relay_withdrawn_generation 0
 `
 
-// frontendL2MetricsWithdrawn is the newer shape for a replica that read the
+// relayMetricsWithdrawn is the newer shape for a replica that read the
 // declaration's deletion and withdrew generation 1796119200000: every Stargate
 // replica now answers `pool withdrawn`.
-const frontendL2MetricsWithdrawn = `# TYPE dynamo_frontend_l2_stargate_replicas gauge
-dynamo_frontend_l2_stargate_replicas{refusal="",state="joining"} 0
-dynamo_frontend_l2_stargate_replicas{refusal="",state="member"} 0
-dynamo_frontend_l2_stargate_replicas{refusal="",state="unresponsive"} 0
-dynamo_frontend_l2_stargate_replicas{refusal="other",state="not_member"} 0
-dynamo_frontend_l2_stargate_replicas{refusal="pool_withdrawn",state="not_member"} 3
-# TYPE dynamo_frontend_l2_withdrawn gauge
-dynamo_frontend_l2_withdrawn{cause="deleted"} 1
-dynamo_frontend_l2_withdrawn{cause="refused"} 0
-dynamo_frontend_l2_withdrawn{cause="undeclared"} 0
-# TYPE dynamo_frontend_l2_withdrawn_generation gauge
-dynamo_frontend_l2_withdrawn_generation 1.7961192e+12
+const relayMetricsWithdrawn = `# TYPE l2_relay_stargate_replicas gauge
+l2_relay_stargate_replicas{refusal="",state="joining"} 0
+l2_relay_stargate_replicas{refusal="",state="member"} 0
+l2_relay_stargate_replicas{refusal="",state="unresponsive"} 0
+l2_relay_stargate_replicas{refusal="other",state="not_member"} 0
+l2_relay_stargate_replicas{refusal="pool_withdrawn",state="not_member"} 3
+# TYPE l2_relay_withdrawn gauge
+l2_relay_withdrawn{cause="deleted"} 1
+l2_relay_withdrawn{cause="refused"} 0
+l2_relay_withdrawn{cause="undeclared"} 0
+# TYPE l2_relay_withdrawn_generation gauge
+l2_relay_withdrawn_generation 1.7961192e+12
 `
 
-// D-DEP-12 (SRD MDL-16, MDL-02, OBS-11): the frontend's membership, refusal
+// D-DEP-12 (SRD MDL-16, MDL-02, OBS-11): the relay's membership, refusal
 // codes and withdrawal are read by their exact names and labels, in both
-// shapes the frontend has exported; a state's samples are summed.
+// shapes the relay can export; a state's samples are summed.
 func TestParseMembership(t *testing.T) {
 	for _, test := range []struct {
 		name    string
@@ -92,27 +90,27 @@ func TestParseMembership(t *testing.T) {
 		want    ReplicaMembership
 		wantErr bool
 	}{
-		{name: "older shape: one series per state, no refusal code, no withdrawal gauges", body: frontendL2Metrics,
-			want: ReplicaMembership{Pod: "frontend-0", Proxy: true, Joining: 1, Member: 2, NotMember: 3, Unresponsive: 4, Listed: new(int64(10))}},
-		{name: "newer shape: not-member summed over its refusal codes, not withdrawn", body: frontendL2MetricsWithRefusals,
-			want: ReplicaMembership{Pod: "frontend-0", Proxy: true, Member: 1, NotMember: 3,
+		{name: "older shape: one series per state, no refusal code, no withdrawal gauges", body: relayMetricsWithoutRefusals,
+			want: ReplicaMembership{Pod: "relay-0", Proxy: true, Joining: 1, Member: 2, NotMember: 3, Unresponsive: 4, Listed: new(int64(10))}},
+		{name: "newer shape: not-member summed over its refusal codes, not withdrawn", body: relayMetricsWithRefusals,
+			want: ReplicaMembership{Pod: "relay-0", Proxy: true, Member: 1, NotMember: 3,
 				Refusals: map[string]int64{RefusalRoutingKeyConflict: 2, RefusalOther: 1}, Withdrawal: &ReplicaWithdrawal{}}},
-		{name: "newer shape: withdrawn after reading the deletion, at its generation", body: frontendL2MetricsWithdrawn,
-			want: ReplicaMembership{Pod: "frontend-0", Proxy: true, NotMember: 3, Refusals: map[string]int64{RefusalPoolWithdrawn: 3},
+		{name: "newer shape: withdrawn after reading the deletion, at its generation", body: relayMetricsWithdrawn,
+			want: ReplicaMembership{Pod: "relay-0", Proxy: true, NotMember: 3, Refusals: map[string]int64{RefusalPoolWithdrawn: 3},
 				Withdrawal: &ReplicaWithdrawal{Cause: WithdrawalDeleted, Generation: 1796119200000}}},
-		{name: "newer shape: an unknown refusal code counts as other, an unknown cause is no withdrawal", body: `# TYPE dynamo_frontend_l2_stargate_replicas gauge
-dynamo_frontend_l2_stargate_replicas{refusal="made_up",state="not_member"} 2
-dynamo_frontend_l2_stargate_replicas{refusal="other",state="not_member"} 1
-# TYPE dynamo_frontend_l2_withdrawn gauge
-dynamo_frontend_l2_withdrawn{cause="drained"} 1
-`, want: ReplicaMembership{Pod: "frontend-0", Proxy: true, NotMember: 3, Refusals: map[string]int64{RefusalOther: 3}, Withdrawal: &ReplicaWithdrawal{}}},
-		{name: "a frontend without L2 series runs no pool proxy", body: "# TYPE dynamo_frontend_requests_total counter\ndynamo_frontend_requests_total 1\n",
-			want: ReplicaMembership{Pod: "frontend-0"}},
+		{name: "newer shape: an unknown refusal code counts as other, an unknown cause is no withdrawal", body: `# TYPE l2_relay_stargate_replicas gauge
+l2_relay_stargate_replicas{refusal="made_up",state="not_member"} 2
+l2_relay_stargate_replicas{refusal="other",state="not_member"} 1
+# TYPE l2_relay_withdrawn gauge
+l2_relay_withdrawn{cause="drained"} 1
+`, want: ReplicaMembership{Pod: "relay-0", Proxy: true, NotMember: 3, Refusals: map[string]int64{RefusalOther: 3}, Withdrawal: &ReplicaWithdrawal{}}},
+		{name: "a relay without L2 series has not started", body: "# TYPE dynamo_frontend_requests_total counter\ndynamo_frontend_requests_total 1\n",
+			want: ReplicaMembership{Pod: "relay-0"}},
 		{name: "a malformed exposition is an error", body: "not a metric line {", wantErr: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			t.Log("Parse the exposition")
-			membership, err := ParseMembership("frontend-0", strings.NewReader(test.body))
+			membership, err := ParseMembership("relay-0", strings.NewReader(test.body))
 			if test.wantErr {
 				require.Error(t, err)
 				return
@@ -126,12 +124,12 @@ dynamo_frontend_l2_withdrawn{cause="drained"} 1
 // D-DEP-12 (SRD MDL-16, OBS-11): the production scraper reads /metrics from
 // the main container's http port at the Pod IP, bounded in size, and follows
 // no redirect.
-func TestScrapeFrontendMembership(t *testing.T) {
-	t.Log("Serve the frontend exposition, an oversized body and a redirect on a local port")
+func TestScrapeRelayMembership(t *testing.T) {
+	t.Log("Serve the relay exposition, an oversized body and a redirect on a local port")
 	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 		switch request.URL.Path {
 		case "/metrics":
-			_, _ = writer.Write([]byte(frontendL2Metrics))
+			_, _ = writer.Write([]byte(relayMetricsWithoutRefusals))
 		case "/huge":
 			_, _ = writer.Write([]byte("# TYPE x gauge\n"))
 			_, _ = writer.Write([]byte(strings.Repeat("x 1\n", MaxScrapeBytes/4+1)))
@@ -149,25 +147,25 @@ func TestScrapeFrontendMembership(t *testing.T) {
 
 	t.Log("Scrape the Pod through its named http port")
 	pod := &corev1.Pod{
-		Name:   "frontend-0",
+		Name:   "relay-0",
 		Spec:   corev1.PodSpec{Containers: []corev1.Container{{Name: "main", Ports: []corev1.ContainerPort{{Name: "http", ContainerPort: int32(portNumber)}}}}},
 		Status: corev1.PodStatus{PodIP: host},
 	}
-	membership, err := ScrapeFrontendMembership(t.Context(), pod)
+	membership, err := ScrapeRelayMembership(t.Context(), pod)
 	require.NoError(t, err)
 	require.Equal(t, int64(2), membership.Member)
 
 	t.Log("A body over the cap is refused unparsed")
-	_, err = scrapeEndpoint(t.Context(), scrapeClient, "frontend-0", server.URL+"/huge")
+	_, err = scrapeEndpoint(t.Context(), scrapeClient, "relay-0", server.URL+"/huge")
 	require.True(t, errors.Is(err, ErrScrapeTooLarge), "%v", err)
 
 	t.Log("A redirect is not followed and fails the scrape")
-	_, err = scrapeEndpoint(t.Context(), scrapeClient, "frontend-0", server.URL+"/redirect")
+	_, err = scrapeEndpoint(t.Context(), scrapeClient, "relay-0", server.URL+"/redirect")
 	require.ErrorContains(t, err, "HTTP 302")
 
 	t.Log("A closed port is an error, which the Observer records as unreadable")
 	server.Close()
-	_, err = ScrapeFrontendMembership(t.Context(), pod)
+	_, err = ScrapeRelayMembership(t.Context(), pod)
 	require.Error(t, err)
 }
 
@@ -212,7 +210,7 @@ func TestSnapshotConditions(t *testing.T) {
 			wantRoutable: metav1.ConditionTrue, wantReason: v1beta1.DGDL2ReasonMember, wantCoverage: metav1.ConditionUnknown, wantCovReason: v1beta1.DGDL2ReasonMetricsUnavailable},
 		{name: "no pool proxy yet", pods: []PodReading{{Pod: "f-0", Running: true, Scraped: true}},
 			wantRoutable: metav1.ConditionFalse, wantReason: v1beta1.DGDL2ReasonProxyNotRunning, wantCoverage: metav1.ConditionFalse, wantCovReason: v1beta1.DGDL2ReasonNotRoutable},
-		{name: "refused everywhere by an older frontend: no refusal code", pods: []PodReading{{Pod: "f-0", Running: true, Scraped: true, Membership: ReplicaMembership{Proxy: true, NotMember: 2}}},
+		{name: "refused everywhere by an older relay: no refusal code", pods: []PodReading{{Pod: "f-0", Running: true, Scraped: true, Membership: ReplicaMembership{Proxy: true, NotMember: 2}}},
 			wantRoutable: metav1.ConditionFalse, wantReason: v1beta1.DGDL2ReasonNotMember, wantMessage: "Stargate replicas refused 2 announcements: without a refusal code (2)",
 			wantCoverage: metav1.ConditionFalse, wantCovReason: v1beta1.DGDL2ReasonNotRoutable},
 		{name: "refused everywhere: Stargate's refusal codes, summed over the replicas", declared: declared, pods: []PodReading{
@@ -229,11 +227,11 @@ func TestSnapshotConditions(t *testing.T) {
 		{name: "a replica Stargate refused as withdrawn at the declared generation: the pool is withdrawn, also beside a member", declared: declared, pods: []PodReading{
 			{Pod: "f-0", Running: true, Scraped: true, Membership: member},
 			{Pod: "f-1", Running: true, Scraped: true, Membership: refusedAsWithdrawn}},
-			wantRoutable: metav1.ConditionFalse, wantReason: v1beta1.DGDL2ReasonPoolWithdrawnByStargate, wantMessage: "frontend replicas f-1 withdrew the pool because Stargate refused generation 1796119200000 as withdrawn",
+			wantRoutable: metav1.ConditionFalse, wantReason: v1beta1.DGDL2ReasonPoolWithdrawnByStargate, wantMessage: "relay replicas f-1 withdrew the pool because Stargate refused generation 1796119200000 as withdrawn",
 			wantCoverage: metav1.ConditionFalse, wantCovReason: v1beta1.DGDL2ReasonNotRoutable},
 		{name: "after a re-declaration, a replica withdrawn at the older generation has not read it yet: Pending, not False", declared: declared + 1, pods: []PodReading{
 			{Pod: "f-0", Running: true, Scraped: true, Membership: refusedAsWithdrawn}},
-			wantRoutable: metav1.ConditionUnknown, wantReason: v1beta1.DGDL2ReasonPending, wantMessage: "frontend replicas f-0 have not applied the declaration at generation 1796119200001 yet",
+			wantRoutable: metav1.ConditionUnknown, wantReason: v1beta1.DGDL2ReasonPending, wantMessage: "relay replicas f-0 have not applied the declaration at generation 1796119200001 yet",
 			wantCoverage: metav1.ConditionUnknown, wantCovReason: v1beta1.DGDL2ReasonPending},
 		{name: "a replica that started without a declaration has not read it yet: Pending", declared: declared, pods: []PodReading{
 			{Pod: "f-0", Running: true, Scraped: true, Membership: withdrawnMembership(WithdrawalUndeclared, 0, 0)}},
@@ -242,7 +240,7 @@ func TestSnapshotConditions(t *testing.T) {
 		{name: "a replica that rejoined settles routability beside one still pending", declared: declared + 1, pods: []PodReading{
 			{Pod: "f-0", Running: true, Scraped: true, Membership: refusedAsWithdrawn},
 			{Pod: "f-1", Running: true, Scraped: true, Membership: ReplicaMembership{Proxy: true, Member: 1, Withdrawal: &ReplicaWithdrawal{}}}},
-			wantRoutable: metav1.ConditionTrue, wantReason: v1beta1.DGDL2ReasonMember, wantMessage: "; frontend replicas f-0 have not applied the declaration at generation 1796119200001",
+			wantRoutable: metav1.ConditionTrue, wantReason: v1beta1.DGDL2ReasonMember, wantMessage: "; relay replicas f-0 have not applied the declaration at generation 1796119200001",
 			wantCoverage: metav1.ConditionTrue, wantCovReason: v1beta1.DGDL2ReasonAllStargates},
 		{name: "a replica being deleted is not counted as not applied", declared: declared + 1, pods: []PodReading{
 			{Pod: "f-0", Running: true, Terminating: true, Scraped: true, Membership: refusedAsWithdrawn}},
@@ -268,7 +266,7 @@ func TestSnapshotConditions(t *testing.T) {
 			wantCoverage: metav1.ConditionUnknown, wantCovReason: v1beta1.DGDL2ReasonPending},
 		{name: "not applied three minutes after the write: DeclarationNotApplied", declared: declared + 1, writtenAgo: 3 * time.Minute, pods: []PodReading{
 			{Pod: "f-0", Running: true, Scraped: true, Membership: refusedAsWithdrawn}},
-			wantRoutable: metav1.ConditionFalse, wantReason: v1beta1.DGDL2ReasonDeclarationNotApplied, wantMessage: "frontend replicas f-0 have not applied the declaration at generation 1796119200001",
+			wantRoutable: metav1.ConditionFalse, wantReason: v1beta1.DGDL2ReasonDeclarationNotApplied, wantMessage: "relay replicas f-0 have not applied the declaration at generation 1796119200001",
 			wantCoverage: metav1.ConditionFalse, wantCovReason: v1beta1.DGDL2ReasonNotRoutable},
 		{name: "not applied with an unknown write time: the grace counts from now", declared: declared + 1, unknownWrite: true, pods: []PodReading{
 			{Pod: "f-0", Running: true, Scraped: true, Membership: refusedAsWithdrawn}},
@@ -297,11 +295,11 @@ func TestSnapshotConditions(t *testing.T) {
 		{name: "a refused declaration ranks first: NotAccepted beside a member, which the neutral message counts", withdrawing: true, pods: []PodReading{
 			{Pod: "f-0", Running: true, Scraped: true, Membership: member}},
 			wantRoutable: metav1.ConditionFalse, wantReason: v1beta1.DGDL2ReasonNotAccepted,
-			wantMessage:  "the pool is not declared, or is being withdrawn; 1 of 1 running frontend replicas are still members of a Stargate replica",
+			wantMessage:  "the pool is not declared, or is being withdrawn; 1 of 1 running relay replicas are still members of a Stargate replica",
 			wantCoverage: metav1.ConditionFalse, wantCovReason: v1beta1.DGDL2ReasonNotRoutable},
 		{name: "no replica reports a Stargate replica yet: Pending, not NotMember", writtenAgo: 2 * time.Minute, pods: []PodReading{
 			{Pod: "f-0", Running: true, Scraped: true, Membership: ReplicaMembership{Proxy: true, Withdrawal: &ReplicaWithdrawal{}}}},
-			wantRoutable: metav1.ConditionUnknown, wantReason: v1beta1.DGDL2ReasonPending, wantMessage: "no frontend replica whose pool proxy runs reports a Stargate replica; the pool proxy is starting or dialing",
+			wantRoutable: metav1.ConditionUnknown, wantReason: v1beta1.DGDL2ReasonPending, wantMessage: "no relay replica reports a Stargate replica; the relay is starting or dialing",
 			wantCoverage: metav1.ConditionUnknown, wantCovReason: v1beta1.DGDL2ReasonPending},
 		{name: "no replica reports a Stargate replica three minutes after the declaration and its start: NotMember, naming the seed and ingress", writtenAgo: 3 * time.Minute, pods: []PodReading{
 			{Pod: "f-0", Running: true, Scraped: true, Started: time.Date(2026, 12, 7, 11, 50, 0, 0, time.UTC), Membership: ReplicaMembership{Proxy: true, Withdrawal: &ReplicaWithdrawal{}}}},
@@ -319,7 +317,7 @@ func TestSnapshotConditions(t *testing.T) {
 		{name: "every tracked Stargate replica still joining: Pending within the grace", writtenAgo: 2 * time.Minute, pods: []PodReading{
 			{Pod: "f-0", Running: true, Scraped: true, Membership: ReplicaMembership{Proxy: true, Joining: 2, Withdrawal: &ReplicaWithdrawal{}}},
 			{Pod: "f-1", Running: true, Scraped: true, Membership: ReplicaMembership{Proxy: true, Withdrawal: &ReplicaWithdrawal{}}}},
-			wantRoutable: metav1.ConditionUnknown, wantReason: v1beta1.DGDL2ReasonPending, wantMessage: "the Stargate replicas the frontends track (2) are all still joining",
+			wantRoutable: metav1.ConditionUnknown, wantReason: v1beta1.DGDL2ReasonPending, wantMessage: "the Stargate replicas the relays track (2) are all still joining",
 			wantCoverage: metav1.ConditionUnknown, wantCovReason: v1beta1.DGDL2ReasonPending},
 		{name: "every tracked Stargate replica still joining after the grace: NotMember, naming the seed and ingress", writtenAgo: 3 * time.Minute, pods: []PodReading{
 			{Pod: "f-0", Running: true, Scraped: true, Membership: ReplicaMembership{Proxy: true, Joining: 2, Withdrawal: &ReplicaWithdrawal{}}}},
@@ -330,7 +328,7 @@ func TestSnapshotConditions(t *testing.T) {
 				Withdrawal: &ReplicaWithdrawal{}}}},
 			wantRoutable: metav1.ConditionFalse, wantReason: v1beta1.DGDL2ReasonNotMember, wantMessage: "other (1)",
 			wantCoverage: metav1.ConditionFalse, wantCovReason: v1beta1.DGDL2ReasonNotRoutable},
-		{name: "a frontend without L2 metrics long after the declaration is reported from readiness, never NotMember", writtenAgo: time.Hour, pods: []PodReading{
+		{name: "a relay without L2 metrics long after the declaration is reported from readiness, never NotMember", writtenAgo: time.Hour, pods: []PodReading{
 			{Pod: "f-0", Running: true, Scraped: true, Started: time.Date(2026, 12, 7, 11, 0, 0, 0, time.UTC)}},
 			wantRoutable: metav1.ConditionFalse, wantReason: v1beta1.DGDL2ReasonProxyNotRunning,
 			wantCoverage: metav1.ConditionFalse, wantCovReason: v1beta1.DGDL2ReasonNotRoutable},
@@ -338,7 +336,7 @@ func TestSnapshotConditions(t *testing.T) {
 			{Pod: "f-0", Running: true, Scraped: true, Membership: ReplicaMembership{Proxy: true, Member: 1, Unresponsive: 1}},
 			{Pod: "f-1", Running: true, Scraped: true, Membership: ReplicaMembership{Proxy: true, Member: 2, Listed: new(int64(3))}}},
 			wantRoutable: metav1.ConditionTrue, wantReason: v1beta1.DGDL2ReasonMember, wantCoverage: metav1.ConditionFalse, wantCovReason: v1beta1.DGDL2ReasonPartial,
-			wantCovMessage: "best: 2 of 3. The frontend's metrics count Stargate replicas without naming them, so the missing ones cannot be named here"},
+			wantCovMessage: "best: 2 of 3. The relay's metrics count Stargate replicas without naming them, so the missing ones cannot be named here"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			t.Log("Derive both conditions at the DGD generation")
@@ -362,7 +360,7 @@ func TestSnapshotConditions(t *testing.T) {
 			require.Equal(t, test.wantRoutable, routable.Status, routable.Message)
 			require.Equal(t, test.wantReason, routable.Reason)
 			require.Contains(t, routable.Message, test.wantMessage)
-			require.NotContains(t, routable.Message, "frontend log")
+			require.NotContains(t, routable.Message, "relay log")
 			require.Equal(t, test.wantCoverage, coverage.Status, coverage.Message)
 			require.Equal(t, test.wantCovReason, coverage.Reason)
 			require.Contains(t, coverage.Message, test.wantCovMessage)
@@ -379,7 +377,7 @@ func withdrawnMembership(cause string, generation uint64, member int64) ReplicaM
 
 // D-DEP-13 (SRD MDL-17, PRL-02): removal waits for positive evidence from one
 // pass that started after the withdrawal: the withdrawal gauges where the
-// frontend exports them, else membership of none.
+// relay exports them, else membership of none.
 func TestSnapshotWithdrawn(t *testing.T) {
 	const generation = uint64(1796119200000)
 	since := time.Date(2026, 12, 6, 10, 0, 0, 0, time.UTC)
@@ -474,7 +472,7 @@ func TestSnapshotDigestSeesRefusalsAndWithdrawal(t *testing.T) {
 			Refusals: map[string]int64{RefusalNotAuthorized: 1, RefusalOther: 1}, Withdrawal: &ReplicaWithdrawal{}}},
 		{name: "withdrawn", changed: ReplicaMembership{Proxy: true, NotMember: 2,
 			Refusals: map[string]int64{RefusalRoutingKeyConflict: 1, RefusalOther: 1}, Withdrawal: &ReplicaWithdrawal{Cause: WithdrawalRefused, Generation: 7}}},
-		{name: "the gauges gone (an older frontend)", changed: ReplicaMembership{Proxy: true, NotMember: 2,
+		{name: "the gauges gone (an older relay)", changed: ReplicaMembership{Proxy: true, NotMember: 2,
 			Refusals: map[string]int64{RefusalRoutingKeyConflict: 1, RefusalOther: 1}}},
 	} {
 		t.Run(test.name, func(t *testing.T) {

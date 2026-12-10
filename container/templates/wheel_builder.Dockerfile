@@ -470,6 +470,25 @@ RUN --mount=type=secret,id=aws-web-identity-token,target=/run/secrets/aws-token 
     fi && \
     /tmp/use-sccache.sh show-stats "Dynamo Runtime"
 
+# Build the L2 pool relay binary (`dynamo-l2-relay`, lib/global/l2-relay) that
+# the Dynamo operator runs as the Deployment `<dgd>-l2-relay` (SDD D-PRL-09,
+# D-DEP-10). It ships in the frontend and runtime images next to the wheels, in
+# /opt/dynamo/dist/bin, which the `*.whl` copies do not take. Same caches and
+# CARGO_TARGET_DIR as the wheel build, so the shared crates are not rebuilt.
+RUN --mount=type=secret,id=aws-web-identity-token,target=/run/secrets/aws-token \
+    --mount=type=secret,id=aws-role-arn,env=AWS_ROLE_ARN \
+    --mount=type=cache,target=/root/.cargo/registry,sharing=shared \
+    --mount=type=cache,target=/root/.cargo/git,sharing=shared \
+    export AWS_WEB_IDENTITY_TOKEN_FILE=/run/secrets/aws-token && \
+    export SCCACHE_S3_KEY_PREFIX=${SCCACHE_S3_KEY_PREFIX:-${TARGETARCH}} && \
+    if [ "$USE_SCCACHE" = "true" ]; then \
+        eval $(/tmp/use-sccache.sh setup-env cmake); \
+    fi && \
+    cd /opt/dynamo && \
+    cargo build --release --locked -p dynamo-l2-relay && \
+    install -D -m 0755 ${CARGO_TARGET_DIR}/release/dynamo-l2-relay /opt/dynamo/dist/bin/dynamo-l2-relay && \
+    /tmp/use-sccache.sh show-stats "Dynamo L2 relay"
+
 # Complete the root Cargo workspace after the expensive runtime build. Planner
 # wheel metadata and optional source archival both validate every member.
 COPY examples/router/custom-policy-example/ /opt/dynamo/examples/router/custom-policy-example/

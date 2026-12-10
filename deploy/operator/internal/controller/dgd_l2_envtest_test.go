@@ -28,6 +28,7 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	eventsv1 "k8s.io/api/events/v1"
+	networkingv1 "k8s.io/api/networking/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -126,6 +127,9 @@ func l2StartController(t *testing.T, platform configv1alpha1.L2Configuration, me
 	config := env.OperatorConfig().DeepCopy()
 	config.Namespace.Restricted = env.Namespace()
 	config.L2 = platform
+	if config.L2.Feed == (configv1alpha1.L2FeedConfiguration{}) {
+		config.L2.Feed.Insecure = true
+	}
 	env.StartManager(func(mgr ctrl.Manager) error {
 		return SetupDynamoGraphDeployment(mgr, DynamoGraphDeploymentSetupOptions{
 			Config: config, RuntimeConfig: env.RuntimeConfig(),
@@ -193,6 +197,31 @@ func l2RunningFrontendPod(t *testing.T, kube client.Client, dgd *v1beta1.DynamoG
 	require.NoError(t, kube.Status().Update(t.Context(), pod))
 }
 
+// l2RunningRelayPod creates what the ReplicaSet controller and the kubelet
+// would for dgd's relay Deployment `<dgd>-l2-relay` (the DGD controller
+// creates the Deployment itself): a Running Pod of one of its ReplicaSets,
+// with a Pod IP.
+func l2RunningRelayPod(t *testing.T, kube client.Client, dgd *v1beta1.DynamoGraphDeployment, name string) {
+	t.Helper()
+	labels := l2.RelayPodSelector(dgd.Name)
+	labels[appsv1.DefaultDeploymentUniqueLabelKey] = "5d8f7c9b6"
+	pod := &corev1.Pod{Name: name, Namespace: dgd.Namespace, Labels: labels,
+		OwnerReferences: []metav1.OwnerReference{{APIVersion: "apps/v1", Kind: "ReplicaSet", Name: l2.RelayName(dgd.Name) + "-5d8f7c9b6", UID: "relay-replicaset-uid", Controller: new(true)}},
+		Spec:            corev1.PodSpec{Containers: []corev1.Container{{Name: "main", Image: "example/frontend:1.8.0"}}}}
+	require.NoError(t, kube.Create(t.Context(), pod))
+	pod.Status = corev1.PodStatus{Phase: corev1.PodRunning, PodIP: "10.0.0.7"}
+	require.NoError(t, kube.Status().Update(t.Context(), pod))
+}
+
+// l2FeedCertificate creates the Secret `<dgd>-l2-feed-tls` the platform (or
+// cert-manager) provides, with placeholder content: the operator reads only
+// its existence.
+func l2FeedCertificate(t *testing.T, kube client.Client, dgd *v1beta1.DynamoGraphDeployment) {
+	t.Helper()
+	require.NoError(t, kube.Create(t.Context(), &corev1.Secret{Name: l2.FeedCertificateSecretName(dgd.Name), Namespace: dgd.Namespace,
+		Data: map[string][]byte{"tls.crt": []byte("crt"), "tls.key": []byte("key")}}))
+}
+
 // l2FrontendDCD returns the generated DCD of dgd's gateway.
 func l2FrontendDCD(ctx context.Context, reader client.Reader, dgd *v1beta1.DynamoGraphDeployment) (*v1beta1.DynamoComponentDeployment, error) {
 	children := &v1beta1.DynamoComponentDeploymentList{}
@@ -237,6 +266,7 @@ func TestL2PoolDeclarationThroughDGDController(t *testing.T) {
 	kube := env.Client()
 	source := l2PoolDGD("pool", env.Namespace(), &v1beta1.L2Spec{Features: []v1beta1.L2Feature{v1beta1.L2FeatureKVAwareSelection, v1beta1.L2FeatureTokenInput}})
 	require.NoError(t, kube.Create(t.Context(), source))
+	l2FeedCertificate(t, kube, source)
 	key := client.ObjectKeyFromObject(source)
 	declarationKey := client.ObjectKey{Namespace: env.Namespace(), Name: "pool-l2"}
 
@@ -303,23 +333,44 @@ func TestL2PoolDeclarationThroughDGDController(t *testing.T) {
 	require.Equal(t, "pool-k8s-service-discovery-role", binding.RoleRef.Name)
 	platform := &corev1.ConfigMap{}
 	require.NoError(t, kube.Get(t.Context(), client.ObjectKey{Namespace: env.Namespace(), Name: "pool-l2-platform"}, platform))
-	require.Equal(t, map[string]string{"DYN_L2_SEED": "stargate.l2.svc:4433", "DYN_L2_TLS_INSECURE": "true"}, platform.Data)
+	require.Equal(t, map[string]string{"DYN_L2_SEED": "stargate.l2.svc:4433", "DYN_L2_TLS_INSECURE": "true",
+		"L2_RELAY_STARGATE": "stargate.l2.svc:4433", "L2_RELAY_STARGATE_INSECURE": "true", "L2_RELAY_FEED_INSECURE": "true", "DYN_L2_FEED_LISTEN": "4434"}, platform.Data)
+
+	t.Log("The relay, its identity, its grants and the feed's NetworkPolicy exist and are owned; the frontend carries the feed wiring")
+	relayKey := client.ObjectKey{Namespace: env.Namespace(), Name: "pool-l2-relay"}
+	relayDeployment := &appsv1.Deployment{}
+	require.NoError(t, kube.Get(t.Context(), relayKey, relayDeployment))
+	require.True(t, metav1.IsControlledBy(relayDeployment, source))
+	require.Equal(t, int32(2), *relayDeployment.Spec.Replicas)
+	require.Equal(t, "pool-l2-relay", relayDeployment.Spec.Template.Spec.ServiceAccountName)
+	require.Equal(t, []string{"dynamo-l2-relay"}, relayDeployment.Spec.Template.Spec.Containers[0].Command)
+	require.Equal(t, "example/frontend:1.8.0", relayDeployment.Spec.Template.Spec.Containers[0].Image, "the relay runs the frontend's image unless l2.relayImage is set")
+	require.Equal(t, "pool-gateway", findEnv(relayDeployment.Spec.Template.Spec.Containers[0].Env, "L2_RELAY_PROXY_SERVICE").Value)
+	require.Equal(t, env.Namespace()+"-pool", findEnv(relayDeployment.Spec.Template.Spec.Containers[0].Env, "L2_RELAY_DYNAMO_NAMESPACES").Value)
+	for _, object := range []client.Object{&corev1.ServiceAccount{}, &rbacv1.Role{}, &rbacv1.RoleBinding{}} {
+		require.NoError(t, kube.Get(t.Context(), relayKey, object), "%T", object)
+		require.True(t, metav1.IsControlledBy(object, source), "%T", object)
+	}
+	t.Log("The feed's NetworkPolicy is the platform's opt-in, off by default")
+	require.True(t, apierrors.IsNotFound(kube.Get(t.Context(), client.ObjectKey{Namespace: env.Namespace(), Name: "pool-l2-feed"}, &networkingv1.NetworkPolicy{})))
+	t.Log("A namespace-restricted operator writes no cluster-scoped object")
+	require.True(t, apierrors.IsNotFound(kube.Get(t.Context(), client.ObjectKey{Name: l2.FeedClusterRoleBindingName(env.Namespace(), "pool")}, &rbacv1.ClusterRoleBinding{})))
 
 	t.Log("The frontend's child DCD carries the pool proxy wiring")
 	frontend, err := l2FrontendDCD(t.Context(), kube, source)
 	require.NoError(t, err)
 	require.Equal(t, "pool-l2", frontend.Spec.PodTemplate.Spec.ServiceAccountName)
 	require.NotNil(t, findEnv(dynamo.GetMainContainerFromPodSpec(&frontend.Spec.PodTemplate.Spec).Env, "DYN_L2_POOL_CONFIG"))
+	require.NotNil(t, findEnv(dynamo.GetMainContainerFromPodSpec(&frontend.Spec.PodTemplate.Spec).Env, "DYN_L2_FEED_CERT_PATH"), "the feed Secret exists, so the frontend is rendered with its feed")
 
-	t.Log("An owned frontend replica that joins Stargate makes the pool routable with full coverage; an impostor is ignored")
-	l2RunningFrontendPod(t, kube, source, "pool-gateway-0", "")
-	impostor := &corev1.Pod{Name: "impostor", Namespace: env.Namespace(), Labels: map[string]string{
-		consts.KubeLabelDynamoGraphDeploymentName: "pool", consts.KubeLabelDynamoComponent: "gateway"},
+	t.Log("An owned relay replica that joins Stargate makes the pool routable with full coverage; an impostor is ignored")
+	l2RunningRelayPod(t, kube, source, "pool-relay-0")
+	impostor := &corev1.Pod{Name: "impostor", Namespace: env.Namespace(), Labels: l2.RelayPodSelector("pool"),
 		Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "main", Image: "example/frontend:1.8.0"}}}}
 	require.NoError(t, kube.Create(t.Context(), impostor))
 	impostor.Status = corev1.PodStatus{Phase: corev1.PodRunning, PodIP: "10.0.0.6"}
 	require.NoError(t, kube.Status().Update(t.Context(), impostor))
-	membership.set("pool-gateway-0", 1)
+	membership.set("pool-relay-0", 1)
 	membership.fail("impostor")
 	require.EventuallyWithT(t, func(c *assert.CollectT) {
 		if !assert.NoError(c, kube.Get(t.Context(), key, source)) {
@@ -329,7 +380,7 @@ func TestL2PoolDeclarationThroughDGDController(t *testing.T) {
 		coverage := meta.FindStatusCondition(source.Status.Conditions, v1beta1.DGDConditionL2Coverage)
 		if assert.NotNil(c, routable) && assert.NotNil(c, coverage) {
 			assert.Equal(c, metav1.ConditionTrue, routable.Status)
-			assert.Equal(c, "1 of 1 running frontend replicas are members of at least one Stargate replica", routable.Message)
+			assert.Equal(c, "1 of 1 running relay replicas are members of at least one Stargate replica", routable.Message)
 			assert.Equal(c, metav1.ConditionTrue, coverage.Status)
 		}
 	}, 20*time.Second, 50*time.Millisecond)
@@ -340,7 +391,7 @@ func TestL2PoolDeclarationThroughDGDController(t *testing.T) {
 	}
 
 	t.Log("Metrics that stay unreadable past the reuse window make the conditions Unknown, never False")
-	membership.fail("pool-gateway-0")
+	membership.fail("pool-relay-0")
 	require.EventuallyWithT(t, func(c *assert.CollectT) {
 		if !assert.NoError(c, kube.Get(t.Context(), key, source)) {
 			return
@@ -351,7 +402,7 @@ func TestL2PoolDeclarationThroughDGDController(t *testing.T) {
 			assert.Equal(c, v1beta1.DGDL2ReasonMetricsUnavailable, routable.Reason)
 		}
 	}, 20*time.Second, 50*time.Millisecond)
-	membership.set("pool-gateway-0", 1)
+	membership.set("pool-relay-0", 1)
 
 	t.Log("A weight change rewrites pool.json and leaves the frontend's child spec untouched")
 	frontendGeneration := frontend.Generation
@@ -387,6 +438,7 @@ func TestL2PoolWithdrawalAndRedeclarationThroughDGDController(t *testing.T) {
 	l2SetRoutingKey(t, kube, env.Namespace(), "function-42")
 	source := l2PoolDGD("pool", env.Namespace(), &v1beta1.L2Spec{})
 	require.NoError(t, kube.Create(t.Context(), source))
+	l2FeedCertificate(t, kube, source)
 	key := client.ObjectKeyFromObject(source)
 	declarationKey := client.ObjectKey{Namespace: env.Namespace(), Name: "pool-l2"}
 	require.EventuallyWithT(t, func(c *assert.CollectT) {
@@ -402,8 +454,8 @@ func TestL2PoolWithdrawalAndRedeclarationThroughDGDController(t *testing.T) {
 		}
 	}, 20*time.Second, 50*time.Millisecond)
 	firstGeneration := uint64(source.Status.L2.Generation)
-	l2RunningFrontendPod(t, kube, source, "pool-gateway-0", "pool-l2")
-	membership.set("pool-gateway-0", 1)
+	l2RunningRelayPod(t, kube, source, "pool-relay-0")
+	membership.set("pool-relay-0", 1)
 
 	t.Log("Removing spec.l2 withdraws first: the key goes, the wiring stays while a replica is a member")
 	l2SetSpec(t, kube, key, nil)
@@ -443,7 +495,7 @@ func TestL2PoolWithdrawalAndRedeclarationThroughDGDController(t *testing.T) {
 
 	t.Log("Removing the routing-key label refuses the declaration and withdraws; after the release L2Routable is NotAccepted and L2Coverage NotRoutable, never removed; the pool's objects stay while spec.l2 is set, the declaration empty")
 	l2SetRoutingKey(t, kube, env.Namespace(), "")
-	membership.set("pool-gateway-0", 0)
+	membership.set("pool-relay-0", 0)
 	require.EventuallyWithT(t, func(c *assert.CollectT) {
 		if !assert.NoError(c, kube.Get(t.Context(), key, source)) {
 			return
@@ -472,7 +524,7 @@ func TestL2PoolWithdrawalAndRedeclarationThroughDGDController(t *testing.T) {
 	}, 20*time.Second, 50*time.Millisecond)
 
 	t.Log("Restoring the label clears the refusal and declares a strictly higher generation again")
-	membership.set("pool-gateway-0", 1)
+	membership.set("pool-relay-0", 1)
 	l2SetRoutingKey(t, kube, env.Namespace(), "function-42")
 	var thirdGeneration uint64
 	require.EventuallyWithT(t, func(c *assert.CollectT) {
@@ -486,7 +538,7 @@ func TestL2PoolWithdrawalAndRedeclarationThroughDGDController(t *testing.T) {
 
 	t.Log("Once spec.l2 is removed and no replica is a member, the finalizer is released and the wiring goes; the pool's objects stay while the wired Pod runs")
 	l2SetSpec(t, kube, key, nil)
-	membership.set("pool-gateway-0", 0)
+	membership.set("pool-relay-0", 0)
 	require.EventuallyWithT(t, func(c *assert.CollectT) {
 		if !assert.NoError(c, kube.Get(t.Context(), key, source)) {
 			return
@@ -511,7 +563,7 @@ func TestL2PoolWithdrawalAndRedeclarationThroughDGDController(t *testing.T) {
 	}, 20*time.Second, 50*time.Millisecond)
 
 	t.Log("When the last wired Pod is gone, the pool's objects go: identity, grant, platform settings and declaration")
-	require.NoError(t, kube.Delete(t.Context(), &corev1.Pod{Name: "pool-gateway-0", Namespace: env.Namespace()}, client.GracePeriodSeconds(0)))
+	require.NoError(t, kube.Delete(t.Context(), &corev1.Pod{Name: "pool-relay-0", Namespace: env.Namespace()}, client.GracePeriodSeconds(0)))
 	require.EventuallyWithT(t, func(c *assert.CollectT) {
 		for _, leftover := range []client.Object{&corev1.ConfigMap{Name: "pool-l2-platform"}, &corev1.ServiceAccount{Name: "pool-l2"},
 			&rbacv1.RoleBinding{Name: "pool-l2-k8s-service-discovery"}, &corev1.ConfigMap{Name: "pool-l2"}} {
@@ -527,8 +579,8 @@ func TestL2PoolWithdrawalAndRedeclarationThroughDGDController(t *testing.T) {
 			assert.Greater(c, file.Generation, thirdGeneration)
 		}
 	}, 20*time.Second, 50*time.Millisecond)
-	l2RunningFrontendPod(t, kube, source, "pool-gateway-1", "pool-l2")
-	membership.set("pool-gateway-1", 1)
+	l2RunningRelayPod(t, kube, source, "pool-relay-1")
+	membership.set("pool-relay-1", 1)
 
 	t.Log("Deleting the DGD withdraws before the DGD goes")
 	require.NoError(t, kube.Get(t.Context(), key, source))
@@ -545,7 +597,7 @@ func TestL2PoolWithdrawalAndRedeclarationThroughDGDController(t *testing.T) {
 			assert.Equal(c, v1beta1.DGDL2ReasonWithdrawing, accepted.Reason)
 		}
 	}, 20*time.Second, 50*time.Millisecond)
-	membership.set("pool-gateway-1", 0)
+	membership.set("pool-relay-1", 0)
 	require.EventuallyWithT(t, func(c *assert.CollectT) {
 		assert.True(c, apierrors.IsNotFound(kube.Get(t.Context(), key, source)))
 	}, 20*time.Second, 50*time.Millisecond)
@@ -568,6 +620,7 @@ func TestL2PoolWithdrawnByStargateIsReportedNotRaised(t *testing.T) {
 	l2SetRoutingKey(t, kube, env.Namespace(), "function-19")
 	source := l2PoolDGD("fenced", env.Namespace(), &v1beta1.L2Spec{})
 	require.NoError(t, kube.Create(t.Context(), source))
+	l2FeedCertificate(t, kube, source)
 	key := client.ObjectKeyFromObject(source)
 	require.EventuallyWithT(t, func(c *assert.CollectT) {
 		if assert.NoError(c, kube.Get(t.Context(), key, source)) && assert.NotNil(c, source.Status.L2) {
@@ -577,8 +630,8 @@ func TestL2PoolWithdrawnByStargateIsReportedNotRaised(t *testing.T) {
 		assert.NoError(c, err)
 	}, 20*time.Second, 50*time.Millisecond)
 	declared := uint64(source.Status.L2.Generation)
-	l2RunningFrontendPod(t, kube, source, "fenced-gateway-0", "fenced-l2")
-	membership.set("fenced-gateway-0", 1)
+	l2RunningRelayPod(t, kube, source, "fenced-relay-0")
+	membership.set("fenced-relay-0", 1)
 	require.EventuallyWithT(t, func(c *assert.CollectT) {
 		if assert.NoError(c, kube.Get(t.Context(), key, source)) {
 			routable := meta.FindStatusCondition(source.Status.Conditions, v1beta1.DGDConditionL2Routable)
@@ -589,7 +642,7 @@ func TestL2PoolWithdrawnByStargateIsReportedNotRaised(t *testing.T) {
 	}, 20*time.Second, 50*time.Millisecond)
 
 	t.Log("Stargate refuses the declared generation as withdrawn: L2Routable says so, L2Accepted names the code, and a Warning is recorded")
-	membership.withdraw("fenced-gateway-0", l2.WithdrawalRefused, declared)
+	membership.withdraw("fenced-relay-0", l2.WithdrawalRefused, declared)
 	require.EventuallyWithT(t, func(c *assert.CollectT) {
 		if !assert.NoError(c, kube.Get(t.Context(), key, source)) {
 			return
@@ -655,6 +708,7 @@ func TestL2FailingRemovalDoesNotSpinTheObserver(t *testing.T) {
 	l2SetRoutingKey(t, kube, env.Namespace(), "function-23")
 	source := l2PoolDGD("spin", env.Namespace(), &v1beta1.L2Spec{})
 	require.NoError(t, kube.Create(t.Context(), source))
+	l2FeedCertificate(t, kube, source)
 	key := client.ObjectKeyFromObject(source)
 	require.EventuallyWithT(t, func(c *assert.CollectT) {
 		if assert.NoError(c, kube.Get(t.Context(), key, source)) {
@@ -663,8 +717,8 @@ func TestL2FailingRemovalDoesNotSpinTheObserver(t *testing.T) {
 		_, err := l2FrontendDCD(t.Context(), kube, source)
 		assert.NoError(c, err)
 	}, 20*time.Second, 50*time.Millisecond)
-	l2RunningFrontendPod(t, kube, source, "spin-gateway-0", "spin-l2")
-	membership.set("spin-gateway-0", 1)
+	l2RunningRelayPod(t, kube, source, "spin-relay-0")
+	membership.set("spin-relay-0", 1)
 
 	t.Log("The tenant marks the declaration immutable and the owner removes spec.l2: the removal keeps failing")
 	configMap := &corev1.ConfigMap{}
@@ -713,6 +767,7 @@ func TestL2PoolIdentityOutlivesAnInPlaceRelease(t *testing.T) {
 	l2SetRoutingKey(t, kube, env.Namespace(), "function-21")
 	source := l2PoolDGD("steady", env.Namespace(), &v1beta1.L2Spec{})
 	require.NoError(t, kube.Create(t.Context(), source))
+	l2FeedCertificate(t, kube, source)
 	key := client.ObjectKeyFromObject(source)
 	identityKey := client.ObjectKey{Namespace: env.Namespace(), Name: "steady-l2"}
 	require.EventuallyWithT(t, func(c *assert.CollectT) {
@@ -727,12 +782,13 @@ func TestL2PoolIdentityOutlivesAnInPlaceRelease(t *testing.T) {
 	identity := &corev1.ServiceAccount{}
 	require.NoError(t, kube.Get(t.Context(), identityKey, identity))
 	identityUID := identity.UID
+	l2RunningRelayPod(t, kube, source, "steady-relay-0")
 	l2RunningFrontendPod(t, kube, source, "steady-gateway-0", "steady-l2")
-	membership.set("steady-gateway-0", 1)
+	membership.set("steady-relay-0", 1)
 
 	t.Log("The platform removes the routing-key label and the replica leaves: the finalizer goes, the identity and the platform settings stay")
 	l2SetRoutingKey(t, kube, env.Namespace(), "")
-	membership.set("steady-gateway-0", 0)
+	membership.set("steady-relay-0", 0)
 	require.EventuallyWithT(t, func(c *assert.CollectT) {
 		if !assert.NoError(c, kube.Get(t.Context(), key, source)) || !assert.NotNil(c, source.Status.L2) {
 			return
@@ -752,8 +808,17 @@ func TestL2PoolIdentityOutlivesAnInPlaceRelease(t *testing.T) {
 	}, 20*time.Second, 50*time.Millisecond)
 	require.NoError(t, kube.Get(t.Context(), client.ObjectKey{Namespace: env.Namespace(), Name: "steady-l2-platform"}, &corev1.ConfigMap{}))
 
+	t.Log("D-DEP-13: once the pool left L2 the relay Deployment goes, while its identity and declaration stay for the relay Pod that still runs")
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		assert.True(c, apierrors.IsNotFound(kube.Get(t.Context(), client.ObjectKey{Namespace: env.Namespace(), Name: "steady-l2-relay"}, &appsv1.Deployment{})))
+	}, 20*time.Second, 50*time.Millisecond)
+	require.NoError(t, kube.Get(t.Context(), client.ObjectKey{Namespace: env.Namespace(), Name: "steady-l2-relay"}, &corev1.ServiceAccount{}))
+	require.NoError(t, kube.Get(t.Context(), client.ObjectKey{Namespace: env.Namespace(), Name: "steady-l2"}, &corev1.ConfigMap{}))
+
 	t.Log("A wired frontend Pod created meanwhile runs as the same ServiceAccount")
+	l2RunningRelayPod(t, kube, source, "steady-relay-1")
 	l2RunningFrontendPod(t, kube, source, "steady-gateway-1", "steady-l2")
+	require.NoError(t, kube.Delete(t.Context(), &corev1.Pod{Name: "steady-relay-0", Namespace: env.Namespace()}, client.GracePeriodSeconds(0)))
 	require.NoError(t, kube.Delete(t.Context(), &corev1.Pod{Name: "steady-gateway-0", Namespace: env.Namespace()}, client.GracePeriodSeconds(0)))
 	require.NoError(t, kube.Get(t.Context(), identityKey, identity))
 	require.Equal(t, identityUID, identity.UID)
@@ -789,7 +854,7 @@ func TestL2PoolIdentityOutlivesAnInPlaceRelease(t *testing.T) {
 	}, 20*time.Second, 50*time.Millisecond)
 
 	t.Log("A read that shows the replica a member ends the window: routable with full coverage")
-	membership.set("steady-gateway-1", 1)
+	membership.set("steady-relay-1", 1)
 	require.EventuallyWithT(t, func(c *assert.CollectT) {
 		if !assert.NoError(c, kube.Get(t.Context(), key, source)) {
 			return
@@ -818,6 +883,7 @@ func TestL2WithdrawalBoundReleasesTheFinalizer(t *testing.T) {
 	t.Log("Declare a pool whose one replica stays a member")
 	source := l2PoolDGD("stuck", env.Namespace(), &v1beta1.L2Spec{Models: []string{"stuck-model"}})
 	require.NoError(t, kube.Create(t.Context(), source))
+	l2FeedCertificate(t, kube, source)
 	key := client.ObjectKeyFromObject(source)
 	require.EventuallyWithT(t, func(c *assert.CollectT) {
 		if assert.NoError(c, kube.Get(t.Context(), key, source)) {
@@ -826,8 +892,8 @@ func TestL2WithdrawalBoundReleasesTheFinalizer(t *testing.T) {
 		_, err := l2FrontendDCD(t.Context(), kube, source)
 		assert.NoError(c, err)
 	}, 20*time.Second, 50*time.Millisecond)
-	l2RunningFrontendPod(t, kube, source, "stuck-gateway-0", "")
-	membership.set("stuck-gateway-0", 1)
+	l2RunningRelayPod(t, kube, source, "stuck-relay-0")
+	membership.set("stuck-relay-0", 1)
 
 	t.Log("Deleting the DGD withdraws, waits for the bound, then lets the DGD go")
 	require.NoError(t, kube.Delete(t.Context(), source))
@@ -850,6 +916,7 @@ func TestL2NamespaceDeletionReleasesWithinTheBound(t *testing.T) {
 	l2SetRoutingKey(t, kube, env.Namespace(), "function-9")
 	source := l2PoolDGD("doomed", env.Namespace(), &v1beta1.L2Spec{})
 	require.NoError(t, kube.Create(t.Context(), source))
+	l2FeedCertificate(t, kube, source)
 	key := client.ObjectKeyFromObject(source)
 	require.EventuallyWithT(t, func(c *assert.CollectT) {
 		if assert.NoError(c, kube.Get(t.Context(), key, source)) {
@@ -858,8 +925,8 @@ func TestL2NamespaceDeletionReleasesWithinTheBound(t *testing.T) {
 		_, err := l2FrontendDCD(t.Context(), kube, source)
 		assert.NoError(c, err)
 	}, 20*time.Second, 50*time.Millisecond)
-	l2RunningFrontendPod(t, kube, source, "doomed-gateway-0", "")
-	membership.set("doomed-gateway-0", 1)
+	l2RunningRelayPod(t, kube, source, "doomed-relay-0")
+	membership.set("doomed-relay-0", 1)
 
 	t.Log("Delete the namespace, then, as its controller would, the DGD and the pool's ConfigMaps")
 	require.NoError(t, kube.Delete(t.Context(), &corev1.Namespace{Name: env.Namespace()}))
@@ -889,6 +956,7 @@ func TestL2WithdrawalBoundReleasesWhenTheDeclarationCannotBeRemoved(t *testing.T
 	l2SetRoutingKey(t, kube, env.Namespace(), "function-11")
 	source := l2PoolDGD("blocked", env.Namespace(), &v1beta1.L2Spec{})
 	require.NoError(t, kube.Create(t.Context(), source))
+	l2FeedCertificate(t, kube, source)
 	key := client.ObjectKeyFromObject(source)
 	require.EventuallyWithT(t, func(c *assert.CollectT) {
 		if assert.NoError(c, kube.Get(t.Context(), key, source)) {
@@ -936,6 +1004,7 @@ func TestL2InPlaceBoundReleasesWithAnImmutableDeclaration(t *testing.T) {
 	l2SetRoutingKey(t, kube, env.Namespace(), "function-17")
 	source := l2PoolDGD("frozen", env.Namespace(), &v1beta1.L2Spec{})
 	require.NoError(t, kube.Create(t.Context(), source))
+	l2FeedCertificate(t, kube, source)
 	key := client.ObjectKeyFromObject(source)
 	declarationKey := client.ObjectKey{Namespace: env.Namespace(), Name: "frozen-l2"}
 	require.EventuallyWithT(t, func(c *assert.CollectT) {
@@ -1004,6 +1073,7 @@ func TestL2TenantGenerationIsNeverAdopted(t *testing.T) {
 	l2SetRoutingKey(t, kube, env.Namespace(), "function-13")
 	source := l2PoolDGD("tenant", env.Namespace(), &v1beta1.L2Spec{})
 	require.NoError(t, kube.Create(t.Context(), source))
+	l2FeedCertificate(t, kube, source)
 	key := client.ObjectKeyFromObject(source)
 	var operatorGeneration uint64
 	require.EventuallyWithT(t, func(c *assert.CollectT) {

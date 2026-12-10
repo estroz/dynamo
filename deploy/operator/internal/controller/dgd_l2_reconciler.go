@@ -20,6 +20,7 @@ import (
 	"math"
 	"slices"
 	"sort"
+	"strings"
 	"time"
 
 	configv1alpha1 "github.com/ai-dynamo/dynamo/deploy/operator/api/config/v1alpha1"
@@ -28,7 +29,9 @@ import (
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/controller/components/l2"
 	commoncontroller "github.com/ai-dynamo/dynamo/deploy/operator/internal/controller_common"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/dynamo"
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	networkingv1 "k8s.io/api/networking/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -52,7 +55,7 @@ const (
 	// eventReasonPoolWithdrawing: pool.json was removed from the declaration
 	// ConfigMap; the frontends withdraw the pool (the Pylon Operator's reason).
 	eventReasonPoolWithdrawing = "PoolWithdrawing"
-	// eventReasonPoolWithdrawn: every frontend replica has left the pool.
+	// eventReasonPoolWithdrawn: every relay replica has left the pool.
 	eventReasonPoolWithdrawn = "PoolWithdrawn"
 	// eventReasonPoolWithdrawalTimedOut: at the bound a replica was still a
 	// member, or its membership could not be read.
@@ -141,13 +144,43 @@ func (r *dgdL2Reconciler) Reconcile(ctx context.Context, dgd *nvidiacomv1beta1.D
 		resolved := l2.ResolveDeclaration(dgd, namespaceLabels, servedModelNames(dgd), platform, generation)
 		resolution = &resolved
 
+		// D-PRL-09, D-DEP-10: a graph the relay cannot serve is refused, with no relay.
+		var relay *l2.RelayInputs
+		var feedMissing bool
+		if resolved.Declaration != nil {
+			var refusal *l2.Resolution
+			relay, refusal, err = r.resolveRelay(dgd)
+			if err != nil {
+				return dgdL2Result{KeepConditions: true}, err
+			}
+			if refusal != nil {
+				resolved = *refusal
+			}
+		}
+
+		// D-PXY-15: the feed certificate is a prerequisite. A pool not wired yet
+		// waits for it; one already wired reports it and keeps serving.
+		if resolved.Declaration != nil {
+			exists, err := r.feedCertificateExists(ctx, dgd)
+			if err != nil {
+				return dgdL2Result{KeepConditions: true}, err
+			}
+			feedMissing = !exists
+			if feedMissing && !controllerutil.ContainsFinalizer(dgd, l2.Finalizer) {
+				resolved = l2.Resolution{Reason: nvidiacomv1beta1.DGDL2ReasonFeedCertificateMissing, Message: "the frontends' accounting-feed certificate is missing: " + feedCertificateMissing(dgd)}
+			}
+		}
+
 		// An accepted declaration is rendered and wires the frontend.
 		if resolved.Declaration != nil {
 			var implausible *uint64
 			if ignored {
 				implausible = current.Generation
 			}
-			return r.reconcileDeclared(ctx, dgd, resolution, implausible)
+			if feedMissing {
+				resolved.Message += "; " + feedCertificateMissing(dgd) + ": the frontends run without their accounting feed (degraded: the relay publishes no pool totals) until it exists"
+			}
+			return r.reconcileDeclared(ctx, dgd, resolution, relay, !feedMissing, implausible)
 		}
 	}
 
@@ -193,17 +226,26 @@ func (r *dgdL2Reconciler) Reconcile(ctx context.Context, dgd *nvidiacomv1beta1.D
 // name has a new UID, so a wired Pod's token of the deleted one is refused
 // (its Kubernetes discovery gets Unauthorized and it never becomes Ready).
 //
-// retirePool deletes the pool's objects that dgd controls (the
-// ServiceAccount, the discovery RoleBinding, the platform ConfigMap and the
-// declaration ConfigMap) once spec.l2 is gone and no owned frontend Pod runs
-// as the pool identity (a wired Pod of the old template); it reports pending
-// while such a Pod runs. While spec.l2 is set (and refused) it keeps them,
+// retirePool deletes the pool's objects that dgd controls (the relay
+// Deployment at once; then the relay's and the pool's ServiceAccounts,
+// the discovery and relay RoleBindings and Role, the feed NetworkPolicy, the
+// platform ConfigMap and the declaration ConfigMap, and the feed's
+// ClusterRoleBinding) once spec.l2 is gone and no owned frontend Pod runs as
+// the pool identity (a wired Pod of the old template) and no relay Pod is
+// left; it reports pending while such a Pod runs. While spec.l2 is set (and refused) it keeps them,
 // so a declaration accepted again reuses the same ServiceAccount. While a
 // wired Pod runs, a declaration ConfigMap that still holds `pool.json` is
 // emptied; a failure to empty it (an immutable ConfigMap, say) is logged and
 // does not keep it once the last wired Pod is gone. On the DGD's deletion
 // garbage collection removes the objects instead. dgd must not be nil.
 func (r *dgdL2Reconciler) retirePool(ctx context.Context, dgd *nvidiacomv1beta1.DynamoGraphDeployment) (pending bool, err error) {
+	// A deleting DGD's namespaced objects go with it; the cluster-scoped feed
+	// binding has no owner, so it is deleted here (the finalizer flow did already
+	// when it ran; this covers a DGD deleted before it held the finalizer).
+	if !dgd.DeletionTimestamp.IsZero() {
+		return false, r.deleteFeedClusterRoleBinding(ctx, dgd)
+	}
+
 	// Which owned frontend Pods still run as the pool identity.
 	pods, err := l2.OwnedFrontendPods(ctx, r, observerTarget(dgd))
 	if err != nil {
@@ -213,6 +255,22 @@ func (r *dgdL2Reconciler) retirePool(ctx context.Context, dgd *nvidiacomv1beta1.
 	for i := range pods {
 		wired = wired || pods[i].Spec.ServiceAccountName == l2.ServiceAccountName(dgd.Name)
 	}
+
+	// D-DEP-13 (SRD MDL-17, PRL-02), D-PRL-09: the pool left L2 before this runs
+	// (its finalizer is released, or it never was declared), so the relay stops
+	// now; its Pods mount the declaration and run as its ServiceAccount, so
+	// those stay until they are gone. A live DGD that declares the pool again
+	// gets the Deployment back from writeRelay.
+	if dgd.DeletionTimestamp.IsZero() {
+		if err := r.deleteRelayWorkload(ctx, dgd); err != nil {
+			return true, err
+		}
+	}
+	relayRuns, err := l2.RelayPodsRemain(ctx, r, observerTarget(dgd))
+	if err != nil {
+		return true, err
+	}
+	wired = wired || relayRuns
 
 	// A wired Pod still mounts the declaration: keep it, without the key.
 	if wired {
@@ -300,13 +358,17 @@ func (r *dgdL2Reconciler) currentDeclaration(ctx context.Context, dgd *nvidiacom
 // status.l2 and reports the conditions from the Observer's latest pass. An
 // object of the pool that dgd does not control is reported as L2Accepted
 // False with reason ObjectConflict, not as an error, so the rest of the graph
-// still reconciles. implausible is the tenant-written generation in the
+// still reconciles. relay is the pool relay's resolved inputs, written with
+// the pool's objects; feedCertificate is whether the feed's certificate Secret
+// exists, recorded in status.l2.feedCertificate (and in dgd's status in memory,
+// which the frontend rendered later in the same pass reads: the frontend is
+// rendered with its feed settings only while the Secret exists). implausible is the tenant-written generation in the
 // declaration ConfigMap that NextGeneration ignored, nil when there is none.
-// dgd and resolution.Declaration must not be nil.
-func (r *dgdL2Reconciler) reconcileDeclared(ctx context.Context, dgd *nvidiacomv1beta1.DynamoGraphDeployment, resolution *l2.Resolution, implausible *uint64) (dgdL2Result, error) {
+// dgd, relay and resolution.Declaration must not be nil.
+func (r *dgdL2Reconciler) reconcileDeclared(ctx context.Context, dgd *nvidiacomv1beta1.DynamoGraphDeployment, resolution *l2.Resolution, relay *l2.RelayInputs, feedCertificate bool, implausible *uint64) (dgdL2Result, error) {
 	declaration := resolution.Declaration
 	now := time.Now()
-	written, err := r.writeDeclared(ctx, dgd, declaration)
+	written, err := r.writeDeclared(ctx, dgd, declaration, relay)
 	if conflict, ok := errors.AsType[*commoncontroller.OwnershipConflictError](err); ok {
 		accepted := l2AcceptedCondition(dgd.Generation, metav1.ConditionFalse, nvidiacomv1beta1.DGDL2ReasonObjectConflict, conflict.Error())
 		routable, coverage, _ := r.membershipConditions(dgd, l2.Declared{})
@@ -330,6 +392,8 @@ func (r *dgdL2Reconciler) reconcileDeclared(ctx context.Context, dgd *nvidiacomv
 		PoolID:     l2.PoolID(dgd, &r.config.L2),
 		RoutingKey: declaration.RoutingKey,
 		Generation: int64(min(declaration.Generation, uint64(math.MaxInt64))),
+
+		FeedCertificate: feedCertificate,
 	}
 
 	// D-DEP-13 (SRD MDL-17), D-DEP-12 (SRD MDL-16): declaredAt is when the
@@ -375,14 +439,15 @@ func (r *dgdL2Reconciler) reconcileDeclared(ctx context.Context, dgd *nvidiacomv
 	}
 	accepted := l2AcceptedCondition(dgd.Generation, metav1.ConditionTrue, resolution.Reason, message)
 	routable, coverage, requeue := r.membershipConditions(dgd, l2.Declared{Generation: declaration.Generation, At: status.DeclaredAt.Time})
+	dgd.Status.L2 = status.DeepCopy()
 	return dgdL2Result{Accepted: &accepted, Routable: &routable, Coverage: &coverage, Status: status, Events: transitions, RequeueAfter: requeue}, nil
 }
 
 // writeDeclared writes the pool identity, its discovery grant, the platform
-// settings and the declaration, then holds the finalizer. written reports
-// that the declaration ConfigMap was created or changed. dgd and declaration
-// must not be nil.
-func (r *dgdL2Reconciler) writeDeclared(ctx context.Context, dgd *nvidiacomv1beta1.DynamoGraphDeployment, declaration *l2.PoolDeclaration) (written bool, err error) {
+// settings, the declaration and the relay (writeRelay), then holds the
+// finalizer. written reports that the declaration ConfigMap was created or
+// changed. dgd, declaration and relay must not be nil.
+func (r *dgdL2Reconciler) writeDeclared(ctx context.Context, dgd *nvidiacomv1beta1.DynamoGraphDeployment, declaration *l2.PoolDeclaration, relay *l2.RelayInputs) (written bool, err error) {
 	// The pool identity keeps the pull secrets the frontend would otherwise have used.
 	pullSecrets, err := r.frontendPullSecrets(ctx, dgd)
 	if err != nil {
@@ -416,15 +481,18 @@ func (r *dgdL2Reconciler) writeDeclared(ctx context.Context, dgd *nvidiacomv1bet
 		return false, err
 	}
 
-	// The finalizer is the durable marker that the frontend is wired.
-	if controllerutil.ContainsFinalizer(dgd, l2.Finalizer) {
-		return written, nil
+	// The finalizer is the durable marker that the frontend is wired. It goes on
+	// before the relay's objects, the cluster-scoped binding among them, so a DGD
+	// deleted at any point after that write has the finalizer flow delete it.
+	if !controllerutil.ContainsFinalizer(dgd, l2.Finalizer) {
+		controllerutil.AddFinalizer(dgd, l2.Finalizer)
+		if err := r.Update(ctx, dgd); err != nil {
+			return written, fmt.Errorf("add the %s finalizer: %w", l2.Finalizer, err)
+		}
 	}
-	controllerutil.AddFinalizer(dgd, l2.Finalizer)
-	if err := r.Update(ctx, dgd); err != nil {
-		return written, fmt.Errorf("add the %s finalizer: %w", l2.Finalizer, err)
-	}
-	return written, nil
+
+	// D-PRL-09, D-PXY-15: the relay and the feed's protection.
+	return written, r.writeRelay(ctx, dgd, relay, pullSecrets)
 }
 
 // D-DEP-10 (SRD PSA-08): the frontend runs as the pool identity, so the pull
@@ -459,7 +527,7 @@ func (r *dgdL2Reconciler) frontendPullSecrets(ctx context.Context, dgd *nvidiaco
 }
 
 // D-DEP-13 (SRD MDL-17, PRL-02), D-PRL-02 (SRD PRL-02): remove `pool.json`
-// (never the ConfigMap), wait until every running frontend replica was read in
+// (never the ConfigMap), wait until every running relay replica was read in
 // one pass and is a member of nothing, or the bound expires, then release the
 // finalizer so the wiring and, on deletion, the owned objects go.
 //
@@ -520,7 +588,7 @@ func (r *dgdL2Reconciler) reconcileWithdrawal(ctx context.Context, dgd *nvidiaco
 		if resolution != nil {
 			reason, message = resolution.Reason, resolution.Message
 		}
-		message = fmt.Sprintf("%s; withdrawing pool %s from L2 since %s; the finalizer %s is released when every running frontend replica is read as having left the pool, at the latest at %s",
+		message = fmt.Sprintf("%s; withdrawing pool %s from L2 since %s; the finalizer %s is released when every running relay replica is read as having left the pool, at the latest at %s",
 			message, l2.PoolID(dgd, platform), start.UTC().Format(time.RFC3339), l2.Finalizer, deadline.UTC().Format(time.RFC3339))
 		condition := l2AcceptedCondition(dgd.Generation, metav1.ConditionFalse, reason, message)
 		return &condition
@@ -545,7 +613,7 @@ func (r *dgdL2Reconciler) reconcileWithdrawal(ctx context.Context, dgd *nvidiaco
 	}
 	if removed && current.Declared && r.recorder != nil {
 		r.recorder.Eventf(dgd, nil, corev1.EventTypeNormal, eventReasonPoolWithdrawing, "Withdraw",
-			"Removed %s from ConfigMap %q; waiting until every running frontend replica has left pool %s, at the latest until %s",
+			"Removed %s from ConfigMap %q; waiting until every running relay replica has left pool %s, at the latest until %s",
 			l2.DeclarationFileKey, l2.DeclarationConfigMapName(dgd.Name), l2.PoolID(dgd, platform), deadline.UTC().Format(time.RFC3339))
 	}
 
@@ -560,6 +628,12 @@ func (r *dgdL2Reconciler) reconcileWithdrawal(ctx context.Context, dgd *nvidiaco
 			RequeueAfter: min(platform.StatusInterval.Duration, deadline.Sub(now))}, nil
 	}
 
+	// D-DEP-13: the feed's cluster-scoped grant has no owner reference to collect
+	// it, so it goes before the finalizer does, and a failure retries.
+	if err := r.deleteFeedClusterRoleBinding(ctx, dgd); err != nil {
+		routable, coverage, _ := r.membershipConditions(dgd, l2.Declared{})
+		return dgdL2Result{Accepted: withdrawing(), Routable: &routable, Coverage: &coverage, Status: status}, err
+	}
 	controllerutil.RemoveFinalizer(dgd, l2.Finalizer)
 	if err := r.Update(ctx, dgd); err != nil {
 		routable, coverage, _ := r.membershipConditions(dgd, l2.Declared{})
@@ -627,27 +701,34 @@ func (r *dgdL2Reconciler) recordReleaseEvent(dgd *nvidiacomv1beta1.DynamoGraphDe
 			l2.DeclarationFileKey, l2.DeclarationConfigMapName(dgd.Name), bound, removeErr, l2.Finalizer)
 	case !withdrawn:
 		r.recorder.Eventf(dgd, nil, corev1.EventTypeWarning, eventReasonPoolWithdrawalTimedOut, "Withdraw",
-			"After %s a frontend replica was still a member of a Stargate replica, or its membership could not be read; released the finalizer %s, so the pool leaves L2 when its frontends stop and Stargate's lease expires",
+			"After %s a relay replica was still a member of a Stargate replica, or its membership could not be read; released the finalizer %s, so the pool leaves L2 when its frontends stop and Stargate's lease expires",
 			bound, l2.Finalizer)
 	default:
 		r.recorder.Eventf(dgd, nil, corev1.EventTypeNormal, eventReasonPoolWithdrawn, "Withdraw",
-			"No frontend replica is a member of a Stargate replica; released the finalizer %s", l2.Finalizer)
+			"No relay replica is a member of a Stargate replica; released the finalizer %s", l2.Finalizer)
 	}
 }
 
 // D-DEP-13 (SRD MDL-17): no pool component, identity or authorization is left
 // behind when spec.l2 is removed while the DGD stays.
 //
-// deletePoolObjects deletes the L2 objects of dgd that it controls: the
-// discovery RoleBinding, the platform and declaration ConfigMaps and the
-// ServiceAccount. Only retirePool calls it, once nothing uses them. dgd must
-// not be nil.
+// deletePoolObjects deletes the L2 objects of dgd that it controls: the relay
+// Deployment, the feed NetworkPolicy, the relay RoleBinding, Role and
+// ServiceAccount, the discovery RoleBinding, the platform and declaration
+// ConfigMaps and the pool ServiceAccount, then the feed's ClusterRoleBinding
+// (cluster-scoped, so found by its labels). Only retirePool calls it, once
+// nothing uses them. dgd must not be nil.
 func (r *dgdL2Reconciler) deletePoolObjects(ctx context.Context, dgd *nvidiacomv1beta1.DynamoGraphDeployment) error {
 	for _, leftover := range []struct {
 		name   string
 		object client.Object
 		kind   string
 	}{
+		{l2.RelayName(dgd.Name), &appsv1.Deployment{}, "Deployment"},
+		{l2.FeedNetworkPolicyName(dgd.Name), &networkingv1.NetworkPolicy{}, "NetworkPolicy"},
+		{l2.RelayName(dgd.Name), &rbacv1.RoleBinding{}, "RoleBinding"},
+		{l2.RelayName(dgd.Name), &rbacv1.Role{}, "Role"},
+		{l2.RelayName(dgd.Name), &corev1.ServiceAccount{}, "ServiceAccount"},
 		{l2.DiscoveryRoleBindingName(dgd.Name), &rbacv1.RoleBinding{}, "RoleBinding"},
 		{l2.PlatformConfigMapName(dgd.Name), &corev1.ConfigMap{}, "ConfigMap"},
 		{l2.DeclarationConfigMapName(dgd.Name), &corev1.ConfigMap{}, "ConfigMap"},
@@ -658,7 +739,7 @@ func (r *dgdL2Reconciler) deletePoolObjects(ctx context.Context, dgd *nvidiacomv
 			return err
 		}
 	}
-	return nil
+	return r.deleteFeedClusterRoleBinding(ctx, dgd)
 }
 
 // D-DEP-11 (SRD MDL-15): data and labels are written exactly; SyncResource
@@ -894,11 +975,13 @@ func (r *workloadProgramResult) applyL2Status(result dgdL2Result) {
 	}
 }
 
-// l2PoolObjectPredicate admits only the objects the L2 reconciler renders, so
-// owning ConfigMaps and ServiceAccounts wakes a DGD for its L2 objects alone.
+// l2PoolObjectPredicate admits only the objects the L2 reconciler renders (the
+// pool's and the relay's), so owning ConfigMaps, ServiceAccounts, Roles,
+// RoleBindings, Deployments and NetworkPolicies wakes a DGD for its L2 objects alone.
 func l2PoolObjectPredicate() predicate.Predicate {
 	return predicate.NewPredicateFuncs(func(object client.Object) bool {
-		return object.GetLabels()["app.kubernetes.io/component"] == l2.ComponentLabelValue
+		component := object.GetLabels()["app.kubernetes.io/component"]
+		return component == l2.ComponentLabelValue || component == l2.RelayComponentLabelValue
 	})
 }
 
@@ -931,4 +1014,19 @@ func (r *DynamoGraphDeploymentReconciler) mapNamespaceToL2DGDRequests(ctx contex
 		}
 	}
 	return requests
+}
+
+// l2FeedCertificatePredicate admits only the Secrets named `<dgd>-l2-feed-tls`.
+func l2FeedCertificatePredicate() predicate.Predicate {
+	return predicate.NewPredicateFuncs(func(object client.Object) bool {
+		return strings.HasSuffix(object.GetName(), l2.FeedCertificateSecretSuffix)
+	})
+}
+
+// mapFeedCertificateToL2DGDRequest enqueues the DGD a feed certificate
+// Secret `<dgd>-l2-feed-tls` is named for; a name for no DGD enqueues a
+// reconcile that finds none.
+func mapFeedCertificateToL2DGDRequest(_ context.Context, object client.Object) []ctrl.Request {
+	name := strings.TrimSuffix(object.GetName(), l2.FeedCertificateSecretSuffix)
+	return []ctrl.Request{{Namespace: object.GetNamespace(), Name: name}}
 }

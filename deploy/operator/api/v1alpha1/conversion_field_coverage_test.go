@@ -217,6 +217,7 @@ DynamoGraphDeploymentStatus.components.servedModelName
 DynamoGraphDeploymentStatus.components.updatedReplicas
 DynamoGraphDeploymentStatus.conditions
 DynamoGraphDeploymentStatus.l2.declaredAt
+DynamoGraphDeploymentStatus.l2.feedCertificate
 DynamoGraphDeploymentStatus.l2.generation
 DynamoGraphDeploymentStatus.l2.poolId
 DynamoGraphDeploymentStatus.l2.routingKey

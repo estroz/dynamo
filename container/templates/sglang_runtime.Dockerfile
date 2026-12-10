@@ -143,6 +143,11 @@ ${LD_LIBRARY_PATH:-}
 # pip from replacing that stack. Dev/local-dev build from source later in the
 # shared dev stage after the workspace is bind-mounted.
 COPY --chmod=775 --chown=dynamo:0 --from=wheel_builder /opt/dynamo/dist/*.whl /opt/dynamo/wheelhouse/
+{% if target not in ("dev", "local-dev") %}
+# The L2 pool relay binary, run by the Dynamo operator as `<dgd>-l2-relay` (D-PRL-09); a graph whose
+# frontend uses this image can then run the relay from it.
+COPY --chmod=755 --from=wheel_builder /opt/dynamo/dist/bin/dynamo-l2-relay /usr/local/bin/dynamo-l2-relay
+{% endif %}
 
 {% if device == "xpu" %}
 RUN pip install --no-deps \

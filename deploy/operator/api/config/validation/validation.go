@@ -90,6 +90,22 @@ func validateL2(l2 *configv1alpha1.L2Configuration, fldPath *field.Path) field.E
 	// Trust is explicit whenever L2 is available: a CA bundle or the development mode.
 	allErrs = append(allErrs, validateL2TLS(&l2.TLS, l2.Enabled(), l2.Seed != "", fldPath.Child("tls"))...)
 
+	// D-SEC-02 (SRD SEC-L2-02), D-PXY-15: the feed's trust is explicit too.
+	allErrs = append(allErrs, validateL2Feed(&l2.Feed, l2.Enabled(), fldPath.Child("feed"))...)
+
+	// D-SEC-02 (SRD SEC-L2-02): with the production check on, a development-only setting is refused here, not at every Pod.
+	if l2.ProductionConfigCheck {
+		if l2.TLS.Insecure {
+			allErrs = append(allErrs, field.Forbidden(fldPath.Child("tls", "insecure"), "not allowed with productionConfigCheck"))
+		}
+		if l2.Feed.Insecure {
+			allErrs = append(allErrs, field.Forbidden(fldPath.Child("feed", "insecure"), "not allowed with productionConfigCheck"))
+		}
+		if strings.HasPrefix(l2.DiscoverySeed, "http://") {
+			allErrs = append(allErrs, field.Forbidden(fldPath.Child("discoverySeed"), "an http:// seed is not allowed with productionConfigCheck"))
+		}
+	}
+
 	// Capacity and the allow-list are checked by value.
 	if capacity := l2.DefaultInputTPSCapacity; capacity != nil && (math.IsNaN(*capacity) || math.IsInf(*capacity, 0) || *capacity <= 0) {
 		allErrs = append(allErrs, field.Invalid(fldPath.Child("defaultInputTPSCapacity"), *capacity, "must be a positive, finite number of input tokens per second"))
@@ -133,6 +149,28 @@ func validateL2TLS(tls *configv1alpha1.L2TLSConfiguration, enabled, singleSeed b
 	}
 	if tls.ServerName != "" && !singleSeed {
 		allErrs = append(allErrs, field.Forbidden(fldPath.Child("serverName"), "applies to seed only: listed replicas are dialed with the server name the list names"))
+	}
+	return allErrs
+}
+
+// D-PXY-15 (SRD PXY-07), D-SEC-02 (SRD SEC-L2-02): exactly one of a CA bundle
+// and the insecure development mode for the accounting feed when L2 is
+// enabled. feed and fldPath must not be nil.
+func validateL2Feed(feed *configv1alpha1.L2FeedConfiguration, enabled bool, fldPath *field.Path) field.ErrorList {
+	allErrs := field.ErrorList{}
+	if listen := feed.Listen; listen != "" && listen != "4434" && !strings.HasSuffix(listen, ":4434") {
+		allErrs = append(allErrs, field.Invalid(fldPath.Child("listen"), listen, "must be 4434 or a socket address whose port is 4434, such as [::]:4434"))
+	}
+	if feed.CABundle != "" && feed.Insecure {
+		allErrs = append(allErrs, field.Forbidden(fldPath.Child("insecure"), "caBundle and insecure are mutually exclusive"))
+	}
+	if enabled && feed.CABundle == "" && !feed.Insecure {
+		allErrs = append(allErrs, field.Required(fldPath.Child("caBundle"), "L2 needs the CA of the frontends' accounting-feed certificates (new setting; Helm value dynamo-operator.l2.feed.caBundle), or l2.feed.insecure for local development"))
+	}
+	if feed.CABundle != "" {
+		if block, _ := pem.Decode([]byte(feed.CABundle)); block == nil || block.Type != "CERTIFICATE" {
+			allErrs = append(allErrs, field.Invalid(fldPath.Child("caBundle"), "<PEM>", "must be a PEM bundle starting with a CERTIFICATE block"))
+		}
 	}
 	return allErrs
 }

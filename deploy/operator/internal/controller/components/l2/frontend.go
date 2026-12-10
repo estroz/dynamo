@@ -34,6 +34,8 @@ const (
 	EnvTLSServerName    = "DYN_L2_TLS_SERVER_NAME"
 	EnvTLSInsecure      = "DYN_L2_TLS_INSECURE"
 	EnvInputTPSCapacity = "DYN_L2_INPUT_TPS_CAPACITY"
+	// EnvProductionConfigCheck makes the frontend refuse development-only settings.
+	EnvProductionConfigCheck = "DYN_L2_PRODUCTION_CONFIG_CHECK"
 
 	// EnvPrefix is the prefix of every operator-owned L2 variable; admission
 	// refuses owner variables with it on an L2 frontend.
@@ -100,6 +102,14 @@ func PlatformConfigMapName(dgdName string) string {
 type FrontendWiring struct {
 	// DGDName names the operator-owned objects the wiring references.
 	DGDName string
+	// Namespace is the DGD's namespace, which names the relay's identity
+	// (`<namespace>/<dgd>-l2-relay`) in the feed's environment.
+	Namespace string
+	// Feed turns on the accounting feed: its environment, certificate Secret and
+	// port. It follows status.l2.feedCertificate, so a frontend never waits for a
+	// Secret that does not exist: without the feed it starts degraded and the
+	// relay publishes no pool totals.
+	Feed bool
 	// SessionAffinityEnabled turns Dynamo session affinity on, in soft mode.
 	SessionAffinityEnabled bool
 	// SessionAffinityTTLSeconds is the affinity idle TTL.
@@ -120,6 +130,8 @@ func ResolveFrontendWiring(dgd *v1beta1.DynamoGraphDeployment) *FrontendWiring {
 	}
 	wiring := &FrontendWiring{
 		DGDName:                   dgd.Name,
+		Namespace:                 dgd.Namespace,
+		Feed:                      dgd.Status.L2 != nil && dgd.Status.L2.FeedCertificate,
 		SessionAffinityEnabled:    true,
 		SessionAffinityTTLSeconds: DefaultSessionAffinityTTLSeconds,
 	}
@@ -159,10 +171,22 @@ func (w *FrontendWiring) Apply(component *v1beta1.DynamoComponentDeploymentShare
 			}}},
 		}},
 	}
+	// D-PXY-15 (SRD PXY-07): the feed's certificate, a Secret the platform or
+	// cert-manager provides. It is not optional, so it is mounted only while it
+	// exists (status.l2.feedCertificate): a Pod never waits for a missing Secret.
+	if w.Feed {
+		volumes = append(volumes, corev1.Volume{Name: feedCertVolume, Secret: &corev1.SecretVolumeSource{
+			SecretName: FeedCertificateSecretName(w.DGDName),
+			Items:      []corev1.KeyToPath{{Key: feedCertFile, Path: feedCertFile}, {Key: feedKeyFile, Path: feedKeyFile}},
+		}})
+	}
 	mounts := []corev1.VolumeMount{
 		{Name: declarationVolumeName, MountPath: declarationMountPath, ReadOnly: true},
 		{Name: platformVolumeName, MountPath: platformMountPath, ReadOnly: true},
 		{Name: tokenVolumeName, MountPath: tokenMountPath, ReadOnly: true},
+	}
+	if w.Feed {
+		mounts = append(mounts, corev1.VolumeMount{Name: feedCertVolume, MountPath: feedCertMount, ReadOnly: true})
 	}
 
 	// Never replace or relocate an authored volume that collides with the wiring.
@@ -180,8 +204,19 @@ func (w *FrontendWiring) Apply(component *v1beta1.DynamoComponentDeploymentShare
 			}
 		}
 	}
+	for _, existing := range main.Ports {
+		if w.Feed && (existing.Name == feedPortName || (existing.ContainerPort == FeedPort && existing.Protocol != corev1.ProtocolTCP && existing.Protocol != "")) {
+			return fmt.Errorf("component %q: port %q (%d) collides with the L2 accounting feed port %d/UDP", component.ComponentName, existing.Name, existing.ContainerPort, FeedPort)
+		}
+	}
 	pod.Volumes = append(pod.Volumes, volumes...)
 	main.VolumeMounts = append(main.VolumeMounts, mounts...)
+
+	// D-PXY-15 (SRD PXY-07): the feed port, UDP, is not on the Service: the relay
+	// dials the Pods the Service's EndpointSlices list.
+	if w.Feed {
+		main.Ports = append(main.Ports, corev1.ContainerPort{Name: feedPortName, ContainerPort: FeedPort, Protocol: corev1.ProtocolUDP})
+	}
 
 	// D-SEC-05 (SRD PSA-08): the frontend runs as the pool identity.
 	pod.ServiceAccountName = ServiceAccountName(w.DGDName)
@@ -228,6 +263,20 @@ func (w *FrontendWiring) environment() []corev1.EnvVar {
 		platform(EnvTLSServerName),
 		platform(EnvTLSInsecure),
 		platform(EnvInputTPSCapacity),
+		// D-SEC-02 (SRD SEC-L2-02): refuse development-only settings, where the platform says so.
+		platform(EnvProductionConfigCheck),
+	}
+
+	// D-PXY-15 (SRD PXY-07, PRL-07), D-SEC-03 (SRD PSA-02): the accounting feed
+	// the relay dials; only the relay's account may read it. The bind comes from
+	// the platform (IPv4 or IPv6); the feed needs all four settings, or none.
+	if w.Feed {
+		env = append(env,
+			platform(EnvFeedListen),
+			corev1.EnvVar{Name: EnvFeedCertPath, Value: path.Join(feedCertMount, feedCertFile)},
+			corev1.EnvVar{Name: EnvFeedKeyPath, Value: path.Join(feedCertMount, feedKeyFile)},
+			corev1.EnvVar{Name: EnvFeedRelayAccount, Value: RelayAccount(w.Namespace, w.DGDName)},
+		)
 	}
 
 	// D-SG-32 (SRD SEL-05, SEL-06, PXY-14, UC-1): always soft, never hard

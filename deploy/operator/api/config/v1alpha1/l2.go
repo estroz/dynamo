@@ -12,7 +12,8 @@ import metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 // allow-list. One per L2 environment, never per pool (SRD DSC-02).
 
 // L2Configuration holds the platform settings the operator compiles into the
-// frontend of every DynamoGraphDeployment that sets spec.l2. L2 is available
+// frontend and the pool relay of every DynamoGraphDeployment that sets
+// spec.l2. L2 is available
 // to graphs only when DiscoverySeed or Seed is set; otherwise spec.l2 is
 // reported as not accepted.
 type L2Configuration struct {
@@ -29,9 +30,35 @@ type L2Configuration struct {
 	// +optional
 	Seed string `json:"seed,omitempty"`
 
-	// TLS configures how L2 frontends verify Stargate's certificate.
+	// TLS configures how L2 frontends and pool relays verify Stargate's
+	// certificate.
 	// +optional
 	TLS L2TLSConfiguration `json:"tls,omitempty"`
+
+	// Feed configures how each pool relay verifies the certificates of its
+	// frontends' accounting feed (D-PXY-15). The certificates themselves are a
+	// prerequisite per pool: a Secret `<dgd>-l2-feed-tls` with `tls.crt` and
+	// `tls.key` for the frontend Service's DNS name
+	// (`<service>.<namespace>.svc`), issued by this CA.
+	// +optional
+	Feed L2FeedConfiguration `json:"feed,omitempty"`
+
+	// ProductionConfigCheck makes every L2 frontend and relay refuse to start
+	// with a development-only setting (an http seed, Stargate or feed
+	// verification off, no token, a replica ID that is not the Pod UID),
+	// through DYN_L2_PRODUCTION_CONFIG_CHECK and L2_RELAY_PRODUCTION_CONFIG_CHECK.
+	// The operator then refuses a configuration that sets insecure or an http
+	// discovery seed. Default off; the platform chart turns it on.
+	// +optional
+	ProductionConfigCheck bool `json:"productionConfigCheck,omitempty"`
+
+	// RelayImage is the image of the pool relay Deployment, which runs the
+	// command `dynamo-l2-relay`. Unset, the relay uses the main container
+	// image of the graph's frontend, which must then contain the binary: the
+	// frontend and runtime images built from container/templates do
+	// (wheel_builder.Dockerfile builds it), an image from elsewhere may not.
+	// +optional
+	RelayImage string `json:"relayImage,omitempty"`
 
 	// ClusterID names this cluster in the pool ID the operator reports in
 	// status (`<clusterID>/<namespace>/<dgd>-l2`). Stargate takes the cluster
@@ -91,6 +118,39 @@ type L2TLSConfiguration struct {
 	// then presented to an unverified peer.
 	// +optional
 	Insecure bool `json:"insecure,omitempty"`
+}
+
+// L2FeedConfiguration configures how the pool relay verifies the frontends'
+// accounting-feed certificates. Exactly one of CABundle and Insecure must be
+// set when L2 is available.
+type L2FeedConfiguration struct {
+	// CABundle is the PEM bundle of the CA that signs the frontends' feed
+	// certificates. The operator copies it into each pool's platform ConfigMap
+	// and points the relay at it (L2_RELAY_FEED_CA).
+	// +optional
+	CABundle string `json:"caBundle,omitempty"`
+
+	// Insecure skips verification of the frontends' feed certificates
+	// (L2_RELAY_FEED_INSECURE). For local development only; the relay's feed
+	// token is then presented to any peer at a roster address.
+	// +optional
+	Insecure bool `json:"insecure,omitempty"`
+
+	// Listen is the frontends' feed bind (DYN_L2_FEED_LISTEN): a port, or a
+	// socket address such as `[::]:4434` on an IPv6-only cluster, whose port is
+	// FeedPort (4434). Unset binds 4434 on 0.0.0.0.
+	// +optional
+	Listen string `json:"listen,omitempty"`
+
+	// NetworkPolicy renders a NetworkPolicy `<dgd>-l2-feed` that admits UDP 4434
+	// to the frontends only from the relay Pods, as defence in depth. A policy
+	// that selects Pods isolates them for ingress, so enable it only where the
+	// platform already allows the frontends' other ingress (HTTP, metrics): the
+	// operator does not widen access for the owner. The feed's protection is TLS,
+	// the relay's token validated with TokenReview, and the relay-account check;
+	// the policy adds nothing to those. Default off.
+	// +optional
+	NetworkPolicy bool `json:"networkPolicy,omitempty"`
 }
 
 // Enabled reports whether L2 is available to graphs: a discovery seed or a
