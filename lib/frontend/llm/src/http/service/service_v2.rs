@@ -1913,6 +1913,30 @@ mod tests {
     use tempfile::NamedTempFile;
     use tokio_util::sync::CancellationToken;
 
+    // D-PXY-15 (SRD PXY-07, PRL-07): an L2 pool proxy's load goes over its feed only, so the
+    // builder can turn the `frontend_load` event off; it stays on by default.
+    #[tokio::test]
+    async fn the_frontend_load_event_can_be_turned_off() {
+        let runtime = dynamo_runtime::DistributedRuntime::new(
+            dynamo_runtime::Runtime::from_current().unwrap(),
+            dynamo_runtime::distributed::DistributedConfig::process_local(),
+        )
+        .await
+        .unwrap();
+        let published = HttpService::builder()
+            .runtime(Some(runtime.clone()))
+            .build()
+            .unwrap();
+        assert!(published.frontend_load_target.is_some());
+        let off = HttpService::builder()
+            .runtime(Some(runtime.clone()))
+            .publish_frontend_load(false)
+            .build()
+            .unwrap();
+        assert!(off.frontend_load_target.is_none());
+        runtime.shutdown();
+    }
+
     #[test]
     fn bounded_systemone_limit_accepts_operator_increases_and_warns_when_clamped() {
         let _keep = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
