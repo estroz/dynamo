@@ -373,8 +373,11 @@ func (s Snapshot) unknown() int {
 // Withdrawn reports whether the pool, declared at generation, is known to
 // have left L2 after since: the pass started at least a second after since
 // (metav1 times have second resolution), and every running Pod was scraped
-// in this pass and has left (ReplicaMembership.Left). With no running Pod
-// nothing announces the pool.
+// in this pass and has left (ReplicaMembership.Left). With no running relay
+// Pod nothing is left to send a `withdraw`, so the withdrawal counts as done
+// (design note: a pool that was announced keeps its lease while the
+// frontends' serving tunnels live, and leaves Stargate when they close and the
+// lease expires; the bound does not wait for that).
 func (s Snapshot) Withdrawn(since time.Time, generation uint64) bool {
 	if s.At.Before(since.Add(time.Second)) {
 		return false

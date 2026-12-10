@@ -228,6 +228,12 @@ data:
     {{- $l2TLS := $l2.tls | default dict }}
     {{- $l2Feed := $l2.feed | default dict }}
     {{- if or $l2.discoverySeed $l2.seed }}
+    {{- if not (or $l2Feed.caBundle $l2Feed.insecure) }}
+    {{- fail "l2.discoverySeed or l2.seed is set: set l2.feed.caBundle (the CA of the frontends' accounting-feed certificates; new setting) or, for local development, l2.feed.insecure" }}
+    {{- end }}
+    {{- if and $l2.productionConfigCheck (or $l2TLS.insecure $l2Feed.insecure) }}
+    {{- fail "l2.productionConfigCheck is true, which refuses l2.tls.insecure and l2.feed.insecure: set productionConfigCheck to false for local development" }}
+    {{- end }}
     l2:
       {{- with $l2.discoverySeed }}
       discoverySeed: {{ . | quote }}
@@ -248,7 +254,7 @@ data:
         insecure: true
         {{- end }}
       {{- end }}
-      {{- if or $l2Feed.caBundle $l2Feed.insecure }}
+      {{- if or $l2Feed.caBundle $l2Feed.insecure $l2Feed.listen $l2Feed.networkPolicy }}
       feed:
         {{- with $l2Feed.caBundle }}
         caBundle: |
@@ -257,6 +263,15 @@ data:
         {{- if $l2Feed.insecure }}
         insecure: true
         {{- end }}
+        {{- with $l2Feed.listen }}
+        listen: {{ . | quote }}
+        {{- end }}
+        {{- if $l2Feed.networkPolicy }}
+        networkPolicy: true
+        {{- end }}
+      {{- end }}
+      {{- if $l2.productionConfigCheck }}
+      productionConfigCheck: true
       {{- end }}
       {{- with $l2.relayImage }}
       relayImage: {{ . | quote }}

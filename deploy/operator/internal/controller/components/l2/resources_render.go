@@ -123,7 +123,16 @@ func RenderPlatformConfigMap(dgd *v1beta1.DynamoGraphDeployment, platform *confi
 	if platform.TLS.Insecure {
 		data[EnvRelayStargateInsec] = valueTrue
 	}
-	// D-PXY-15 (SRD PXY-07): how the relay verifies the frontends' feed certificates.
+	// D-SEC-02 (SRD SEC-L2-02): the production check, for the frontend and the relay.
+	if platform.ProductionConfigCheck {
+		data[EnvProductionConfigCheck] = valueTrue
+		data[EnvRelayProductionCheck] = valueTrue
+	}
+	// D-PXY-15 (SRD PXY-07): the frontends' feed bind, and how the relay verifies their certificates.
+	data[EnvFeedListen] = "4434"
+	if platform.Feed.Listen != "" {
+		data[EnvFeedListen] = platform.Feed.Listen
+	}
 	if platform.Feed.CABundle != "" {
 		data[FeedCAFileKey] = platform.Feed.CABundle
 		data[EnvRelayFeedCA] = relayPlatformMount + "/" + FeedCAFileKey

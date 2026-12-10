@@ -21,13 +21,15 @@ tests:
     set:
       l2.seed: stargate.l2.svc:4433
       l2.tls.insecure: true
+      l2.feed.insecure: true
+      l2.productionConfigCheck: false
       l2.clusterID: k3d-a
       l2.defaultInputTPSCapacity: 5000
       l2.allowedFeatures: [kv_aware_selection, token_input]
     asserts:
       - matchRegex:
           path: data["config.yaml"]
-          pattern: '(?m)^l2:\n  seed: "stargate.l2.svc:4433"\n  tls:\n    insecure: true\n  clusterID: "k3d-a"\n  defaultInputTPSCapacity: 5000\n  allowedFeatures:\n    - kv_aware_selection\n    - token_input\n  withdrawalTimeout: "2m"\n  statusInterval: "15s"$'
+          pattern: '(?m)^l2:\n  seed: "stargate.l2.svc:4433"\n  tls:\n    insecure: true\n  feed:\n    insecure: true\n  clusterID: "k3d-a"\n  defaultInputTPSCapacity: 5000\n  allowedFeatures:\n    - kv_aware_selection\n    - token_input\n  withdrawalTimeout: "2m"\n  statusInterval: "15s"$'
 
   - it: renders the discovery seed with the CA bundle as a block
     template: templates/operator-config.yaml
@@ -37,6 +39,8 @@ tests:
         -----BEGIN CERTIFICATE-----
         MIIB
         -----END CERTIFICATE-----
+      l2.feed.insecure: true
+      l2.productionConfigCheck: false
       l2.withdrawalTimeout: 30s
     asserts:
       - matchRegex:
@@ -51,6 +55,9 @@ tests:
     set:
       l2.seed: stargate.l2.svc:4433
       l2.tls.insecure: true
+      l2.productionConfigCheck: false
+      l2.feed.listen: "[::]:4434"
+      l2.feed.networkPolicy: true
       l2.feed.caBundle: |
         -----BEGIN CERTIFICATE-----
         MIIC
@@ -59,7 +66,44 @@ tests:
     asserts:
       - matchRegex:
           path: data["config.yaml"]
-          pattern: '(?m)^  feed:\n    caBundle: \|\n      -----BEGIN CERTIFICATE-----\n      MIIC\n      -----END CERTIFICATE-----\n\s*\n  relayImage: "registry.example/dynamo:1.8.0"$'
+          pattern: '(?m)^  feed:\n    caBundle: \|\n      -----BEGIN CERTIFICATE-----\n      MIIC\n      -----END CERTIFICATE-----\n\s*\n    listen: "\[::\]:4434"\n    networkPolicy: true\n  relayImage: "registry.example/dynamo:1.8.0"$'
+
+  - it: renders the production check, on by default (D-SEC-02)
+    template: templates/operator-config.yaml
+    set:
+      l2.discoverySeed: https://stargate.l2.example:443
+      l2.tls.caBundle: |
+        -----BEGIN CERTIFICATE-----
+        MIIB
+        -----END CERTIFICATE-----
+      l2.feed.caBundle: |
+        -----BEGIN CERTIFICATE-----
+        MIIC
+        -----END CERTIFICATE-----
+    asserts:
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: '(?m)^  productionConfigCheck: true$'
+
+  - it: refuses a seed without feed trust at template time
+    template: templates/operator-config.yaml
+    set:
+      l2.seed: stargate.l2.svc:4433
+      l2.tls.insecure: true
+      l2.productionConfigCheck: false
+    asserts:
+      - failedTemplate:
+          errorPattern: 'set l2.feed.caBundle'
+
+  - it: refuses development trust with the production check on
+    template: templates/operator-config.yaml
+    set:
+      l2.seed: stargate.l2.svc:4433
+      l2.tls.insecure: true
+      l2.feed.insecure: true
+    asserts:
+      - failedTemplate:
+          errorPattern: 'productionConfigCheck is true'
 
   - it: renders the insecure development feed
     template: templates/operator-config.yaml
@@ -67,6 +111,7 @@ tests:
       l2.seed: stargate.l2.svc:4433
       l2.tls.insecure: true
       l2.feed.insecure: true
+      l2.productionConfigCheck: false
     asserts:
       - matchRegex:
           path: data["config.yaml"]
@@ -84,6 +129,8 @@ tests:
     set:
       namespaceRestriction.enabled: true
       l2.seed: stargate.l2.svc:4433
+      l2.feed.insecure: true
+      l2.productionConfigCheck: false
     documentSelector:
       path: metadata.name
       value: dynamo-dynamo-operator-dynamo-system-namespace-reader

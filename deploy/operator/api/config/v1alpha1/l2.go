@@ -43,9 +43,20 @@ type L2Configuration struct {
 	// +optional
 	Feed L2FeedConfiguration `json:"feed,omitempty"`
 
+	// ProductionConfigCheck makes every L2 frontend and relay refuse to start
+	// with a development-only setting (an http seed, Stargate or feed
+	// verification off, no token, a replica ID that is not the Pod UID),
+	// through DYN_L2_PRODUCTION_CONFIG_CHECK and L2_RELAY_PRODUCTION_CONFIG_CHECK.
+	// The operator then refuses a configuration that sets insecure or an http
+	// discovery seed. Default off; the platform chart turns it on.
+	// +optional
+	ProductionConfigCheck bool `json:"productionConfigCheck,omitempty"`
+
 	// RelayImage is the image of the pool relay Deployment, which runs the
 	// command `dynamo-l2-relay`. Unset, the relay uses the main container
-	// image of the graph's frontend, which must then contain the binary.
+	// image of the graph's frontend, which must then contain the binary: the
+	// frontend and runtime images built from container/templates do
+	// (wheel_builder.Dockerfile builds it), an image from elsewhere may not.
 	// +optional
 	RelayImage string `json:"relayImage,omitempty"`
 
@@ -124,6 +135,22 @@ type L2FeedConfiguration struct {
 	// token is then presented to any peer at a roster address.
 	// +optional
 	Insecure bool `json:"insecure,omitempty"`
+
+	// Listen is the frontends' feed bind (DYN_L2_FEED_LISTEN): a port, or a
+	// socket address such as `[::]:4434` on an IPv6-only cluster, whose port is
+	// FeedPort (4434). Unset binds 4434 on 0.0.0.0.
+	// +optional
+	Listen string `json:"listen,omitempty"`
+
+	// NetworkPolicy renders a NetworkPolicy `<dgd>-l2-feed` that admits UDP 4434
+	// to the frontends only from the relay Pods, as defence in depth. A policy
+	// that selects Pods isolates them for ingress, so enable it only where the
+	// platform already allows the frontends' other ingress (HTTP, metrics): the
+	// operator does not widen access for the owner. The feed's protection is TLS,
+	// the relay's token validated with TokenReview, and the relay-account check;
+	// the policy adds nothing to those. Default off.
+	// +optional
+	NetworkPolicy bool `json:"networkPolicy,omitempty"`
 }
 
 // Enabled reports whether L2 is available to graphs: a discovery seed or a

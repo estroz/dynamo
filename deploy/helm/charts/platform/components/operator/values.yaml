@@ -78,6 +78,12 @@ l2:
     caBundle: ""
     # -- DEVELOPMENT ONLY: skip verification of the frontends' feed certificates. Mutually exclusive with caBundle.
     insecure: false
+    # -- Bind of the frontends' feed (DYN_L2_FEED_LISTEN): `4434`, or `[::]:4434` on an IPv6-only cluster. Empty binds 4434 on 0.0.0.0.
+    listen: ""
+    # -- Render a NetworkPolicy `<dgd>-l2-feed` that admits UDP 4434 to the frontends only from the relay Pods (defence in depth; the feed is protected by TLS and the relay token's TokenReview). A policy isolates the Pods it selects for ingress: enable it only where the platform already allows the frontends' other ingress.
+    networkPolicy: false
+  # -- Make L2 frontends and relays refuse to start with a development-only setting (an http seed, verification off, no token, a replica ID that is not the Pod UID). Requires l2.tls.insecure and l2.feed.insecure to be false. Set it to false only for local development.
+  productionConfigCheck: true
   # -- Image of the pool relay Deployment, which runs `dynamo-l2-relay`. Empty uses each graph's frontend image, which must contain the binary.
   relayImage: ""
   # -- Cluster ID shown in the pool ID the operator reports in DGD status; should match this cluster's L2 issuer registry entry.

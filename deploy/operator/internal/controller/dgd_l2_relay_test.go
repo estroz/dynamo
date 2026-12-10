@@ -192,6 +192,13 @@ func TestL2FeedCertificatePrerequisite(t *testing.T) {
 				require.NotContains(t, result.Accepted.Message, "feed-tls")
 			}
 
+			t.Log("The frontend is rendered with its feed only while the Secret exists: a wired pool without it runs degraded, never stuck")
+			if test.wantAccepted == metav1.ConditionTrue {
+				require.NotNil(t, dgd.Status.L2)
+				require.Equal(t, test.secret, dgd.Status.L2.FeedCertificate)
+				require.Equal(t, test.secret, l2.ResolveFrontendWiring(dgd).Feed)
+			}
+
 			t.Log("A refused pool writes no relay and no finalizer; a declared one writes the relay")
 			relay := &appsv1.Deployment{}
 			err = kube.Get(t.Context(), client.ObjectKey{Namespace: "ns", Name: "graph-l2-relay"}, relay)
@@ -210,11 +217,13 @@ func TestL2FeedCertificatePrerequisite(t *testing.T) {
 func TestL2WritesTheRelayObjects(t *testing.T) {
 	namespace := &corev1.Namespace{Name: "ns", Labels: map[string]string{l2.RoutingKeyLabel: "k"}}
 	for _, test := range []struct {
-		name        string
-		restricted  bool
-		wantBinding bool
+		name          string
+		restricted    bool
+		networkPolicy bool
+		wantBinding   bool
 	}{
-		{name: "cluster-wide", wantBinding: true},
+		{name: "cluster-wide, no NetworkPolicy by default", wantBinding: true},
+		{name: "cluster-wide, NetworkPolicy asked for", networkPolicy: true, wantBinding: true},
 		{name: "namespace-restricted", restricted: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -224,25 +233,36 @@ func TestL2WritesTheRelayObjects(t *testing.T) {
 				if test.restricted {
 					c.Namespace.Restricted = "ns"
 				}
+				c.L2.Feed.NetworkPolicy = test.networkPolicy
 			})
 			reconciler, kube := relayTestReconciler(t, config, dgd, namespace.DeepCopy(), &corev1.Secret{Name: "graph-l2-feed-tls", Namespace: "ns"})
 			_, err := reconciler.Reconcile(t.Context(), dgd)
 			require.NoError(t, err)
 
 			t.Log("Every namespaced relay object exists, is controlled by the DGD and carries the managed-by label")
+			t.Log("The finalizer is held before the relay objects, and status records the feed certificate for the frontend's rendering")
+			require.Contains(t, dgd.Finalizers, l2.Finalizer)
+			require.NotNil(t, dgd.Status.L2)
+			require.True(t, dgd.Status.L2.FeedCertificate)
+			require.True(t, l2.ResolveFrontendWiring(dgd).Feed)
 			for _, object := range []client.Object{&corev1.ServiceAccount{}, &rbacv1.Role{}, &rbacv1.RoleBinding{}, &appsv1.Deployment{}} {
 				require.NoError(t, kube.Get(t.Context(), client.ObjectKey{Namespace: "ns", Name: "graph-l2-relay"}, object), "%T", object)
 				require.True(t, metav1.IsControlledBy(object, dgd), "%T", object)
 				require.Equal(t, "dynamo-operator", object.GetLabels()["app.kubernetes.io/managed-by"], "%T", object)
 			}
 			policy := &networkingv1.NetworkPolicy{}
-			require.NoError(t, kube.Get(t.Context(), client.ObjectKey{Namespace: "ns", Name: "graph-l2-feed"}, policy))
-			require.True(t, metav1.IsControlledBy(policy, dgd))
-			require.Equal(t, "Frontend.v1", policy.Spec.PodSelector.MatchLabels["nvidia.com/dynamo-component"])
+			err = kube.Get(t.Context(), client.ObjectKey{Namespace: "ns", Name: "graph-l2-feed"}, policy)
+			if test.networkPolicy {
+				require.NoError(t, err)
+				require.True(t, metav1.IsControlledBy(policy, dgd))
+				require.Equal(t, "Frontend.v1", policy.Spec.PodSelector.MatchLabels["nvidia.com/dynamo-component"])
+			} else {
+				require.True(t, apierrors.IsNotFound(err), "the feed NetworkPolicy is the platform's opt-in")
+			}
 
 			t.Log("The feed's ClusterRoleBinding exists only where the operator may write cluster objects")
 			binding := &rbacv1.ClusterRoleBinding{}
-			err = kube.Get(t.Context(), client.ObjectKey{Name: "dynamo-l2-feed-ns-graph"}, binding)
+			err = kube.Get(t.Context(), client.ObjectKey{Name: l2.FeedClusterRoleBindingName("ns", "graph")}, binding)
 			if !test.wantBinding {
 				require.True(t, apierrors.IsNotFound(err))
 				return
@@ -345,8 +365,24 @@ func TestL2RetirePoolRemovesTheRelayAfterItsPods(t *testing.T) {
 		{&corev1.ServiceAccount{}, client.ObjectKey{Namespace: "ns", Name: "graph-l2"}},
 		{&corev1.ConfigMap{}, client.ObjectKey{Namespace: "ns", Name: "graph-l2"}},
 		{&corev1.ConfigMap{}, client.ObjectKey{Namespace: "ns", Name: "graph-l2-platform"}},
-		{&rbacv1.ClusterRoleBinding{}, client.ObjectKey{Name: "dynamo-l2-feed-ns-graph"}},
+		{&rbacv1.ClusterRoleBinding{}, client.ObjectKey{Name: l2.FeedClusterRoleBindingName("ns", "graph")}},
 	} {
 		require.True(t, apierrors.IsNotFound(kube.Get(t.Context(), gone.key, gone.object)), "%T %s", gone.object, gone.key.Name)
 	}
+}
+
+// D-DEP-13 (SRD MDL-17): the feed's cluster-scoped binding is deleted for a
+// deleting DGD that is not wired, so it never outlives its DGD.
+func TestL2RetirePoolDeletesTheFeedBindingOfADeletingDGD(t *testing.T) {
+	t.Log("A deleting DGD with the feed's binding")
+	dgd := relayTestGraph(false, func(dgd *v1beta1.DynamoGraphDeployment) {
+		dgd.DeletionTimestamp, dgd.Finalizers = new(metav1.Now()), []string{"example.com/hold"}
+	})
+	reconciler, kube := relayTestReconciler(t, relayTestConfig(nil), dgd, l2.RenderFeedClusterRoleBinding(dgd))
+
+	t.Log("Retiring deletes the binding and reports nothing pending")
+	pending, err := reconciler.retirePool(t.Context(), dgd)
+	require.NoError(t, err)
+	require.False(t, pending)
+	require.True(t, apierrors.IsNotFound(kube.Get(t.Context(), client.ObjectKey{Name: l2.FeedClusterRoleBindingName("ns", "graph")}, &rbacv1.ClusterRoleBinding{})))
 }

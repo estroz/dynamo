@@ -21291,6 +21291,15 @@ spec:
                         grace counts from it.
                       format: date-time
                       type: string
+                    feedCertificate:
+                      description: |-
+                        feedCertificate is true while the Secret `<dgd>-l2-feed-tls` (the frontend's
+                        accounting-feed certificate, a prerequisite the platform provides) existed
+                        at the operator's last read. The frontend is rendered with its feed
+                        settings only while it is true, so a Pod never waits for a Secret that is
+                        missing: without it the frontend starts without a feed (degraded; the
+                        relay then publishes no pool totals) and rolls again once the Secret exists.
+                      type: boolean
                     generation:
                       description: |-
                         generation is the withdrawal-fence generation of the pool's current or
@@ -40202,6 +40211,15 @@ spec:
                         grace counts from it.
                       format: date-time
                       type: string
+                    feedCertificate:
+                      description: |-
+                        feedCertificate is true while the Secret `<dgd>-l2-feed-tls` (the frontend's
+                        accounting-feed certificate, a prerequisite the platform provides) existed
+                        at the operator's last read. The frontend is rendered with its feed
+                        settings only while it is true, so a Pod never waits for a Secret that is
+                        missing: without it the frontend starts without a feed (degraded; the
+                        relay then publishes no pool totals) and rolls again once the Secret exists.
+                      type: boolean
                     generation:
                       description: |-
                         generation is the withdrawal-fence generation of the pool's current or

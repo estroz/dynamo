@@ -203,7 +203,7 @@ func feedCertificateMissing(dgd *nvidiacomv1beta1.DynamoGraphDeployment) string 
 // carries an owner reference to the DGD, except the cluster-scoped binding.
 //
 // writeRelay writes the relay's ServiceAccount, Role, RoleBinding and
-// Deployment, the feed's NetworkPolicy and, in cluster-wide mode, the feed's
+// Deployment, the feed's NetworkPolicy (when the platform asks for it) and, in cluster-wide mode, the feed's
 // ClusterRoleBinding (namespace-restricted operators cannot write cluster
 // objects: the platform then binds the pool ServiceAccount to
 // `system:auth-delegator`). pullSecrets are the pool identity's. dgd and
@@ -230,10 +230,16 @@ func (r *dgdL2Reconciler) writeRelay(ctx context.Context, dgd *nvidiacomv1beta1.
 	}); err != nil {
 		return fmt.Errorf("sync the L2 relay Deployment: %w", err)
 	}
-	if _, _, err := commoncontroller.SyncResource(ctx, r, dgd, func(context.Context) (*networkingv1.NetworkPolicy, bool, error) {
-		return l2.RenderFeedNetworkPolicy(dgd, frontendComponent(dgd).ComponentName), false, nil
-	}); err != nil {
-		return fmt.Errorf("sync the L2 feed NetworkPolicy: %w", err)
+	// The feed's NetworkPolicy is the platform's choice: written when it asks
+	// (l2.feed.networkPolicy), deleted when it does not.
+	if r.config.L2.Feed.NetworkPolicy {
+		if _, _, err := commoncontroller.SyncResource(ctx, r, dgd, func(context.Context) (*networkingv1.NetworkPolicy, bool, error) {
+			return l2.RenderFeedNetworkPolicy(dgd, frontendComponent(dgd).ComponentName), false, nil
+		}); err != nil {
+			return fmt.Errorf("sync the L2 feed NetworkPolicy: %w", err)
+		}
+	} else if err := r.deleteIfControlledBy(ctx, dgd, types.NamespacedName{Namespace: dgd.Namespace, Name: l2.FeedNetworkPolicyName(dgd.Name)}, &networkingv1.NetworkPolicy{}, "NetworkPolicy"); err != nil {
+		return err
 	}
 	if r.config.Namespace.Restricted != "" {
 		return nil

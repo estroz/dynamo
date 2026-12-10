@@ -4,6 +4,8 @@
 package l2
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"maps"
 	"path"
@@ -93,28 +95,29 @@ const (
 // ConfigMap, keyed by these names, so the relay's Pod template depends on the
 // DGD alone, as the frontend's does.
 const (
-	EnvRelayDeclaration    = "L2_RELAY_DECLARATION"
-	EnvRelaySeed           = "L2_RELAY_SEED"
-	EnvRelayStargate       = "L2_RELAY_STARGATE"
-	EnvRelayStargateName   = "L2_RELAY_STARGATE_SERVER_NAME"
-	EnvRelayStargateCA     = "L2_RELAY_STARGATE_CA"
-	EnvRelayStargateInsec  = "L2_RELAY_STARGATE_INSECURE"
-	EnvRelayStargateToken  = "L2_RELAY_STARGATE_TOKEN"
-	EnvRelayFeedToken      = "L2_RELAY_FEED_TOKEN"
-	EnvRelayFeedCA         = "L2_RELAY_FEED_CA"
-	EnvRelayFeedInsecure   = "L2_RELAY_FEED_INSECURE"
-	EnvRelayProxyService   = "L2_RELAY_PROXY_SERVICE"
-	EnvRelayFeedPort       = "L2_RELAY_FEED_PORT"
-	EnvRelayDynamoNamesp   = "L2_RELAY_DYNAMO_NAMESPACES"
-	EnvDynamoNamespace     = "DYN_NAMESPACE"
-	EnvDiscoveryBackend    = "DYN_DISCOVERY_BACKEND"
-	EnvKubeDiscoveryMode   = "DYN_KUBE_DISCOVERY_MODE"
-	envPodName             = "POD_NAME"
-	envPodNamespace        = "POD_NAMESPACE"
-	envPodUID              = "POD_UID"
-	relayEnvOwnedPrefix    = "L2_RELAY_"
-	relayDiscoveryBackend  = "kubernetes"
-	relayKubeDiscoveryMode = "pod"
+	EnvRelayDeclaration     = "L2_RELAY_DECLARATION"
+	EnvRelaySeed            = "L2_RELAY_SEED"
+	EnvRelayStargate        = "L2_RELAY_STARGATE"
+	EnvRelayStargateName    = "L2_RELAY_STARGATE_SERVER_NAME"
+	EnvRelayStargateCA      = "L2_RELAY_STARGATE_CA"
+	EnvRelayStargateInsec   = "L2_RELAY_STARGATE_INSECURE"
+	EnvRelayStargateToken   = "L2_RELAY_STARGATE_TOKEN"
+	EnvRelayFeedToken       = "L2_RELAY_FEED_TOKEN"
+	EnvRelayFeedCA          = "L2_RELAY_FEED_CA"
+	EnvRelayFeedInsecure    = "L2_RELAY_FEED_INSECURE"
+	EnvRelayProductionCheck = "L2_RELAY_PRODUCTION_CONFIG_CHECK"
+	EnvRelayProxyService    = "L2_RELAY_PROXY_SERVICE"
+	EnvRelayFeedPort        = "L2_RELAY_FEED_PORT"
+	EnvRelayDynamoNamesp    = "L2_RELAY_DYNAMO_NAMESPACES"
+	EnvDynamoNamespace      = "DYN_NAMESPACE"
+	EnvDiscoveryBackend     = "DYN_DISCOVERY_BACKEND"
+	EnvKubeDiscoveryMode    = "DYN_KUBE_DISCOVERY_MODE"
+	envPodName              = "POD_NAME"
+	envPodNamespace         = "POD_NAMESPACE"
+	envPodUID               = "POD_UID"
+	relayEnvOwnedPrefix     = "L2_RELAY_"
+	relayDiscoveryBackend   = "kubernetes"
+	relayKubeDiscoveryMode  = "pod"
 )
 
 // Frontend feed environment (lib/frontend/llm/src/l2/config.rs).
@@ -150,11 +153,13 @@ func FeedNetworkPolicyName(dgdName string) string {
 }
 
 // FeedClusterRoleBindingName is the ClusterRoleBinding that grants the pool
-// ServiceAccount TokenReview: `dynamo-l2-feed-<namespace>-<dgd>`. It is
-// cluster-scoped, so it carries no owner reference; the L2 finalizer flow
+// ServiceAccount TokenReview: `dynamo-l2-feed-<hash>`, the hash being of
+// `<namespace>/<dgd>` (a join of the two names is ambiguous across
+// namespaces). It is cluster-scoped, so it carries no owner reference; the L2 finalizer flow
 // deletes it (D-DEP-13).
 func FeedClusterRoleBindingName(namespace, dgdName string) string {
-	return "dynamo-l2-feed-" + namespace + "-" + dgdName
+	sum := sha256.Sum256([]byte(namespace + "/" + dgdName))
+	return "dynamo-l2-feed-" + hex.EncodeToString(sum[:8])
 }
 
 // RelayAccount is the relay's identity as the frontend's feed checks it:
@@ -278,6 +283,7 @@ func relayEnvironment(dgd *v1beta1.DynamoGraphDeployment, in *RelayInputs) []cor
 		platformRef(dgd.Name, EnvRelayStargateInsec),
 		platformRef(dgd.Name, EnvRelayFeedCA),
 		platformRef(dgd.Name, EnvRelayFeedInsecure),
+		platformRef(dgd.Name, EnvRelayProductionCheck),
 		{Name: EnvRelayStargateToken, Value: path.Join(relayTokenMount, relayStargateTokenFile)},
 		{Name: EnvRelayFeedToken, Value: path.Join(relayTokenMount, relayFeedTokenFile)},
 		{Name: EnvRelayProxyService, Value: in.ProxyService},
@@ -437,16 +443,19 @@ func RenderFeedClusterRoleBinding(dgd *v1beta1.DynamoGraphDeployment) *rbacv1.Cl
 	}
 }
 
-// D-PXY-15 (SRD PXY-07, PRL-07), D-SEC-03 (SRD PSA-02): UDP 4434 reaches the
-// frontends only from the relay Pods.
+// D-PXY-15 (SRD PXY-07, PRL-07), D-SEC-03 (SRD PSA-02): defence in depth for
+// the feed, which is protected first by TLS, the relay's token validated with
+// TokenReview and the relay-account check.
 //
 // RenderFeedNetworkPolicy renders the NetworkPolicy `<dgd>-l2-feed` on the
-// frontend Pods of frontendComponent. A policy that selects a Pod isolates it
-// for ingress, so the policy also admits everything else it carried before:
-// every TCP port, and UDP ports other than FeedPort, from any source. dgd must
-// not be nil.
+// frontend Pods of frontendComponent: UDP 4434 from the relay Pods only. A
+// policy that selects Pods isolates them for ingress, and an allow-only API
+// cannot say "deny just this port", so the operator renders the policy only
+// when the platform asks for it (l2.feed.networkPolicy) and never adds an allow
+// for the frontends' other ingress: the platform must already allow it (HTTP,
+// metrics), as in any namespace it isolates. dgd must not be nil.
 func RenderFeedNetworkPolicy(dgd *v1beta1.DynamoGraphDeployment, frontendComponent string) *networkingv1.NetworkPolicy {
-	udp, tcp := corev1.ProtocolUDP, corev1.ProtocolTCP
+	udp := corev1.ProtocolUDP
 	return &networkingv1.NetworkPolicy{
 		ObjectMeta: relayMeta(dgd, FeedNetworkPolicyName(dgd.Name)),
 		Spec: networkingv1.NetworkPolicySpec{
@@ -455,19 +464,10 @@ func RenderFeedNetworkPolicy(dgd *v1beta1.DynamoGraphDeployment, frontendCompone
 				commonconsts.KubeLabelDynamoComponent:           frontendComponent,
 			}},
 			PolicyTypes: []networkingv1.PolicyType{networkingv1.PolicyTypeIngress},
-			Ingress: []networkingv1.NetworkPolicyIngressRule{
-				{
-					From:  []networkingv1.NetworkPolicyPeer{{PodSelector: &metav1.LabelSelector{MatchLabels: RelayPodSelector(dgd.Name)}}},
-					Ports: []networkingv1.NetworkPolicyPort{{Protocol: &udp, Port: new(intstr.FromInt32(FeedPort))}},
-				},
-				{
-					Ports: []networkingv1.NetworkPolicyPort{
-						{Protocol: &tcp},
-						{Protocol: &udp, Port: new(intstr.FromInt32(1)), EndPort: new(int32(FeedPort - 1))},
-						{Protocol: &udp, Port: new(intstr.FromInt32(FeedPort + 1)), EndPort: new(int32(65535))},
-					},
-				},
-			},
+			Ingress: []networkingv1.NetworkPolicyIngressRule{{
+				From:  []networkingv1.NetworkPolicyPeer{{PodSelector: &metav1.LabelSelector{MatchLabels: RelayPodSelector(dgd.Name)}}},
+				Ports: []networkingv1.NetworkPolicyPort{{Protocol: &udp, Port: new(intstr.FromInt32(FeedPort))}},
+			}},
 		},
 	}
 }

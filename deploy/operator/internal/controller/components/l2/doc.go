@@ -30,7 +30,13 @@
 //     `<dgd>-l2-feed-tls` (a prerequisite the platform or cert-manager
 //     provides; the operator renders no Certificate, as it has no
 //     cert-manager dependency, and refuses a pool that is not wired yet
-//     while the Secret is missing, FeedCertificateMissing). The pool's separate
+//     while the Secret is missing, FeedCertificateMissing). The feed settings
+//     are rendered only while the Secret exists (status.l2.feedCertificate,
+//     read from the Secret at each reconcile): a wired pool whose Secret goes
+//     missing keeps serving, its frontends are rendered without a feed
+//     (degraded: the relay publishes no pool totals) so no Pod waits in
+//     ContainerCreating, and they roll again once it exists; the L2Accepted
+//     message names the Secret. The pool's separate
 //     relay (relay_render.go, dgd_l2_relay.go) is the Deployment
 //     `<dgd>-l2-relay` (2 replicas, RollingUpdate maxUnavailable 0 maxSurge 1,
 //     command `dynamo-l2-relay`, probes on 8080), its ServiceAccount
@@ -39,8 +45,9 @@
 //     (endpointslices get/list/watch; dynamoworkermetadatas
 //     get/list/watch/create/patch/delete), projected tokens for audiences
 //     `stargate` and `l2-feed`, the declaration ConfigMap and the CA bundles,
-//     a NetworkPolicy admitting UDP 4434 to the frontends only from the relay
-//     Pods, and a ClusterRoleBinding of `<dgd>-l2` to `system:auth-delegator`
+//     (optionally, l2.feed.networkPolicy, default off) a NetworkPolicy
+//     admitting UDP 4434 to the frontends only from the relay Pods, and a
+//     ClusterRoleBinding of `<dgd>-l2` to `system:auth-delegator`
 //     (TokenReview). `L2_RELAY_DYNAMO_NAMESPACES` is computed by Pool Relay's
 //     `sourceNamespaces`; a graph with `globalDynamoNamespace`, with discovery
 //     other than Kubernetes pod mode, or with no worker is refused
@@ -165,24 +172,51 @@
 // discovery Role to it; its other grants (RBAC bindings, workload-identity
 // annotations) do not apply to an L2 frontend.
 //
-// Design note (D-DEP-10): the feed's ClusterRoleBinding is cluster-scoped, so
+// Design note (D-DEP-10): the feed's ClusterRoleBinding `dynamo-l2-feed-<hash of
+// namespace/dgd>` is cluster-scoped, so
 // it carries no owner reference (a namespaced owner cannot own it): it holds
 // the DGD's name and namespace as labels and its UID as an annotation, the
 // operator replaces one an earlier DGD of the same name left and refuses one it
 // did not write, and the finalizer flow deletes it before releasing the
-// finalizer (D-DEP-13). A namespace-restricted operator cannot write cluster
-// objects, so it renders none and the platform binds `<dgd>-l2` to
-// `system:auth-delegator`. A DGD deleted before it ever held the finalizer
-// can leave the binding behind (a crash between its write and the finalizer);
-// it is inert without the ServiceAccount.
+// finalizer (D-DEP-13). The finalizer is written before the binding, so a DGD
+// deleted at any point has the finalizer flow delete it. A namespace-restricted
+// operator cannot write cluster objects, so it renders none and the platform
+// binds `<dgd>-l2` to `system:auth-delegator`; nothing then surfaces a missing
+// binding except a feed that fails TokenReview and pool totals that stay
+// absent.
 //
-// Design note (D-PXY-15): a NetworkPolicy that selects the frontend Pods
-// isolates them for ingress, so `<dgd>-l2-feed` admits UDP 4434 from the relay
-// Pods and, separately, every TCP port and the other UDP ports from any
-// source: the frontend stays reachable as it was, and only the feed port is
-// limited. Egress policies (relay to frontends on 4434 and to Stargate) are
-// the platform's. Adding the feed to the frontend's Pod template rolls the
-// frontends of a pool declared before this operator version once.
+// Design note (D-PXY-15): the feed is protected by TLS (the frontend serves the
+// certificate of `<dgd>-l2-feed-tls`, the relay verifies it against
+// l2.feed.caBundle), the relay's projected token (audience `l2-feed`) validated
+// with the TokenReview API, and the check that its account is the configured
+// relay account. The NetworkPolicy `<dgd>-l2-feed` is defence in depth and the
+// platform's choice (l2.feed.networkPolicy, default off): a policy that selects
+// the frontend Pods isolates them for ingress, and an allow-only API cannot say
+// "deny just UDP 4434", so the operator never adds an allow for the frontends'
+// other ingress; where it is enabled, the platform must already allow HTTP and
+// metrics to the frontends. Egress policies (relay to frontends on 4434 and to
+// Stargate) are the platform's too. Adding the feed to the frontend's Pod
+// template rolls the frontends of a pool declared before this operator version
+// once, when its feed certificate Secret exists.
+//
+// Design note (D-SEC-02): l2.productionConfigCheck (the chart turns it on)
+// renders DYN_L2_PRODUCTION_CONFIG_CHECK on the frontends and
+// L2_RELAY_PRODUCTION_CONFIG_CHECK on the relay, through the platform ConfigMap,
+// so they refuse development-only settings; the operator itself refuses an
+// insecure trust or an http seed in that configuration. Owners cannot set
+// either variable: admission refuses DYN_L2_* on the frontend, and the relay's
+// environment drops owner copies of L2_RELAY_* names.
+//
+// Design note (D-PXY-15): l2.feed.listen is the frontends' feed bind, `4434` or
+// `[::]:4434` (the port must stay 4434): an IPv6-only cluster needs the latter,
+// since the relay dials the roster's IPv6 addresses. The relay's TLS server
+// name for the frontends is `<service>.<namespace>.svc`.
+//
+// Design note (D-PRL-09): the relay copies the graph's event-plane choice
+// (DYN_EVENT_PLANE, NATS_SERVER) from literal values only. A graph on NATS with
+// TLS or secret-sourced settings (NATS_TLS_*, valueFrom) is not supported by
+// the relay in this slice: its kv_metrics are then absent, so pool totals that
+// need them are absent too. ZMQ, the default, needs nothing.
 //
 // Design note (D-DEP-13): the relay stops after its pool left L2: the Deployment
 // is deleted by retirePool once the finalizer is released (withdrawn, or past

@@ -139,6 +139,15 @@ type L2Status struct {
 	// +optional
 	WithdrawnAt *metav1.Time `json:"withdrawnAt,omitempty"`
 
+	// feedCertificate is true while the Secret `<dgd>-l2-feed-tls` (the frontend's
+	// accounting-feed certificate, a prerequisite the platform provides) existed
+	// at the operator's last read. The frontend is rendered with its feed
+	// settings only while it is true, so a Pod never waits for a Secret that is
+	// missing: without it the frontend starts without a feed (degraded; the
+	// relay then publishes no pool totals) and rolls again once the Secret exists.
+	// +optional
+	FeedCertificate bool `json:"feedCertificate,omitempty"`
+
 	// declaredAt is when the pool's current generation was declared: its first
 	// declaration, or its declaration again after a withdrawal. A tuning change
 	// (models, features, weight) does not move it. The DeclarationNotApplied

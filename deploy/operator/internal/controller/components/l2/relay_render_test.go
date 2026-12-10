@@ -88,6 +88,7 @@ func TestRenderRelayDeployment(t *testing.T) {
 		platformRef("L2_RELAY_STARGATE_INSECURE"),
 		platformRef("L2_RELAY_FEED_CA"),
 		platformRef("L2_RELAY_FEED_INSECURE"),
+		platformRef("L2_RELAY_PRODUCTION_CONFIG_CHECK"),
 		{Name: "L2_RELAY_STARGATE_TOKEN", Value: "/var/run/secrets/l2.nvidia.com/relay/stargate-token"},
 		{Name: "L2_RELAY_FEED_TOKEN", Value: "/var/run/secrets/l2.nvidia.com/relay/feed-token"},
 		{Name: "L2_RELAY_PROXY_SERVICE", Value: "llama-frontend"},
@@ -197,7 +198,7 @@ func TestRenderFeedProtection(t *testing.T) {
 
 	t.Log("The ClusterRoleBinding is cluster-scoped, named for the DGD, labelled for cleanup and bound to system:auth-delegator")
 	binding := RenderFeedClusterRoleBinding(dgd)
-	require.Equal(t, "dynamo-l2-feed-team-a-llama", binding.Name)
+	require.Equal(t, "dynamo-l2-feed-f344170265b60e91", binding.Name)
 	require.Empty(t, binding.Namespace)
 	require.Empty(t, binding.OwnerReferences)
 	require.Equal(t, "llama", binding.Labels["l2.nvidia.com/owner-name"])
@@ -207,26 +208,18 @@ func TestRenderFeedProtection(t *testing.T) {
 	require.Equal(t, "system:auth-delegator", binding.RoleRef.Name)
 	require.Equal(t, "llama-l2", binding.Subjects[0].Name, "the frontends' identity, not the relay's, validates tokens")
 
-	t.Log("The NetworkPolicy admits UDP 4434 from the relay Pods and everything else as before")
+	t.Log("The NetworkPolicy admits UDP 4434 from the relay Pods and adds no other allow")
 	policy := RenderFeedNetworkPolicy(dgd, "frontend")
 	require.Equal(t, "llama-l2-feed", policy.Name)
 	require.Equal(t, map[string]string{"nvidia.com/dynamo-graph-deployment-name": "llama", "nvidia.com/dynamo-component": "frontend"}, policy.Spec.PodSelector.MatchLabels)
 	require.Equal(t, []networkingv1.PolicyType{networkingv1.PolicyTypeIngress}, policy.Spec.PolicyTypes)
-	require.Len(t, policy.Spec.Ingress, 2)
-	feed := policy.Spec.Ingress[0]
-	require.Equal(t, []networkingv1.NetworkPolicyPeer{{PodSelector: &metav1.LabelSelector{MatchLabels: RelayPodSelector("llama")}}}, feed.From)
-	udp, tcp := corev1.ProtocolUDP, corev1.ProtocolTCP
+	udp := corev1.ProtocolUDP
 	port4434 := intstr.FromInt32(4434)
-	require.Equal(t, []networkingv1.NetworkPolicyPort{{Protocol: &udp, Port: &port4434}}, feed.Ports)
+	require.Equal(t, []networkingv1.NetworkPolicyIngressRule{{
+		From:  []networkingv1.NetworkPolicyPeer{{PodSelector: &metav1.LabelSelector{MatchLabels: RelayPodSelector("llama")}}},
+		Ports: []networkingv1.NetworkPolicyPort{{Protocol: &udp, Port: &port4434}},
+	}}, policy.Spec.Ingress)
 
-	t.Log("The second rule has no source restriction and leaves out exactly UDP 4434")
-	rest := policy.Spec.Ingress[1]
-	require.Empty(t, rest.From)
-	one, after, top := intstr.FromInt32(1), intstr.FromInt32(4435), int32(65535)
-	before := int32(4433)
-	require.Equal(t, []networkingv1.NetworkPolicyPort{
-		{Protocol: &tcp},
-		{Protocol: &udp, Port: &one, EndPort: &before},
-		{Protocol: &udp, Port: &after, EndPort: &top},
-	}, rest.Ports)
+	t.Log("Names across namespaces cannot collide: the binding name is a hash of namespace and DGD")
+	require.NotEqual(t, FeedClusterRoleBindingName("a-b", "c"), FeedClusterRoleBindingName("a", "b-c"))
 }

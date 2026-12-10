@@ -334,7 +334,7 @@ func TestL2PoolDeclarationThroughDGDController(t *testing.T) {
 	platform := &corev1.ConfigMap{}
 	require.NoError(t, kube.Get(t.Context(), client.ObjectKey{Namespace: env.Namespace(), Name: "pool-l2-platform"}, platform))
 	require.Equal(t, map[string]string{"DYN_L2_SEED": "stargate.l2.svc:4433", "DYN_L2_TLS_INSECURE": "true",
-		"L2_RELAY_STARGATE": "stargate.l2.svc:4433", "L2_RELAY_STARGATE_INSECURE": "true", "L2_RELAY_FEED_INSECURE": "true"}, platform.Data)
+		"L2_RELAY_STARGATE": "stargate.l2.svc:4433", "L2_RELAY_STARGATE_INSECURE": "true", "L2_RELAY_FEED_INSECURE": "true", "DYN_L2_FEED_LISTEN": "4434"}, platform.Data)
 
 	t.Log("The relay, its identity, its grants and the feed's NetworkPolicy exist and are owned; the frontend carries the feed wiring")
 	relayKey := client.ObjectKey{Namespace: env.Namespace(), Name: "pool-l2-relay"}
@@ -347,14 +347,12 @@ func TestL2PoolDeclarationThroughDGDController(t *testing.T) {
 	require.Equal(t, "example/frontend:1.8.0", relayDeployment.Spec.Template.Spec.Containers[0].Image, "the relay runs the frontend's image unless l2.relayImage is set")
 	require.Equal(t, "pool-gateway", findEnv(relayDeployment.Spec.Template.Spec.Containers[0].Env, "L2_RELAY_PROXY_SERVICE").Value)
 	require.Equal(t, env.Namespace()+"-pool", findEnv(relayDeployment.Spec.Template.Spec.Containers[0].Env, "L2_RELAY_DYNAMO_NAMESPACES").Value)
-	for _, object := range []client.Object{&corev1.ServiceAccount{}, &rbacv1.Role{}, &rbacv1.RoleBinding{}, &networkingv1.NetworkPolicy{}} {
-		name := relayKey.Name
-		if _, isPolicy := object.(*networkingv1.NetworkPolicy); isPolicy {
-			name = "pool-l2-feed"
-		}
-		require.NoError(t, kube.Get(t.Context(), client.ObjectKey{Namespace: env.Namespace(), Name: name}, object), "%T", object)
+	for _, object := range []client.Object{&corev1.ServiceAccount{}, &rbacv1.Role{}, &rbacv1.RoleBinding{}} {
+		require.NoError(t, kube.Get(t.Context(), relayKey, object), "%T", object)
 		require.True(t, metav1.IsControlledBy(object, source), "%T", object)
 	}
+	t.Log("The feed's NetworkPolicy is the platform's opt-in, off by default")
+	require.True(t, apierrors.IsNotFound(kube.Get(t.Context(), client.ObjectKey{Namespace: env.Namespace(), Name: "pool-l2-feed"}, &networkingv1.NetworkPolicy{})))
 	t.Log("A namespace-restricted operator writes no cluster-scoped object")
 	require.True(t, apierrors.IsNotFound(kube.Get(t.Context(), client.ObjectKey{Name: l2.FeedClusterRoleBindingName(env.Namespace(), "pool")}, &rbacv1.ClusterRoleBinding{})))
 
@@ -363,6 +361,7 @@ func TestL2PoolDeclarationThroughDGDController(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "pool-l2", frontend.Spec.PodTemplate.Spec.ServiceAccountName)
 	require.NotNil(t, findEnv(dynamo.GetMainContainerFromPodSpec(&frontend.Spec.PodTemplate.Spec).Env, "DYN_L2_POOL_CONFIG"))
+	require.NotNil(t, findEnv(dynamo.GetMainContainerFromPodSpec(&frontend.Spec.PodTemplate.Spec).Env, "DYN_L2_FEED_CERT_PATH"), "the feed Secret exists, so the frontend is rendered with its feed")
 
 	t.Log("An owned relay replica that joins Stargate makes the pool routable with full coverage; an impostor is ignored")
 	l2RunningRelayPod(t, kube, source, "pool-relay-0")
