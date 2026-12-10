@@ -250,6 +250,11 @@ pub struct RelayStats {
     /// Proxy feed reports received from proxy replicas in the roster (D-PXY-15), time-only ones
     /// included.
     pub feed_reports: u64,
+    /// Pool state entries dropped because they did not fit a control frame on their own (each
+    /// logged at `error`): a proxy replica's whole state or a model's pool-level state over the
+    /// byte cap. Not one of [`crate::relay::metrics::RELAY_EVENTS`]; exported as
+    /// [`crate::relay::metrics::DROPPED_ENTRIES_TOTAL`].
+    pub dropped_entries: u64,
 }
 
 #[derive(Debug, Default)]
@@ -268,6 +273,7 @@ pub(crate) struct Counters {
     pub(crate) unresponsive: AtomicU64,
     pub(crate) go_aways: AtomicU64,
     pub(crate) drains_received: AtomicU64,
+    pub(crate) dropped_entries: AtomicU64,
 }
 
 impl Counters {
@@ -293,6 +299,7 @@ impl Counters {
             go_aways: read(&self.go_aways),
             drains_received: read(&self.drains_received),
             feed_reports: 0,
+            dropped_entries: read(&self.dropped_entries),
         }
     }
 }

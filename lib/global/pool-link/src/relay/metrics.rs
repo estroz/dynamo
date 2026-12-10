@@ -14,6 +14,7 @@
 //! |---|---|---|---|
 //! | [`STARGATE_REPLICAS`] | gauge | `state` ([`MEMBER_STATES`]), `refusal` (`crate::control::REFUSAL_CODES` with `not_member`, else empty) | Stargate replicas by what they make of this relay replica (`Relay::status`, `MemberState::refusal_code`); every series present from the start at zero |
 //! | [`EVENTS_TOTAL`] | counter | `event` ([`RELAY_EVENTS`]) | `Relay::stats`, one series per field |
+//! | [`DROPPED_ENTRIES_TOTAL`] | counter | none | `RelayStats::dropped_entries`: pool state entries dropped because they did not fit a control frame (logged at `error`; should stay 0) |
 //! | [`WITHDRAWN`] | gauge | `cause` (`deleted`, `refused`, `undeclared`) | 1 for the current cause (`Relay::withdrawal`, `WithdrawalCause::label`), 0 for the others; all 0 while not withdrawn |
 //! | [`WITHDRAWN_GENERATION`] | gauge | none | The withdrawn generation, 0 while not withdrawn or withdrawn without one |
 //! | [`READY`] | gauge | none | 1 once the relay is ready (`Relay::has_joined` and a declaration read), else 0 |
@@ -33,6 +34,8 @@
 pub const STARGATE_REPLICAS: &str = "l2_relay_stargate_replicas";
 /// Relay events since start.
 pub const EVENTS_TOTAL: &str = "l2_relay_events_total";
+/// Pool state entries dropped because they did not fit a control frame.
+pub const DROPPED_ENTRIES_TOTAL: &str = "l2_relay_dropped_entries_total";
 /// Why the pool is withdrawn on this relay replica.
 pub const WITHDRAWN: &str = "l2_relay_withdrawn";
 /// The generation the pool is withdrawn at.
