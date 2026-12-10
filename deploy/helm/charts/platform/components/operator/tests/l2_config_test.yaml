@@ -46,6 +46,32 @@ tests:
           path: data["config.yaml"]
           pattern: '(?m)^  withdrawalTimeout: "30s"$'
 
+  - it: renders the feed trust and the relay image (D-PXY-15, D-PRL-09)
+    template: templates/operator-config.yaml
+    set:
+      l2.seed: stargate.l2.svc:4433
+      l2.tls.insecure: true
+      l2.feed.caBundle: |
+        -----BEGIN CERTIFICATE-----
+        MIIC
+        -----END CERTIFICATE-----
+      l2.relayImage: registry.example/dynamo:1.8.0
+    asserts:
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: '(?m)^  feed:\n    caBundle: \|\n      -----BEGIN CERTIFICATE-----\n      MIIC\n      -----END CERTIFICATE-----\n\s*\n  relayImage: "registry.example/dynamo:1.8.0"$'
+
+  - it: renders the insecure development feed
+    template: templates/operator-config.yaml
+    set:
+      l2.seed: stargate.l2.svc:4433
+      l2.tls.insecure: true
+      l2.feed.insecure: true
+    asserts:
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: '(?m)^  feed:\n    insecure: true\n'
+
   - it: grants no namespace reads when L2 is not configured
     template: templates/manager-rbac.yaml
     asserts:

@@ -12,7 +12,8 @@ import metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 // allow-list. One per L2 environment, never per pool (SRD DSC-02).
 
 // L2Configuration holds the platform settings the operator compiles into the
-// frontend of every DynamoGraphDeployment that sets spec.l2. L2 is available
+// frontend and the pool relay of every DynamoGraphDeployment that sets
+// spec.l2. L2 is available
 // to graphs only when DiscoverySeed or Seed is set; otherwise spec.l2 is
 // reported as not accepted.
 type L2Configuration struct {
@@ -29,9 +30,24 @@ type L2Configuration struct {
 	// +optional
 	Seed string `json:"seed,omitempty"`
 
-	// TLS configures how L2 frontends verify Stargate's certificate.
+	// TLS configures how L2 frontends and pool relays verify Stargate's
+	// certificate.
 	// +optional
 	TLS L2TLSConfiguration `json:"tls,omitempty"`
+
+	// Feed configures how each pool relay verifies the certificates of its
+	// frontends' accounting feed (D-PXY-15). The certificates themselves are a
+	// prerequisite per pool: a Secret `<dgd>-l2-feed-tls` with `tls.crt` and
+	// `tls.key` for the frontend Service's DNS name
+	// (`<service>.<namespace>.svc`), issued by this CA.
+	// +optional
+	Feed L2FeedConfiguration `json:"feed,omitempty"`
+
+	// RelayImage is the image of the pool relay Deployment, which runs the
+	// command `dynamo-l2-relay`. Unset, the relay uses the main container
+	// image of the graph's frontend, which must then contain the binary.
+	// +optional
+	RelayImage string `json:"relayImage,omitempty"`
 
 	// ClusterID names this cluster in the pool ID the operator reports in
 	// status (`<clusterID>/<namespace>/<dgd>-l2`). Stargate takes the cluster
@@ -89,6 +105,23 @@ type L2TLSConfiguration struct {
 	// Insecure skips verification of Stargate's certificate
 	// (DYN_L2_TLS_INSECURE). For local development only; the pool token is
 	// then presented to an unverified peer.
+	// +optional
+	Insecure bool `json:"insecure,omitempty"`
+}
+
+// L2FeedConfiguration configures how the pool relay verifies the frontends'
+// accounting-feed certificates. Exactly one of CABundle and Insecure must be
+// set when L2 is available.
+type L2FeedConfiguration struct {
+	// CABundle is the PEM bundle of the CA that signs the frontends' feed
+	// certificates. The operator copies it into each pool's platform ConfigMap
+	// and points the relay at it (L2_RELAY_FEED_CA).
+	// +optional
+	CABundle string `json:"caBundle,omitempty"`
+
+	// Insecure skips verification of the frontends' feed certificates
+	// (L2_RELAY_FEED_INSECURE). For local development only; the relay's feed
+	// token is then presented to any peer at a roster address.
 	// +optional
 	Insecure bool `json:"insecure,omitempty"`
 }

@@ -429,28 +429,38 @@ func TestValidateOperatorConfiguration_L2(t *testing.T) {
 		wantErrs []string
 	}{
 		{name: "absent leaves L2 unavailable"},
-		{name: "discovery seed with CA, features and capacity", l2: configv1alpha1.L2Configuration{
+		{name: "discovery seed with CA, features and capacity", l2: configv1alpha1.L2Configuration{Feed: configv1alpha1.L2FeedConfiguration{Insecure: true},
 			DiscoverySeed: "https://stargate.l2.example:443", TLS: configv1alpha1.L2TLSConfiguration{CABundle: pemBundle},
 			AllowedFeatures: []string{"kv_aware_selection", "token_input"}, DefaultInputTPSCapacity: new(1000.0)}},
-		{name: "single seed insecure with server name", l2: configv1alpha1.L2Configuration{
+		{name: "single seed insecure with server name", l2: configv1alpha1.L2Configuration{Feed: configv1alpha1.L2FeedConfiguration{Insecure: true},
 			Seed: "stargate.l2.svc:4433", TLS: configv1alpha1.L2TLSConfiguration{Insecure: true, ServerName: "stargate"}}},
-		{name: "both seeds", l2: configv1alpha1.L2Configuration{
+		{name: "both seeds", l2: configv1alpha1.L2Configuration{Feed: configv1alpha1.L2FeedConfiguration{Insecure: true},
 			DiscoverySeed: "https://a", Seed: "b:1", TLS: configv1alpha1.L2TLSConfiguration{Insecure: true}},
 			wantErrs: []string{"l2.seed: Forbidden: discoverySeed and seed are mutually exclusive"}},
-		{name: "malformed seeds", l2: configv1alpha1.L2Configuration{DiscoverySeed: "stargate:443", TLS: configv1alpha1.L2TLSConfiguration{Insecure: true}},
+		{name: "malformed seeds", l2: configv1alpha1.L2Configuration{Feed: configv1alpha1.L2FeedConfiguration{Insecure: true}, DiscoverySeed: "stargate:443", TLS: configv1alpha1.L2TLSConfiguration{Insecure: true}},
 			wantErrs: []string{`l2.discoverySeed: Invalid value: "stargate:443": must be an https:// (or, for development, http://) URL with a host`}},
-		{name: "seed without port", l2: configv1alpha1.L2Configuration{Seed: "stargate", TLS: configv1alpha1.L2TLSConfiguration{Insecure: true}},
+		{name: "seed without port", l2: configv1alpha1.L2Configuration{Feed: configv1alpha1.L2FeedConfiguration{Insecure: true}, Seed: "stargate", TLS: configv1alpha1.L2TLSConfiguration{Insecure: true}},
 			wantErrs: []string{`l2.seed: Invalid value: "stargate": must be host:port`}},
-		{name: "no trust", l2: configv1alpha1.L2Configuration{Seed: "s:1"},
+		{name: "no trust", l2: configv1alpha1.L2Configuration{Feed: configv1alpha1.L2FeedConfiguration{Insecure: true}, Seed: "s:1"},
 			wantErrs: []string{"l2.tls.caBundle: Required value: L2 needs a CA bundle, or insecure for local development"}},
-		{name: "both trusts and a bad bundle", l2: configv1alpha1.L2Configuration{Seed: "s:1", TLS: configv1alpha1.L2TLSConfiguration{CABundle: "not pem", Insecure: true}},
+		{name: "both trusts and a bad bundle", l2: configv1alpha1.L2Configuration{Feed: configv1alpha1.L2FeedConfiguration{Insecure: true}, Seed: "s:1", TLS: configv1alpha1.L2TLSConfiguration{CABundle: "not pem", Insecure: true}},
 			wantErrs: []string{
 				"l2.tls.insecure: Forbidden: caBundle and insecure are mutually exclusive",
 				`l2.tls.caBundle: Invalid value: "<PEM>": must be a PEM bundle starting with a CERTIFICATE block`,
 			}},
-		{name: "server name with the replica list", l2: configv1alpha1.L2Configuration{DiscoverySeed: "https://a", TLS: configv1alpha1.L2TLSConfiguration{CABundle: pemBundle, ServerName: "x"}},
+		{name: "server name with the replica list", l2: configv1alpha1.L2Configuration{Feed: configv1alpha1.L2FeedConfiguration{Insecure: true}, DiscoverySeed: "https://a", TLS: configv1alpha1.L2TLSConfiguration{CABundle: pemBundle, ServerName: "x"}},
 			wantErrs: []string{"l2.tls.serverName: Forbidden: applies to seed only: listed replicas are dialed with the server name the list names"}},
-		{name: "unknown and duplicate features, bad capacity", l2: configv1alpha1.L2Configuration{
+		{name: "no feed trust", l2: configv1alpha1.L2Configuration{Seed: "s:1", TLS: configv1alpha1.L2TLSConfiguration{Insecure: true}},
+			wantErrs: []string{"l2.feed.caBundle: Required value: L2 needs the CA of the frontends' feed certificates, or insecure for local development"}},
+		{name: "both feed trusts and a bad bundle", l2: configv1alpha1.L2Configuration{Seed: "s:1", TLS: configv1alpha1.L2TLSConfiguration{Insecure: true},
+			Feed: configv1alpha1.L2FeedConfiguration{CABundle: "not pem", Insecure: true}},
+			wantErrs: []string{
+				"l2.feed.insecure: Forbidden: caBundle and insecure are mutually exclusive",
+				`l2.feed.caBundle: Invalid value: "<PEM>": must be a PEM bundle starting with a CERTIFICATE block`,
+			}},
+		{name: "feed CA", l2: configv1alpha1.L2Configuration{Seed: "s:1", TLS: configv1alpha1.L2TLSConfiguration{Insecure: true},
+			Feed: configv1alpha1.L2FeedConfiguration{CABundle: pemBundle}, RelayImage: "example/dynamo:1"}},
+		{name: "unknown and duplicate features, bad capacity", l2: configv1alpha1.L2Configuration{Feed: configv1alpha1.L2FeedConfiguration{Insecure: true},
 			AllowedFeatures: []string{"token_input", "warp_drive", "token_input"}, DefaultInputTPSCapacity: new(0.0)},
 			wantErrs: []string{
 				"l2.defaultInputTPSCapacity: Invalid value: 0: must be a positive, finite number of input tokens per second",

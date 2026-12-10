@@ -226,6 +226,7 @@ data:
       {{- end }}
     {{- $l2 := .Values.l2 | default dict }}
     {{- $l2TLS := $l2.tls | default dict }}
+    {{- $l2Feed := $l2.feed | default dict }}
     {{- if or $l2.discoverySeed $l2.seed }}
     l2:
       {{- with $l2.discoverySeed }}
@@ -246,6 +247,19 @@ data:
         {{- if $l2TLS.insecure }}
         insecure: true
         {{- end }}
+      {{- end }}
+      {{- if or $l2Feed.caBundle $l2Feed.insecure }}
+      feed:
+        {{- with $l2Feed.caBundle }}
+        caBundle: |
+          {{- . | nindent 10 }}
+        {{- end }}
+        {{- if $l2Feed.insecure }}
+        insecure: true
+        {{- end }}
+      {{- end }}
+      {{- with $l2.relayImage }}
+      relayImage: {{ . | quote }}
       {{- end }}
       {{- with $l2.clusterID }}
       clusterID: {{ . | quote }}

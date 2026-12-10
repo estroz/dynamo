@@ -37,8 +37,12 @@ const (
 
 // L2Spec opts a DynamoGraphDeployment in to L2 as one pool: the operator
 // compiles it into the graph's single frontend, which then joins L2 as the
-// pool's proxy (SDD 5, D-DEP-10). Every field is optional; an empty object
+// pool's proxy, and renders the pool's separate relay (a Deployment
+// `<dgd>-l2-relay`), which announces the pool to L2 and publishes its state
+// (SDD 5, D-DEP-10, D-PRL-09). Every field is optional; an empty object
 // declares the pool with the graph's served model and no optional features.
+// A graph that uses `globalDynamoNamespace` or discovery other than
+// Kubernetes pod mode is refused (L2Accepted False).
 type L2Spec struct {
 	// models lists the model names the pool announces to L2. Omission announces
 	// the graph's served model: the distinct `--served-model-name`,
@@ -150,12 +154,13 @@ type L2Status struct {
 // spec.l2 is set or the pool is being withdrawn.
 const (
 	// DGDConditionL2Accepted is True when spec.l2 is valid and its declaration
-	// is rendered for the frontend.
+	// is rendered for the frontend and the pool relay.
 	DGDConditionL2Accepted = "L2Accepted"
-	// DGDConditionL2Routable is True when at least one frontend replica is a
-	// member of at least one Stargate replica.
+	// DGDConditionL2Routable is True when at least one relay replica is a
+	// member of at least one Stargate replica (read from the relay's
+	// `l2_relay_*` metrics).
 	DGDConditionL2Routable = "L2Routable"
-	// DGDConditionL2Coverage is True when some frontend replica is a member of
+	// DGDConditionL2Coverage is True when some relay replica is a member of
 	// every Stargate replica it knows of.
 	DGDConditionL2Coverage = "L2Coverage"
 )
@@ -176,44 +181,58 @@ const (
 	DGDL2ReasonNoModels = "NoModels"
 	// DGDL2ReasonInvalid: the declaration breaks a rule (for example the frontend count).
 	DGDL2ReasonInvalid = "InvalidDeclaration"
-	// DGDL2ReasonWithdrawing: the declaration was removed; waiting for the frontends to withdraw.
+	// DGDL2ReasonWithdrawing: the declaration was removed; waiting for the relay replicas to withdraw.
 	DGDL2ReasonWithdrawing = "Withdrawing"
 	// DGDL2ReasonObjectConflict: an object the pool needs exists and is not controlled by this DGD.
 	DGDL2ReasonObjectConflict = "ObjectConflict"
-	// DGDL2ReasonProxyNotRunning: running frontend replicas expose no L2 metrics (not wired, or an image without
-	// the L2 pool proxy). This operator's equivalent of the Pylon Operator's WaitingForUpstream: the pool proxy
-	// has not started, which is never reported as a connectivity failure.
+	// DGDL2ReasonProxyNotRunning: running relay replicas expose no `l2_relay_*` metrics (the relay is starting,
+	// or the image lacks `dynamo-l2-relay`). This operator's equivalent of the Pylon Operator's
+	// WaitingForUpstream: the relay has not started, which is never reported as a connectivity failure.
 	DGDL2ReasonProxyNotRunning = "ProxyNotRunning"
 	// DGDL2ReasonNotRoutable: L2Coverage cannot hold while L2Routable is False.
 	DGDL2ReasonNotRoutable = "NotRoutable"
 	// DGDL2ReasonNotAccepted (L2Routable, False): L2Accepted is False and the pool is withdrawn, or
-	// is withdrawing with no frontend replica known to be a member.
+	// is withdrawing with no relay replica known to be a member.
 	DGDL2ReasonNotAccepted = "NotAccepted"
-	// DGDL2ReasonMember: at least one frontend replica is a member of a Stargate replica.
+	// DGDL2ReasonMember: at least one relay replica is a member of a Stargate replica.
 	DGDL2ReasonMember = "Member"
-	// DGDL2ReasonNotMember: frontend replicas report no Stargate membership.
+	// DGDL2ReasonNotMember: relay replicas report no Stargate membership.
 	DGDL2ReasonNotMember = "NotMember"
-	// DGDL2ReasonDeclarationNotApplied (L2Routable, False): frontend replicas have not applied the
+	// DGDL2ReasonDeclarationNotApplied (L2Routable, False): relay replicas have not applied the
 	// current declaration within three minutes of its writing (status.l2.declaredAt), and no replica is
 	// a member.
 	DGDL2ReasonDeclarationNotApplied = "DeclarationNotApplied"
-	// DGDL2ReasonPoolWithdrawnByStargate: a frontend replica withdrew the pool because Stargate
+	// DGDL2ReasonPoolWithdrawnByStargate: a relay replica withdrew the pool because Stargate
 	// refused its declared generation as withdrawn; a higher generation is needed to rejoin.
 	DGDL2ReasonPoolWithdrawnByStargate = "PoolWithdrawnByStargate"
-	// DGDL2ReasonNoReplicas: no running frontend replica could be observed.
+	// DGDL2ReasonNoReplicas: no running relay replica could be observed.
 	DGDL2ReasonNoReplicas = "NoReplicas"
-	// DGDL2ReasonMetricsUnavailable: a running frontend replica's metrics could not be read for
+	// DGDL2ReasonMetricsUnavailable: a running relay replica's metrics could not be read for
 	// several intervals, so the condition is Unknown.
 	DGDL2ReasonMetricsUnavailable = "MetricsUnavailable"
-	// DGDL2ReasonAllStargates: one frontend replica is a member of every Stargate replica it knows
+	// DGDL2ReasonAllStargates: one relay replica is a member of every Stargate replica it knows
 	// (the Pylon Operator's reason for the same state).
 	DGDL2ReasonAllStargates = "AllStargates"
 	// DGDL2ReasonPending (L2Routable and L2Coverage, Unknown): the pool was declared again and no read
-	// shows a frontend replica a member yet (at most one minute, as in the Pylon Operator), or frontend
+	// shows a relay replica a member yet (at most one minute, as in the Pylon Operator), or relay
 	// replicas have not applied the current declaration yet, within three minutes of its writing (the
 	// kubelet refreshes a mounted ConfigMap within about a minute), so their membership says nothing
 	// about it.
 	DGDL2ReasonPending = "Pending"
-	// DGDL2ReasonPartial: no frontend replica is a member of every Stargate replica.
+	// DGDL2ReasonPartial: no relay replica is a member of every Stargate replica.
 	DGDL2ReasonPartial = "Partial"
+	// DGDL2ReasonUnsupportedDiscovery (L2Accepted, False): the graph does not use Kubernetes pod-mode
+	// discovery, which the pool relay requires (D-PRL-09); no pool and no relay are rendered.
+	DGDL2ReasonUnsupportedDiscovery = "UnsupportedDiscovery"
+	// DGDL2ReasonUnsupportedSourceScope (L2Accepted, False): a component uses `globalDynamoNamespace`,
+	// which the pool relay cannot isolate to one graph (D-PRL-09); no pool and no relay are rendered.
+	DGDL2ReasonUnsupportedSourceScope = "UnsupportedSourceScope"
+	// DGDL2ReasonNoWorkers (L2Accepted, False): the graph has no worker component, so the relay would
+	// have no Dynamo namespace to watch.
+	DGDL2ReasonNoWorkers = "NoWorkers"
+	// DGDL2ReasonFeedCertificateMissing (L2Accepted, False): the Secret `<dgd>-l2-feed-tls` that carries the
+	// frontend's accounting-feed certificate does not exist (D-PXY-15). It is a prerequisite the platform
+	// (or cert-manager) provides; the pool is declared once it exists. For a pool that is already declared
+	// the condition stays True and its message names the missing Secret.
+	DGDL2ReasonFeedCertificateMissing = "FeedCertificateMissing"
 )
