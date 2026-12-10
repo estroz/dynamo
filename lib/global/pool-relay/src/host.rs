@@ -443,7 +443,7 @@ struct EndpointWanRuntime {
     load_task: JoinHandle<()>,
 }
 
-struct EndpointAvailabilityWatch {
+pub(crate) struct EndpointAvailabilityWatch {
     routable: watch::Receiver<Vec<WorkerId>>,
     discovered: watch::Receiver<Vec<Instance>>,
     client: Client,
@@ -459,7 +459,7 @@ impl Drop for EndpointAvailabilityWatch {
 }
 
 impl EndpointAvailabilityWatch {
-    async fn changed(&mut self) -> Result<(), watch::error::RecvError> {
+    pub(crate) async fn changed(&mut self) -> Result<(), watch::error::RecvError> {
         tokio::select! {
             result = self.routable.changed() => result,
             result = self.discovered.changed() => result,
@@ -469,7 +469,7 @@ impl EndpointAvailabilityWatch {
     /// `None` until the client's first discovery listing lands: a fresh client's
     /// watch channels start empty, so an early empty set is startup absence of
     /// information, not an authoritative zero-worker observation.
-    fn availability(&self) -> Option<HashSet<WorkerId>> {
+    pub(crate) fn availability(&self) -> Option<HashSet<WorkerId>> {
         self.client.available_instance_ids()?;
         let discovered = self
             .discovered
@@ -2050,7 +2050,7 @@ async fn run_endpoint_slot(
     current.lifecycle = SlotLifecycle::Lightweight;
 }
 
-async fn instance_availability_watch(
+pub(crate) async fn instance_availability_watch(
     component: &Component,
     endpoint: &EndpointId,
     slot_cancel: &CancellationToken,

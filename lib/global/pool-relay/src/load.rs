@@ -65,6 +65,21 @@ impl PoolLoadSnapshot {
     }
 }
 
+/// KV usage and capacity over a set of declared ranks, each complete or absent.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct KvTotals {
+    /// Worker-authoritative KV blocks in use, summed; `None` until every declared rank reported.
+    pub kv_used_blocks: Option<u64>,
+    /// KV capacity in blocks, summed; `None` unless every declared rank publishes a non-zero one.
+    pub total_kv_blocks: Option<u64>,
+    /// Declared ranks that reported KV usage.
+    pub observed_ranks: usize,
+    /// Declared ranks with a known, non-zero capacity.
+    pub capacity_ranks: usize,
+    /// Ranks the runtime configurations declare.
+    pub expected_ranks: usize,
+}
+
 impl PoolLoadState {
     pub(super) fn from_runtime_configs(
         runtime_configs: &HashMap<WorkerId, ModelRuntimeConfig>,
@@ -136,38 +151,41 @@ impl PoolLoadState {
     }
 
     pub(super) fn snapshot(&self, producer: ProducerIdentity) -> PoolLoadSnapshot {
+        let totals = self.totals();
+        PoolLoadSnapshot {
+            producer,
+            kv_used_blocks: totals.kv_used_blocks,
+            total_kv_blocks: totals.total_kv_blocks,
+            kv_observed_ranks: totals.observed_ranks,
+            kv_capacity_ranks: totals.capacity_ranks,
+            kv_expected_ranks: totals.expected_ranks,
+        }
+    }
+
+    /// The KV totals over every declared rank, each complete or absent (the aggregation of
+    /// [`Self::snapshot`] without a producer identity; also read by `crate::serving_state`).
+    pub(crate) fn totals(&self) -> KvTotals {
         let mut kv_used_blocks = 0_u64;
         let mut total_kv_blocks = 0_u64;
-        let mut snapshot = PoolLoadSnapshot {
-            producer,
-            kv_used_blocks: None,
-            total_kv_blocks: None,
-            kv_observed_ranks: 0,
-            kv_capacity_ranks: 0,
-            kv_expected_ranks: 0,
-        };
+        let mut totals = KvTotals::default();
         for (rank, capacity) in &self.capacities {
-            snapshot.kv_expected_ranks = snapshot.kv_expected_ranks.saturating_add(1);
+            totals.expected_ranks = totals.expected_ranks.saturating_add(1);
             if let Some(total) = capacity.total_kv_blocks {
-                snapshot.kv_capacity_ranks = snapshot.kv_capacity_ranks.saturating_add(1);
+                totals.capacity_ranks = totals.capacity_ranks.saturating_add(1);
                 total_kv_blocks = total_kv_blocks.saturating_add(total);
             }
             if let Some(value) = self.observations.get(rank) {
-                snapshot.kv_observed_ranks = snapshot.kv_observed_ranks.saturating_add(1);
+                totals.observed_ranks = totals.observed_ranks.saturating_add(1);
                 kv_used_blocks = kv_used_blocks.saturating_add(*value);
             }
         }
-        if snapshot.kv_expected_ranks != 0
-            && snapshot.kv_observed_ranks == snapshot.kv_expected_ranks
-        {
-            snapshot.kv_used_blocks = Some(kv_used_blocks);
+        if totals.expected_ranks != 0 && totals.observed_ranks == totals.expected_ranks {
+            totals.kv_used_blocks = Some(kv_used_blocks);
         }
-        if snapshot.kv_expected_ranks != 0
-            && snapshot.kv_capacity_ranks == snapshot.kv_expected_ranks
-        {
-            snapshot.total_kv_blocks = Some(total_kv_blocks);
+        if totals.expected_ranks != 0 && totals.capacity_ranks == totals.expected_ranks {
+            totals.total_kv_blocks = Some(total_kv_blocks);
         }
-        snapshot
+        totals
     }
 }
 

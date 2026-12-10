@@ -2,8 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! L2 configuration of the Dynamo frontend: the `--l2-*` settings and the pool declaration file
-//! (SDD 3.5, D-PXY-13; SDD 3.6, D-PRL-01, D-PRL-02; SDD 2.1, D-DEP-01; SDD 3.7, D-DSC-02; SDD 4.7,
-//! D-SEC-02, D-SEC-03).
+//! (SDD 3.5, D-PXY-13, D-PXY-15; SDD 3.6, D-PRL-01, D-PRL-02; SDD 2.1, D-DEP-01; SDD 3.7,
+//! D-DSC-02; SDD 4.7, D-SEC-02, D-SEC-03). SRD PXY-07, PXY-12, PRC-03, PRL-01, PRL-02, DSC-02,
+//! SEC-L2-02, PSA-02.
 //!
 //! The Python launcher (`components/src/dynamo/frontend/frontend_args.py`) parses the flags, with
 //! the variables below as their defaults, and passes the result explicitly through the Python
@@ -18,11 +19,15 @@
 //! | `--l2-seed` | `DYN_L2_SEED` | `host:port` of one Stargate replica (or its regional ingress) to dial, without the replica list: tests and single-replica setups |
 //! | `--l2-pool-config` | `DYN_L2_POOL_CONFIG` | Path of the pool declaration file (JSON, below) |
 //! | `--l2-token-file` | `DYN_L2_TOKEN_FILE` | Projected service-account token (audience `stargate`), re-read on every handshake |
-//! | `--l2-replica-id` | `DYN_L2_REPLICA_ID` | This replica's ID; default `POD_UID`, else `HOSTNAME`, else `/etc/hostname`. Must be unique per frontend process: two processes with one ID displace each other at Stargate (the newer incarnation wins), so set `POD_UID` from the downward API (`metadata.uid`) and never rely on `HOSTNAME` where two frontends share a hostname |
+//! | `--l2-replica-id` | `DYN_L2_REPLICA_ID` | This replica's ID; default `POD_UID`, else `HOSTNAME`, else `/etc/hostname`. Must be unique per frontend process: two processes with one ID displace each other at Stargate (the newer incarnation wins), so set `POD_UID` from the downward API (`metadata.uid`) and never rely on `HOSTNAME` where two frontends share a hostname. With the accounting feed (`--l2-feed-*`) the hostname fallbacks are refused: the pool relay keys its roster on the pod UID (the EndpointSlice's `targetRef.uid`), so the replica ID must be `POD_UID` or set explicitly to it |
 //! | `--l2-tls-ca-path` | `DYN_L2_TLS_CA_PATH` | PEM bundle of the L2 private CA that signs Stargate's certificates: the tunnels' and the discovery seed's |
 //! | `--l2-tls-server-name` | `DYN_L2_TLS_SERVER_NAME` | With `--l2-seed` only: TLS SNI and certificate name of that replica; default its host (`stargate` for an IP or `localhost`). Listed replicas are dialed with the SNI the list names |
 //! | `--l2-tls-insecure` | `DYN_L2_TLS_INSECURE` | Skip the tunnels' certificate verification; local development only |
 //! | `--l2-input-tps-capacity` | `DYN_L2_INPUT_TPS_CAPACITY` | This replica's prefill capacity in input tokens per second, published as `max_input_tps` (see below); unset: unknown |
+//! | `--l2-feed-listen` | `DYN_L2_FEED_LISTEN` | Where the accounting feed listens (QUIC, UDP): a port (`4434`, bound on `0.0.0.0`) or a socket address (`[::]:4434`). The pool relay's replicas dial it (D-PXY-15) |
+//! | `--l2-feed-cert-path` | `DYN_L2_FEED_CERT_PATH` | PEM certificate chain of the feed port, leaf first, for the frontend Service's DNS name (`<service>.<namespace>.svc`), which the relay verifies |
+//! | `--l2-feed-key-path` | `DYN_L2_FEED_KEY_PATH` | PEM private key of that certificate |
+//! | `--l2-feed-relay-account` | `DYN_L2_FEED_RELAY_ACCOUNT` | The only identity allowed to read the feed: the pool relay's service account, `<namespace>/<name>` |
 //!
 //! D-PXY-13 (SRD PXY-12, PRC-03): L2 is requested only when a seed (either kind) or the pool
 //! config is set (a blank value counts as unset). With none, [`L2Settings::resolve`] returns
@@ -40,12 +45,24 @@
 //! Unset, the pool gets the median weight until its first measured mean, then that live mean. The
 //! value must be positive and finite.
 //!
-//! D-PXY-05 (SRD PXY-08): `/health`, the readiness probe, reports not ready until the replica first
-//! becomes a member of a Stargate replica (unless the declaration file does not exist at start:
-//! then the frontend is withdrawn and ready for direct clients, see below). A replica that starts
-//! while Stargate is unreachable (a rollout during an outage) therefore stays not ready, and out
-//! of its Service's endpoints for direct clients too, until Stargate is back; a rollout pauses
-//! instead of replacing serving pods.
+//! D-PXY-05 (SRD PXY-08): `/health`, the readiness probe, reports not ready until the replica's
+//! first tunnel to a Stargate replica is connected (unless the declaration file does not exist
+//! at start: then the frontend dials nothing and is ready for direct clients, see below). A
+//! replica that starts while Stargate is unreachable (a rollout during an outage) therefore stays
+//! not ready, and out of its Service's endpoints for direct clients too, until Stargate is back;
+//! a rollout pauses instead of replacing serving pods. Membership is the pool relay's since the
+//! separate relay (D-PRL-09): a pool proxy no longer sees it, so its gate is its own tunnel.
+//!
+//! D-PXY-15 (SRD PXY-07, PRL-07, PRL-10): the accounting feed. The pool relay (its own
+//! Deployment, D-PRL-09) dials every frontend replica's feed port and reads this replica's
+//! accounting per model; the frontend publishes nothing to Stargate itself. The four
+//! `--l2-feed-*` settings go together: all or none. Without them the frontend serves its tunnels
+//! but no relay can read it, so Stargate sees no load for this replica and the pool totals stay
+//! absent (logged at `warn`). The relay authenticates with its projected service-account token
+//! (audience `l2-feed`), which the frontend checks with the Kubernetes TokenReview API using its
+//! own service account (RBAC: `create` on `tokenreviews`, the `system:auth-delegator`
+//! ClusterRole), and accepts only `--l2-feed-relay-account`. The certificate is read at start; a
+//! rotated certificate takes a restart.
 //!
 //! D-DSC-02 (SRD DSC-02), D-SEC-02 (SRD SEC-L2-02): the discovery seed is the environment's, never
 //! the pool's: adding a Stargate replica or region changes no pool setting. An `https` seed is
@@ -59,9 +76,9 @@
 //!
 //! JSON, one object, unknown fields refused; read by pool-link
 //! (`dynamo_pool_link::control::read_declaration`, the one bounded reader and parser both pool
-//! proxies use, D-DEP-01), with this proxy's kind, `dynamo`, and at most 256 KiB. Every replica of the pool mounts the
-//! same file (the L2 pool chart's values or a field on the DGD's frontend, D-PRL-01), so every
-//! replica announces the same declaration:
+//! proxies and the pool relays use, D-DEP-01), with this proxy's kind, `dynamo`, and at most
+//! 256 KiB. Every replica of the pool and every replica of its relay mount the same file (a field
+//! on the DGD, D-DEP-10):
 //!
 //! ```json
 //! {
@@ -74,65 +91,49 @@
 //! }
 //! ```
 //!
-//! `generation` is stamped by the automation that delivers the file, never written by the pool's
-//! owner: an opaque number that rises whenever the declaration is created or replaced (on
-//! Kubernetes, the owning resource's creation time in Unix milliseconds).
+//! Since the separate relay (SDD 0.68, D-PRL-09) the pool relay announces the declaration and
+//! withdraws it; the frontend announces nothing. It reads the file for the models it serves: its
+//! feed reports exactly the declared names, an alias under the model it resolves to
+//! (`super::load`), and its tunnel handler refuses a declared model it has not registered as
+//! transient, never as an eviction (`crate::http::service::l2_tunnel`). pool-link's module docs
+//! (`control::declaration`) state the rules; a file that exists but is not a valid declaration
+//! fails startup. The running tunnel watches the file (`super::start`).
 //!
-//! pool-link's module docs (`control::declaration`) state the rules; the reader also checks that
-//! the declaration fits one `poolHello` with this replica's ID, so a bad file fails startup. The
-//! running tunnel watches the file and announces changes (`super::start`).
-//!
-//! A file that does not exist at start, in a directory that does (D-PRL-02, D-PRL-01; for
-//! example a ConfigMap volume whose key the operator has not written yet, or removed), does not
-//! fail startup: the frontend starts withdrawn. It announces nothing and dials no Stargate replica, `/health` is ready for direct
-//! clients (as after a withdraw, D-PXY-05), and the first valid declaration that appears joins,
-//! with or without a `generation`. A missing directory (a mistyped `--l2-pool-config`, or a
-//! volume that was never mounted) still fails startup, as does a file that exists but cannot be
-//! read or is not a valid declaration. The frontend reports itself withdrawn meanwhile
-//! (`dynamo_frontend_l2_withdrawn{cause="undeclared"}`, `super::metrics`).
+//! A file that does not exist at start, in a directory that does (for example a ConfigMap volume
+//! whose key the operator has not written yet, or removed), does not fail startup: the frontend
+//! dials no Stargate replica until a valid declaration appears, and serves direct HTTP clients
+//! meanwhile (`/health` is ready for them). A missing directory (a mistyped `--l2-pool-config`,
+//! or a volume that was never mounted) still fails startup, as does a file that exists but cannot
+//! be read or is not a valid declaration.
 //!
 //! Design note (D-PRL-02, D-PXY-05): the SDD does not say what a proxy does when its declaration
 //! is missing at start. A missing file is what every replica sees after a deletion (D-DEP-13
-//! removes the key), so it is handled as a deletion that came before the start: there is no
-//! declaration to announce and nothing to withdraw, the frontend keeps serving direct clients,
-//! and a pod restarted during a removal neither crash-loops nor announces a deleted pool. A
-//! frontend that never announced withdrew nothing, so any valid declaration joins, without
-//! waiting for a higher generation. Only a missing file counts: the directory it is in must
-//! exist (a ConfigMap volume's mount point exists without the key), so a mistyped path or a
-//! volume that was never mounted still fails startup instead of leaving a replica ready and
-//! undeclared for ever. This needs the volume to mount the whole ConfigMap (no `items` naming
-//! the key, or `optional`): with `items` naming a removed key, the kubelet does not start the pod.
+//! removes the key), so it is handled as a deletion that came before the start: the pool is not
+//! in L2, and the frontend keeps serving direct clients. Only a missing file counts: the
+//! directory it is in must exist (a ConfigMap volume's mount point exists without the key), so a
+//! mistyped path or a volume that was never mounted still fails startup instead of leaving a
+//! replica ready and undeclared for ever. This needs the volume to mount the whole ConfigMap (no
+//! `items` naming the key, or `optional`): with `items` naming a removed key, the kubelet does not
+//! start the pod.
 //!
-//! Withdrawing a pool (D-PRL-02, SRD PRL-02): a declaration file that disappears (missing on two
-//! polls in a row, about 10 s) is a deleted declaration, and every replica sends `withdraw`, which
-//! removes the pool from Stargate at once. When the file is mounted from a ConfigMap, delete the
-//! declaration by removing its key from the ConfigMap (the kubelet then removes the file from every
-//! replica's mount). Deleting the whole ConfigMap usually leaves the mounted file in place: nothing
-//! is withdrawn, and the pool leaves Stargate only when its proxies stop, through the lease. A
-//! replica's own shutdown never withdraws the pool.
-//!
-//! Rejoining (D-PRL-02): `withdraw` carries the declaration's `generation`, and Stargate refuses
-//! older generations of a withdrawn pool. The frontend keeps reading the file after a withdraw:
-//! when it comes back with a higher `generation` (strictly higher; after withdrawing a
-//! declaration without one, any generation), the declaration was recreated: the pool is
-//! announced again in full and the tunnels are dialed again, without a restart, and `/health`
-//! stays ready throughout (the first-join gate applies only to a new process). With the same, a
-//! lower or no `generation`, the pool stays withdrawn (logged once per change of the file) until
-//! a higher generation arrives or the process restarts. A replica also withdraws when Stargate
-//! refuses its announcement with `pool withdrawn` (a sibling replica read the deletion first);
-//! it then closes its tunnels and follows the same rule.
+//! Deleting a pool (D-PRL-02, SRD PRL-02): the pool relay reads the deletion and sends
+//! `withdraw`. A frontend whose declaration file disappears (missing on two polls in a row, about
+//! 10 s) closes its tunnels after draining them and keeps serving direct clients; when a valid
+//! declaration appears again it dials again, whatever its generation (Stargate fences a withdrawn
+//! pool by the relay's announcements, not by the proxies' tunnels). When the file is mounted from
+//! a ConfigMap, delete the declaration by removing its key (the kubelet then removes the file);
+//! deleting the whole ConfigMap usually leaves the mounted file in place.
 //!
 //! The declaration has no desired state (SDD 0.62: D-PRL-06 retired). Drains are managed top-down:
-//! Stargate holds them from the L2 control plane and sends the pool's drain on each control
-//! stream (D-SG-23); the frontend reports its models draining to that Stargate replica and keeps
-//! serving what reaches it (`super::start`). Files rendered earlier carry
-//! `"desired_state": "active"`; pool-link accepts and ignores `desired_state`,
-//! `drain_started_unix_ms` and `drain_deadline_unix_ms` with any value, so they keep loading, and
-//! a `draining` value there drains nothing.
+//! Stargate holds them from the L2 control plane and sends the pool's drain on the relay's control
+//! streams (D-SG-23), so the frontend sees no pool drain and keeps serving what reaches it. Files
+//! rendered earlier carry `"desired_state": "active"`; pool-link accepts and ignores
+//! `desired_state`, `drain_started_unix_ms` and `drain_deadline_unix_ms` with any value.
 //!
 //! Design note (D-PRL-01, D-DEP-01): the SDD leaves the file format open; JSON is used because both
 //! proxies already link `serde_json` and a Helm value renders to it with `toJson`.
 
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -140,6 +141,7 @@ use dynamo_pool_link::auth::TokenProvider;
 use dynamo_pool_link::client::{ReplicaTarget, TlsTrust, TunnelClientConfig, TunnelError};
 use dynamo_pool_link::control::{DeclarationFileError, PoolDeclaration, read_declaration};
 use dynamo_pool_link::discovery::{DiscoveryConfig, DiscoveryError, SeedTrust};
+use dynamo_pool_link::feed::{FeedError, FeedServerTls, ServiceAccountName};
 use dynamo_pool_link::names::BackendKind;
 
 /// `--l2-discovery-seed`: URL of the L2 environment's replica list.
@@ -160,9 +162,17 @@ pub const DYN_L2_TLS_SERVER_NAME: &str = "DYN_L2_TLS_SERVER_NAME";
 pub const DYN_L2_TLS_INSECURE: &str = "DYN_L2_TLS_INSECURE";
 /// `--l2-input-tps-capacity`: this replica's prefill capacity, input tokens per second.
 pub const DYN_L2_INPUT_TPS_CAPACITY: &str = "DYN_L2_INPUT_TPS_CAPACITY";
+/// `--l2-feed-listen`: where the accounting feed listens (a port or a socket address).
+pub const DYN_L2_FEED_LISTEN: &str = "DYN_L2_FEED_LISTEN";
+/// `--l2-feed-cert-path`: PEM certificate chain of the feed port.
+pub const DYN_L2_FEED_CERT_PATH: &str = "DYN_L2_FEED_CERT_PATH";
+/// `--l2-feed-key-path`: PEM private key of the feed port's certificate.
+pub const DYN_L2_FEED_KEY_PATH: &str = "DYN_L2_FEED_KEY_PATH";
+/// `--l2-feed-relay-account`: the pool relay's service account, `<namespace>/<name>`.
+pub const DYN_L2_FEED_RELAY_ACCOUNT: &str = "DYN_L2_FEED_RELAY_ACCOUNT";
 
 /// Every L2 variable, in the order of the module table.
-pub const L2_ENV_VARS: [&str; 9] = [
+pub const L2_ENV_VARS: [&str; 13] = [
     DYN_L2_DISCOVERY_SEED,
     DYN_L2_SEED,
     DYN_L2_POOL_CONFIG,
@@ -172,7 +182,14 @@ pub const L2_ENV_VARS: [&str; 9] = [
     DYN_L2_TLS_SERVER_NAME,
     DYN_L2_TLS_INSECURE,
     DYN_L2_INPUT_TPS_CAPACITY,
+    DYN_L2_FEED_LISTEN,
+    DYN_L2_FEED_CERT_PATH,
+    DYN_L2_FEED_KEY_PATH,
+    DYN_L2_FEED_RELAY_ACCOUNT,
 ];
+
+/// The address the feed binds when `--l2-feed-listen` is a bare port.
+const DEFAULT_FEED_HOST: std::net::Ipv4Addr = std::net::Ipv4Addr::UNSPECIFIED;
 
 /// Kubernetes pod UID, if the pod spec exposes it through the downward API.
 const POD_UID: &str = "POD_UID";
@@ -198,6 +215,9 @@ pub enum L2ConfigError {
     /// The pool declaration file cannot be read or is not a valid declaration.
     #[error(transparent)]
     Declaration(#[from] DeclarationFileError),
+    /// The feed's certificate or key was refused.
+    #[error("invalid L2 feed setting: {0}")]
+    Feed(#[from] FeedError),
     /// The seed, server name or trust bundle was refused by the tunnel client.
     #[error("invalid L2 tunnel setting: {0}")]
     Tunnel(#[from] TunnelError),
@@ -230,6 +250,14 @@ pub struct L2Settings {
     /// `DYN_L2_INPUT_TPS_CAPACITY`, input tokens per second. A variable that is not a number
     /// reads as NaN, which [`Self::resolve`] refuses.
     pub input_tps_capacity: Option<f64>,
+    /// `DYN_L2_FEED_LISTEN`: a port or a socket address.
+    pub feed_listen: Option<String>,
+    /// `DYN_L2_FEED_CERT_PATH`.
+    pub feed_cert_path: Option<PathBuf>,
+    /// `DYN_L2_FEED_KEY_PATH`.
+    pub feed_key_path: Option<PathBuf>,
+    /// `DYN_L2_FEED_RELAY_ACCOUNT`: `<namespace>/<name>`.
+    pub feed_relay_account: Option<String>,
 }
 
 impl L2Settings {
@@ -254,6 +282,10 @@ impl L2Settings {
                 .map(|value| value.trim().to_owned())
                 .filter(|value| !value.is_empty())
                 .map(|value| value.parse().unwrap_or(f64::NAN)),
+            feed_listen: lookup(DYN_L2_FEED_LISTEN),
+            feed_cert_path: lookup(DYN_L2_FEED_CERT_PATH).map(PathBuf::from),
+            feed_key_path: lookup(DYN_L2_FEED_KEY_PATH).map(PathBuf::from),
+            feed_relay_account: lookup(DYN_L2_FEED_RELAY_ACCOUNT),
         }
         .normalized()
     }
@@ -287,6 +319,10 @@ impl L2Settings {
             tls_server_name: text(self.tls_server_name),
             tls_insecure: self.tls_insecure,
             input_tps_capacity: self.input_tps_capacity,
+            feed_listen: text(self.feed_listen),
+            feed_cert_path: path(self.feed_cert_path),
+            feed_key_path: path(self.feed_key_path),
+            feed_relay_account: text(self.feed_relay_account),
         }
     }
 
@@ -439,8 +475,9 @@ impl L2Settings {
             );
         }
 
-        let replica_id = match &self.replica_id {
-            Some(replica_id) => replica_id.clone(),
+        let feed = self.resolve_feed()?;
+        let (replica_id, from_hostname) = match &self.replica_id {
+            Some(replica_id) => (replica_id.clone(), false),
             None => default_replica_id(&lookup).ok_or_else(|| {
                 L2ConfigError::Invalid(format!(
                     "no replica ID: set --l2-replica-id ({DYN_L2_REPLICA_ID}), {POD_UID} or \
@@ -448,6 +485,24 @@ impl L2Settings {
                 ))
             })?,
         };
+        // D-PXY-15 (SRD PXY-07, PRL-07): the relay's roster keys on the pod UID, and the feed
+        // client refuses a proxy whose replica ID is another one.
+        if from_hostname {
+            if feed.is_some() {
+                return invalid(format!(
+                    "the L2 accounting feed needs the pod UID as this replica's ID: set \
+                     {POD_UID} from the downward API (metadata.uid), or --l2-replica-id \
+                     ({DYN_L2_REPLICA_ID}) to it; the pool relay keys its roster on the \
+                     EndpointSlice's targetRef.uid, so a frontend known by its hostname is never \
+                     read"
+                ));
+            }
+            tracing::warn!(
+                %replica_id,
+                "the L2 replica ID falls back to the hostname ({POD_UID} is not set): use it for \
+                 development only"
+            );
+        }
 
         let target = match seed {
             Seed::Replica(target) => L2Target::Replica(target),
@@ -479,18 +534,18 @@ impl L2Settings {
         }
 
         // D-PRL-01 (SRD PRL-01, DSC-04), D-DEP-01 (SRD PRC-03): pool-link's bounded reader, with
-        // the `poolHello` size check.
+        // the `poolHello` size check (the relay announces this same file).
         // D-PRL-02 (SRD PRL-02, DSC-07): a file that does not exist yet, in a directory that
-        // does (a ConfigMap volume without the key), starts the frontend withdrawn; a missing
-        // directory (a mistyped path, a volume that was never mounted), and any other read or
-        // parse error, fails startup.
+        // does (a ConfigMap volume without the key), starts the frontend without one, dialing
+        // nothing; a missing directory (a mistyped path, a volume that was never mounted), and any
+        // other read or parse error, fails startup.
         let pool = match read_declaration(pool_path, BackendKind::Dynamo, &replica_id) {
             Ok(read) => {
                 if !read.unknown_features.is_empty() {
                     tracing::warn!(
                         unknown = ?read.unknown_features,
-                        "L2 pool declaration names features this build does not know; they are \
-                         not announced"
+                        "L2 pool declaration names features this build does not know; the pool \
+                         relay does not announce them"
                     );
                 }
                 Some(read.declaration)
@@ -501,9 +556,8 @@ impl L2Settings {
                     path = %pool_path.display(),
                     dir = %dir.display(),
                     "the L2 pool declaration {} does not exist yet, but its directory {} does; \
-                     the frontend starts withdrawn: it announces nothing and dials no Stargate \
-                     replica until a valid declaration appears at {}, and serves direct HTTP \
-                     clients meanwhile",
+                     the frontend dials no Stargate replica until a valid declaration appears \
+                     at {}, and serves direct HTTP clients meanwhile",
                     pool_path.display(),
                     dir.display(),
                     pool_path.display(),
@@ -520,8 +574,90 @@ impl L2Settings {
             token,
             tls,
             input_tps_capacity: self.input_tps_capacity,
+            feed,
         }))
     }
+
+    // D-PXY-15 (SRD PXY-07, PRL-07, PRL-10), D-SEC-02 (SRD SEC-L2-02): the feed port, all four
+    // settings or none.
+    /// The feed settings, checked and with the certificate read; `None` when none is set (the
+    /// frontend then has no feed, logged at `warn`). Fails when only some are set, when the
+    /// address, the account, the certificate or the key does not parse, or a file cannot be read.
+    fn resolve_feed(&self) -> Result<Option<L2FeedConfig>, L2ConfigError> {
+        let invalid = |message: String| Err(L2ConfigError::Invalid(message));
+        match (
+            &self.feed_listen,
+            &self.feed_cert_path,
+            &self.feed_key_path,
+            &self.feed_relay_account,
+        ) {
+            (None, None, None, None) => {
+                tracing::warn!(
+                    "no L2 accounting feed ({DYN_L2_FEED_LISTEN}, {DYN_L2_FEED_CERT_PATH}, \
+                     {DYN_L2_FEED_KEY_PATH}, {DYN_L2_FEED_RELAY_ACCOUNT}): the pool relay cannot \
+                     read this replica, so Stargate sees no load for it and the pool totals stay \
+                     absent"
+                );
+                Ok(None)
+            }
+            (Some(listen), Some(cert_path), Some(key_path), Some(account)) => {
+                let Some(listen_addr) = parse_feed_listen(listen) else {
+                    return invalid(format!(
+                        "--l2-feed-listen ({DYN_L2_FEED_LISTEN}) must be a port or a socket \
+                         address, not {listen:?}"
+                    ));
+                };
+                let relay_account = account.parse::<ServiceAccountName>().map_err(|error| {
+                    L2ConfigError::Invalid(format!(
+                        "--l2-feed-relay-account ({DYN_L2_FEED_RELAY_ACCOUNT}): {error}"
+                    ))
+                })?;
+                let read = |what: &'static str, path: &PathBuf| {
+                    std::fs::read(path).map_err(|source| L2ConfigError::Read {
+                        what,
+                        path: path.clone(),
+                        source,
+                    })
+                };
+                let cert = read("L2 feed certificate", cert_path)?;
+                let key = read("L2 feed key", key_path)?;
+                let tls = FeedServerTls::from_pem(&cert, &key)?;
+                Ok(Some(L2FeedConfig {
+                    listen_addr,
+                    tls,
+                    relay_account,
+                }))
+            }
+            _ => invalid(format!(
+                "the L2 accounting feed needs all of --l2-feed-listen ({DYN_L2_FEED_LISTEN}), \
+                 --l2-feed-cert-path ({DYN_L2_FEED_CERT_PATH}), --l2-feed-key-path \
+                 ({DYN_L2_FEED_KEY_PATH}) and --l2-feed-relay-account \
+                 ({DYN_L2_FEED_RELAY_ACCOUNT}), or none"
+            )),
+        }
+    }
+}
+
+/// `--l2-feed-listen`: a bare port binds [`DEFAULT_FEED_HOST`]; anything else must be a socket
+/// address. Port 0 picks a free port (tests).
+fn parse_feed_listen(value: &str) -> Option<SocketAddr> {
+    if let Ok(port) = value.parse::<u16>() {
+        return Some(SocketAddr::from((DEFAULT_FEED_HOST, port)));
+    }
+    value.parse().ok()
+}
+
+// D-PXY-15 (SRD PXY-07, PRL-07, PRL-10): the feed port's settings, checked.
+/// The accounting feed's settings, checked and with the certificate read. The replica ID and
+/// incarnation the feed reports under are the tunnel client's ([`L2Config::client_config`]).
+#[derive(Debug, Clone)]
+pub struct L2FeedConfig {
+    /// Where the feed listens.
+    pub listen_addr: SocketAddr,
+    /// The feed port's certificate and key.
+    pub tls: FeedServerTls,
+    /// The pool relay's service account: the only identity allowed to read the feed.
+    pub relay_account: ServiceAccountName,
 }
 
 /// The directory the declaration file is in: a ConfigMap volume's mount point exists even when
@@ -543,20 +679,24 @@ enum Seed<'a> {
     Replica(ReplicaTarget),
 }
 
-/// `POD_UID`, else `HOSTNAME`, else `/etc/hostname`; blank values are skipped.
-fn default_replica_id(lookup: &impl Fn(&str) -> Option<String>) -> Option<String> {
+/// `POD_UID`, else `HOSTNAME`, else `/etc/hostname`; blank values are skipped. The flag is
+/// whether the ID came from a hostname.
+fn default_replica_id(lookup: &impl Fn(&str) -> Option<String>) -> Option<(String, bool)> {
     let nonblank = |value: String| {
         let value = value.trim().to_owned();
         (!value.is_empty()).then_some(value)
     };
-    lookup(POD_UID)
+    if let Some(pod_uid) = lookup(POD_UID).and_then(nonblank) {
+        return Some((pod_uid, false));
+    }
+    lookup(HOSTNAME)
         .and_then(nonblank)
-        .or_else(|| lookup(HOSTNAME).and_then(nonblank))
         .or_else(|| {
             std::fs::read_to_string("/etc/hostname")
                 .ok()
                 .and_then(nonblank)
         })
+        .map(|hostname| (hostname, true))
 }
 
 // D-DSC-02 (SRD DSC-02), D-PXY-01 (SRD PXY-01): where the tunnels go.
@@ -577,7 +717,7 @@ pub struct L2Config {
     /// The Stargate replicas to dial.
     pub target: L2Target,
     /// The pool declaration, validated; `None` when the file did not exist (the frontend then
-    /// starts withdrawn, and joins when a valid declaration appears in [`Self::pool_path`]).
+    /// dials nothing until a valid declaration appears in [`Self::pool_path`]).
     pub pool: Option<PoolDeclaration>,
     /// The declaration file, watched for changes and deletion while the tunnel runs.
     pub pool_path: PathBuf,
@@ -589,6 +729,8 @@ pub struct L2Config {
     pub tls: TlsTrust,
     /// This replica's prefill capacity, input tokens per second (positive and finite).
     pub input_tps_capacity: Option<f64>,
+    /// The accounting feed, if configured (D-PXY-15).
+    pub feed: Option<L2FeedConfig>,
 }
 
 impl L2Config {
@@ -879,8 +1021,8 @@ mod tests {
     }
 
     // D-PRL-02 (SRD PRL-02, DSC-07), D-PRL-01 (SRD PRL-01, DSC-04): a declaration file that does
-    // not exist yet, in a directory that does, resolves without a declaration (the frontend starts
-    // withdrawn); its path is kept.
+    // not exist yet, in a directory that does, resolves without a declaration (the frontend dials
+    // nothing until one appears); its path is kept.
     #[test]
     fn a_missing_declaration_resolves_without_one() {
         let dir = tempfile::tempdir().unwrap();
@@ -1007,5 +1149,121 @@ mod tests {
         assert_eq!(settings.pool_config, Some(raw));
         assert_eq!(settings.token_file, Some(PathBuf::from("/token")));
         assert_eq!(settings.tls_ca_path, None);
+    }
+
+    /// A certificate and key for the feed, as PEM files.
+    fn feed_files() -> (tempfile::NamedTempFile, tempfile::NamedTempFile) {
+        let certified =
+            rcgen::generate_simple_self_signed(vec!["pool-a-frontend.team-a.svc".to_owned()])
+                .unwrap();
+        (
+            pool_file(&certified.cert.pem()),
+            pool_file(&certified.key_pair.serialize_pem()),
+        )
+    }
+
+    // D-PXY-15 (SRD PXY-07, PRL-07), D-SEC-02 (SRD SEC-L2-02): the feed's four settings resolve
+    // together, with the certificate read and the relay account parsed; a bare port binds every
+    // IPv4 address.
+    #[test]
+    fn the_feed_resolves_with_its_four_settings() {
+        let pool = pool_file(POOL);
+        let (cert, key) = feed_files();
+        let resolve = |listen: &str| {
+            L2Settings::from_lookup(lookup(&[
+                (DYN_L2_SEED, "127.0.0.1:4433"),
+                (DYN_L2_POOL_CONFIG, pool.path().to_str().unwrap()),
+                (DYN_L2_TLS_INSECURE, "1"),
+                (DYN_L2_REPLICA_ID, "pod-1"),
+                (DYN_L2_FEED_LISTEN, listen),
+                (DYN_L2_FEED_CERT_PATH, cert.path().to_str().unwrap()),
+                (DYN_L2_FEED_KEY_PATH, key.path().to_str().unwrap()),
+                (DYN_L2_FEED_RELAY_ACCOUNT, "team-a/pool-a-relay"),
+            ]))
+            .resolve(lookup(&[]))
+        };
+        let feed = resolve("4434").unwrap().unwrap().feed.unwrap();
+        assert_eq!(feed.listen_addr, "0.0.0.0:4434".parse().unwrap());
+        assert_eq!(
+            feed.relay_account,
+            ServiceAccountName::new("team-a", "pool-a-relay")
+        );
+        assert_eq!(feed.tls.cert_chain.len(), 1);
+        let feed = resolve("[::]:4434").unwrap().unwrap().feed.unwrap();
+        assert_eq!(feed.listen_addr, "[::]:4434".parse().unwrap());
+        let error = resolve("feed-port").unwrap_err().to_string();
+        assert!(error.contains("--l2-feed-listen"), "{error}");
+    }
+
+    // D-PXY-15 (SRD PXY-07): no feed setting is a frontend without a feed; some of them is a
+    // configuration error; a bad account or certificate fails startup.
+    #[test]
+    fn the_feed_settings_go_together() {
+        let pool = pool_file(POOL);
+        let (cert, key) = feed_files();
+        let base = [
+            (DYN_L2_SEED, "127.0.0.1:4433"),
+            (DYN_L2_POOL_CONFIG, pool.path().to_str().unwrap()),
+            (DYN_L2_TLS_INSECURE, "1"),
+            (DYN_L2_REPLICA_ID, "pod-1"),
+        ];
+        let resolve = |extra: &[(&str, &str)]| {
+            let mut vars = base.to_vec();
+            vars.extend_from_slice(extra);
+            L2Settings::from_lookup(lookup(&vars)).resolve(lookup(&[]))
+        };
+        assert!(resolve(&[]).unwrap().unwrap().feed.is_none());
+        let error = resolve(&[(DYN_L2_FEED_LISTEN, "4434")])
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("or none"), "{error}");
+        let full = [
+            (DYN_L2_FEED_LISTEN, "4434"),
+            (DYN_L2_FEED_CERT_PATH, cert.path().to_str().unwrap()),
+            (DYN_L2_FEED_KEY_PATH, key.path().to_str().unwrap()),
+        ];
+        let mut bad_account = full.to_vec();
+        bad_account.push((DYN_L2_FEED_RELAY_ACCOUNT, "pool-a-relay"));
+        let error = resolve(&bad_account).unwrap_err().to_string();
+        assert!(error.contains("--l2-feed-relay-account"), "{error}");
+        let mut bad_key = full.to_vec();
+        bad_key[2] = (DYN_L2_FEED_KEY_PATH, cert.path().to_str().unwrap());
+        bad_key.push((DYN_L2_FEED_RELAY_ACCOUNT, "team-a/pool-a-relay"));
+        assert!(matches!(resolve(&bad_key), Err(L2ConfigError::Feed(_))));
+    }
+
+    // D-PXY-15 (SRD PXY-07, PRL-07): with the feed, the replica ID must be the pod UID (or set
+    // explicitly): the relay's roster keys on it, so the hostname fallback is refused.
+    #[test]
+    fn the_feed_needs_the_pod_uid() {
+        let pool = pool_file(POOL);
+        let (cert, key) = feed_files();
+        let resolve = |env: &[(&str, &str)], explicit: Option<&str>| {
+            let mut vars = vec![
+                (DYN_L2_SEED, "127.0.0.1:4433"),
+                (DYN_L2_POOL_CONFIG, pool.path().to_str().unwrap()),
+                (DYN_L2_TLS_INSECURE, "1"),
+                (DYN_L2_FEED_LISTEN, "4434"),
+                (DYN_L2_FEED_CERT_PATH, cert.path().to_str().unwrap()),
+                (DYN_L2_FEED_KEY_PATH, key.path().to_str().unwrap()),
+                (DYN_L2_FEED_RELAY_ACCOUNT, "team-a/pool-a-relay"),
+            ];
+            if let Some(explicit) = explicit {
+                vars.push((DYN_L2_REPLICA_ID, explicit));
+            }
+            L2Settings::from_lookup(lookup(&vars)).resolve(lookup(env))
+        };
+        let error = resolve(&[(HOSTNAME, "frontend-0")], None)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(POD_UID), "{error}");
+        let config = resolve(&[(POD_UID, "uid-1"), (HOSTNAME, "frontend-0")], None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(config.replica_id, "uid-1");
+        let config = resolve(&[(HOSTNAME, "frontend-0")], Some("uid-2"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(config.replica_id, "uid-2");
     }
 }

@@ -2498,9 +2498,10 @@ class L2Args:
     The fields mirror the frontend's ``--l2-*`` flags. With no ``discovery_seed``,
     ``seed`` or ``pool_config`` L2 stays off. ``discovery_seed`` (the environment's
     replica list) and ``seed`` (one Stargate replica) are mutually exclusive.
-    Settings passed here win over the ``DYN_L2_*`` variables. Requesting L2 from a
-    wheel built without the ``l2`` Cargo feature raises ``ValueError`` in
-    ``run_input``.
+    Settings passed here win over the ``DYN_L2_*`` variables. The four ``feed_*``
+    settings (the accounting feed the pool relay reads) go together: all or none.
+    Requesting L2 from a wheel built without the ``l2`` Cargo feature raises
+    ``ValueError`` in ``run_input``.
     """
 
     def __init__(
@@ -2514,6 +2515,10 @@ class L2Args:
         tls_insecure: bool = False,
         discovery_seed: Optional[str] = None,
         input_tps_capacity: Optional[float] = None,
+        feed_listen: Optional[str] = None,
+        feed_cert_path: Optional[str] = None,
+        feed_key_path: Optional[str] = None,
+        feed_relay_account: Optional[str] = None,
     ) -> None: ...
 
 def run_input(

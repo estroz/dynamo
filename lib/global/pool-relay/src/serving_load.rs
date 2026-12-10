@@ -16,7 +16,8 @@
 //! load window.
 
 mod frontend;
-mod roster;
+// Also read by `crate::serving_state` (the separate L2 relay's state source).
+pub(crate) mod roster;
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};

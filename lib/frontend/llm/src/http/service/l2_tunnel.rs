@@ -42,12 +42,20 @@
 //! - SDD 3.5, D-PXY-06 (SRD PXY-09, MDL-09): a draining frontend answers every new tunnel request
 //!   with pool-link's `draining` refusal before the router; the tunnel client does the same for
 //!   streams that arrive after its own shutdown started.
-//! - SRD BKD-02 (stop work on cancellation): when Stargate stops or resets the stream, the router
-//!   future or the response body is dropped, which cancels the request exactly as an HTTP client
-//!   disconnect does (`dynamo_http_server::disconnect`). The same happens when one response write
-//!   waits longer than the write-idle timeout (`DYN_HTTP_WRITE_IDLE_TIMEOUT_SECS`, default 120 s,
-//!   the HTTP listener's bound on a stalled client): a Stargate that stops reading without
-//!   stopping the stream cannot hold the request, its engine context and its KV cache.
+//! - SDD 3.2, D-SG-05 (SRD ING-10; also BKD-02, stop work on cancellation): when Stargate stops
+//!   or resets the stream, the router future or the response body is dropped, which cancels the
+//!   request exactly as an HTTP client disconnect does (`dynamo_http_server::disconnect`). The
+//!   same happens when one response write waits longer than the write-idle timeout
+//!   (`DYN_HTTP_WRITE_IDLE_TIMEOUT_SECS`, default 120 s, the HTTP listener's bound on a stalled
+//!   client): a Stargate that stops reading without stopping the stream cannot hold the request,
+//!   its engine context and its KV cache.
+//! - SDD 3.2, D-SG-03 (SRD ING-09, OVL-04): Stargate's first-byte deadline,
+//!   `x-stargate-deadline-ms` (absolute Unix milliseconds), read before pool-link's header policy
+//!   strips it (`StargateDeadline`). A deadline that has passed is answered with a 504
+//!   `upstream_timeout` before the router is called; otherwise the router future is dropped at
+//!   the deadline if the frontend has not produced its response head by then, which cancels the
+//!   engine request, and Stargate gets the same 504. A malformed value is a 400
+//!   `invalid_request`. Without the header nothing changes (released Stargates).
 //!
 //! # Compatibility kept
 //!
@@ -77,11 +85,17 @@
 //! - Design note (D-PXY-03): the frontend sets no `Retry-After` on 529, 429 or 503, so the
 //!   retry-after of a mapped transient refusal is [`DEFAULT_REFUSAL_RETRY_AFTER_MS`], the value
 //!   pool-link's `draining` refusal uses.
-//! - Not here: Pylon's first-output and between-chunk timeouts (D-PXY-10) and cancelling at
-//!   `x-stargate-deadline-ms` (D-SG-03).
+//! - Design note (D-SG-03): the deadline bounds the wait for the response head only, as Pylon's
+//!   (`EngineDeadline` in nvcf `pylon-lib`, the same contract): it is the caller's first-byte
+//!   deadline. The frontend's streaming handlers commit their head after peeking the first
+//!   backend event (`DYN_HTTP_PRE_COMMIT_ERROR_PEEK_MS`), so an engine that queues before its
+//!   first token is bounded too, up to that peek. The deadline is wall-clock time from Stargate's
+//!   host: a clock ahead of Stargate's cancels early by the skew, which NTP keeps to
+//!   milliseconds; Stargate enforces the same deadline on its own clock.
+//! - Not here: Pylon's first-output and between-chunk timeouts (D-PXY-10).
 
 use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::body::Body;
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Request, StatusCode, Uri, Version};
@@ -383,6 +397,25 @@ impl TunnelHandler for FrontendTunnelHandler {
             }
         };
 
+        // D-SG-03 (SRD ING-09): Stargate's deadline, read before the header policy strips it; a
+        // deadline already past never reaches the router.
+        let deadline = match StargateDeadline::from_headers(&head.headers, SystemTime::now()) {
+            Ok(deadline) => deadline,
+            Err(error) => {
+                drop(body);
+                let answer =
+                    invalid_request(request_id.as_deref(), model.as_deref(), &error.to_string());
+                return self.send_complete(response, answer).await;
+            }
+        };
+        if let Some(deadline) = deadline
+            && deadline.has_passed()
+        {
+            drop(body);
+            let answer = deadline.timeout(request_id.as_deref(), model.as_deref());
+            return self.send_complete(response, answer).await;
+        }
+
         let engine_request =
             match engine_request(&head, tunnel_body(body), rank, self.priority_ceiling) {
                 Ok(engine_request) => engine_request,
@@ -393,11 +426,23 @@ impl TunnelHandler for FrontendTunnelHandler {
                 }
             };
 
-        // BKD-02: Stargate cancelled before the head; dropping the router future cancels the
-        // request as an HTTP disconnect does.
+        // D-SG-05 (SRD ING-10): Stargate cancelled before the head; dropping the router future
+        // cancels the request as an HTTP disconnect does (BKD-02). D-SG-03 (SRD ING-09): so does
+        // Stargate's deadline, answered with a 504 `upstream_timeout`.
         let routed = tokio::select! {
             biased;
             () = response.stopped() => return Err(cancelled()),
+            () = StargateDeadline::reached(deadline) => {
+                let deadline = deadline.expect("reached only with a deadline");
+                tracing::warn!(
+                    request_id = request_id.as_deref().unwrap_or_default(),
+                    model = model.as_deref().unwrap_or_default(),
+                    deadline_unix_ms = deadline.unix_ms,
+                    "L2 tunnel: no response head before Stargate's deadline; request cancelled"
+                );
+                let answer = deadline.timeout(request_id.as_deref(), model.as_deref());
+                return self.send_complete(response, answer).await;
+            }
             routed = self.router.clone().oneshot(engine_request) => routed,
         };
         let routed = match routed {
@@ -450,6 +495,68 @@ impl TunnelHandler for FrontendTunnelHandler {
 
 fn cancelled() -> HandlerError {
     "request cancelled by Stargate".into()
+}
+
+// D-SG-03 (SRD ING-09, OVL-04): Stargate's first-byte deadline, on the runtime's clock.
+/// `x-stargate-deadline-ms` (absolute Unix milliseconds, Stargate's wall clock), placed on the
+/// runtime's monotonic clock when the request arrived. Compatibility kept: the contract and the
+/// answer are Pylon's (`EngineDeadline`, nvcf `pylon-lib/src/quic_http_tunnel/core.rs`), so both
+/// pool kinds time out alike.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct StargateDeadline {
+    /// The deadline, Unix milliseconds, as Stargate sent it.
+    unix_ms: u64,
+    /// The same instant on the runtime's clock.
+    at: tokio::time::Instant,
+}
+
+impl StargateDeadline {
+    /// The deadline in `inbound`, if any, placed on the runtime clock against the wall clock
+    /// `now`. A malformed header is an error (pool-link `headers::parse_deadline_ms`).
+    pub(crate) fn from_headers(
+        inbound: &HeaderMap,
+        now: SystemTime,
+    ) -> Result<Option<Self>, headers::RequiredHeaderError> {
+        let Some(unix_ms) = headers::parse_deadline_ms(inbound)? else {
+            return Ok(None);
+        };
+        let now_ms = now.duration_since(UNIX_EPOCH).map_or(0, |since| {
+            u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
+        });
+        let remaining = Duration::from_millis(unix_ms.saturating_sub(now_ms));
+        Ok(Some(Self {
+            unix_ms,
+            at: tokio::time::Instant::now() + remaining,
+        }))
+    }
+
+    /// Whether the deadline has passed.
+    pub(crate) fn has_passed(&self) -> bool {
+        tokio::time::Instant::now() >= self.at
+    }
+
+    /// Completes at `deadline`; never without one.
+    async fn reached(deadline: Option<Self>) {
+        match deadline {
+            Some(deadline) => tokio::time::sleep_until(deadline.at).await,
+            None => std::future::pending().await,
+        }
+    }
+
+    /// The 504 `upstream_timeout` answer at the deadline (pool-link's L2 error, as Pylon's).
+    fn timeout(&self, request_id: Option<&str>, model: Option<&str>) -> ErrorResponse {
+        let detail = format!(
+            "no response before the request deadline ({} Unix ms)",
+            self.unix_ms
+        );
+        l2_error_response(
+            ErrorCode::UpstreamTimeout,
+            request_id,
+            model,
+            Some(&detail),
+            None,
+        )
+    }
 }
 
 // D-PXY-12 (SRD ING-11, PXY-06), D-API-03 (SRD ING-06): a malformed tunnel request is the
@@ -675,5 +782,31 @@ mod tests {
         );
         assert_eq!(request_model(&head("/", &[("x-model", " ")]).headers), None);
         assert_eq!(request_model(&head("/", &[]).headers), None);
+    }
+
+    // D-SG-03 (SRD ING-09): the deadline is placed against the wall clock; a past one has passed,
+    // a malformed one is an error, an absent one is none.
+    #[tokio::test]
+    async fn stargate_deadlines_parse_against_the_wall_clock() {
+        let now = UNIX_EPOCH + Duration::from_millis(1_000_000);
+        let parse = |value: Option<&str>| {
+            let mut headers = HeaderMap::new();
+            if let Some(value) = value {
+                headers.insert(
+                    "x-stargate-deadline-ms",
+                    HeaderValue::from_str(value).unwrap(),
+                );
+            }
+            StargateDeadline::from_headers(&headers, now)
+        };
+        assert!(parse(None).unwrap().is_none());
+        assert!(parse(Some("999999")).unwrap().unwrap().has_passed());
+        let later = parse(Some("1060000")).unwrap().unwrap();
+        assert!(!later.has_passed());
+        assert!(later.at > tokio::time::Instant::now() + Duration::from_secs(59));
+        assert!(parse(Some("soon")).is_err());
+        let answer = later.timeout(Some("req-1"), Some("model-a"));
+        assert_eq!(answer.status, StatusCode::GATEWAY_TIMEOUT);
+        assert_eq!(answer.headers["x-stargate-error-code"], "upstream_timeout");
     }
 }

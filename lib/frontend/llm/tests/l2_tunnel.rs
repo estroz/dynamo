@@ -9,8 +9,13 @@
 //! started: every request reaches the frontend through the tunnel handler only. The entrypoint
 //! wiring (listener, drain, graceful guard) is `l2_entrypoint.rs`.
 //!
-//! Covers D-PXY-01, D-PXY-02, D-PXY-03, D-PXY-05, D-PXY-06, D-PXY-07, D-PXY-08, D-PXY-12 and
-//! D-API-10; build with `--features l2`:
+//! A test relay replica (`common/l2_feed.rs`, pool-link's feed client) reads the frontend's
+//! accounting feed (D-PXY-15). Since the separate relay (D-PRL-09) the frontend opens no control
+//! stream: the pool's announcement and membership are the relay binary's
+//! (`lib/global/l2-relay`), tested there.
+//!
+//! Covers D-PXY-01, D-PXY-02, D-PXY-03, D-PXY-05, D-PXY-06, D-PXY-07, D-PXY-08, D-PXY-12,
+//! D-PXY-15, D-SG-03, D-SG-05 and D-API-10; build with `--features l2`:
 //!
 //! ```text
 //! cargo test -p dynamo-llm --features l2 --test l2_tunnel
@@ -18,6 +23,9 @@
 
 #![cfg(feature = "l2")]
 
+#[allow(dead_code)]
+#[path = "common/l2_feed.rs"]
+mod l2_feed;
 #[allow(dead_code)]
 #[path = "common/l2_frontend.rs"]
 mod l2_frontend;
@@ -27,7 +35,7 @@ mod l2_stargate;
 
 use std::collections::BTreeMap;
 use std::sync::atomic::Ordering;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use dynamo_llm::l2::{
@@ -35,17 +43,18 @@ use dynamo_llm::l2::{
 };
 use dynamo_pool_link::client::{ReplicaStatus, TunnelClient};
 use dynamo_pool_link::control::PoolDeclaration;
+use dynamo_pool_link::feed::FeedState;
 use dynamo_pool_link::names::BackendKind;
 use dynamo_pool_link::refusal::RefusalScope;
 use dynamo_pool_link::state::ModelStatus;
-use dynamo_pool_link::wire::control::{ControlFrame, Drain};
 use dynamo_pool_link::wire::{self, RecvBodyFrame};
+use l2_feed::{FeedCert, TestRelay, feed_cert, test_feed};
 use l2_frontend::{
     DEADLINE_MODEL, ECHO_MODEL, Frontend, NOT_FOUND_MODEL, OVERLOADED_MODEL, SILENT_MODEL, Seen,
     UNAVAILABLE_MODEL, frontend, get, within,
 };
 use l2_stargate::{
-    ControlPeer, REPLICA_ID, SERVER_NAME, TestStargate, assert_draining_refusal,
+    REPLICA_ID, SERVER_NAME, TestStargate, assert_draining_refusal, assert_no_control_stream,
     assert_no_internal_headers, chat, chat_body, read_head, read_response, refuse_handshake,
     send_request, stargate_headers, streamed_content, tunnel_headers,
 };
@@ -82,23 +91,12 @@ async fn wait_connected(tunnel: &L2Tunnel) {
         .unwrap();
 }
 
-/// Waits until a Stargate replica counts the tunnel's replica a member.
-async fn wait_member(tunnel: &L2Tunnel) {
-    within(async {
-        while !tunnel.is_member() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await;
-}
-
-/// The frontend's tunnel to `stargate`, connected, with its control stream answered and the
-/// replica a member; it drains when `shutdown` is cancelled.
+/// The frontend's tunnel to `stargate`, connected; it drains when `shutdown` is cancelled.
 async fn connect(
     frontend: &Frontend,
     stargate: &TestStargate,
     shutdown: &CancellationToken,
-) -> (L2Tunnel, quinn::Connection, ControlPeer) {
+) -> (L2Tunnel, quinn::Connection) {
     let tunnel = start_tunnel(
         &frontend.service,
         stargate.target(),
@@ -109,10 +107,38 @@ async fn connect(
     )
     .unwrap();
     let connection = stargate.accept().await;
-    let control = ControlPeer::accept(&connection).await;
     wait_connected(&tunnel).await;
-    wait_member(&tunnel).await;
-    (tunnel, connection, control)
+    (tunnel, connection)
+}
+
+/// Like [`connect`], with the accounting feed on a free port and a test relay reading it.
+async fn connect_with_feed(
+    frontend: &Frontend,
+    stargate: &TestStargate,
+    shutdown: &CancellationToken,
+    options: L2StartOptions,
+) -> (L2Tunnel, quinn::Connection, TestRelay, FeedCert) {
+    let cert = feed_cert();
+    let tunnel = start_tunnel(
+        &frontend.service,
+        stargate.target(),
+        stargate.client_config(),
+        pool(),
+        None,
+        L2StartOptions {
+            feed: Some(test_feed(&cert)),
+            ..options
+        },
+    )
+    .unwrap();
+    let connection = stargate.accept().await;
+    wait_connected(&tunnel).await;
+    let relay = TestRelay::start(tunnel.feed_addr().unwrap(), &cert);
+    relay
+        .wait_for("the first whole report", |relay| !relay.whole().is_empty())
+        .await;
+    let _ = shutdown;
+    (tunnel, connection, relay, cert)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -125,7 +151,7 @@ async fn streaming_chat_completion_round_trip() {
     let frontend = frontend();
     let stargate = TestStargate::start();
     let shutdown = CancellationToken::new();
-    let (tunnel, connection, _control) = connect(&frontend, &stargate, &shutdown).await;
+    let (tunnel, connection) = connect(&frontend, &stargate, &shutdown).await;
 
     let response = chat(&connection, "req-stream", ECHO_MODEL, &[], true).await;
     assert_eq!(response.status, 200, "{}", response.text());
@@ -159,7 +185,7 @@ async fn unregistered_model_404_is_an_evict_refusal() {
     let frontend = frontend();
     let stargate = TestStargate::start();
     let shutdown = CancellationToken::new();
-    let (tunnel, connection, _control) = connect(&frontend, &stargate, &shutdown).await;
+    let (tunnel, connection) = connect(&frontend, &stargate, &shutdown).await;
 
     let response = chat(&connection, "req-404", "no-such-model", &[], true).await;
     assert_eq!(response.status, 404);
@@ -191,7 +217,7 @@ async fn registered_model_404_passes_through() {
     let frontend = frontend();
     let stargate = TestStargate::start();
     let shutdown = CancellationToken::new();
-    let (tunnel, connection, _control) = connect(&frontend, &stargate, &shutdown).await;
+    let (tunnel, connection) = connect(&frontend, &stargate, &shutdown).await;
 
     let response = chat(&connection, "req-nf", NOT_FOUND_MODEL, &[], true).await;
     assert_eq!(response.status, 404, "{}", response.text());
@@ -208,7 +234,7 @@ async fn overload_deadline_and_unavailable_become_refusals() {
     let frontend = frontend();
     let stargate = TestStargate::start();
     let shutdown = CancellationToken::new();
-    let (tunnel, connection, _control) = connect(&frontend, &stargate, &shutdown).await;
+    let (tunnel, connection) = connect(&frontend, &stargate, &shutdown).await;
 
     for (model, status, reason) in [
         (OVERLOADED_MODEL, 529, "upstream_overloaded"),
@@ -244,17 +270,18 @@ async fn overload_deadline_and_unavailable_become_refusals() {
 // D-PXY-07, D-PXY-12 (SRD PXY-05, PXY-06): what the router receives and what Stargate gets back.
 #[tokio::test]
 async fn internal_headers_are_stripped_and_priority_is_mapped() {
+    let deadline = deadline_header(60_000);
     let frontend = frontend();
     let stargate = TestStargate::start();
     let shutdown = CancellationToken::new();
-    let (tunnel, connection, _control) = connect(&frontend, &stargate, &shutdown).await;
+    let (tunnel, connection) = connect(&frontend, &stargate, &shutdown).await;
 
     let mut headers = stargate_headers("req-headers", ECHO_MODEL);
     headers.extend(
         [
             ("x-priority", "100"),
             ("x-stargate-conversation-key", CONVERSATION_KEY),
-            ("x-stargate-deadline-ms", "1"),
+            ("x-stargate-deadline-ms", deadline.as_str()),
             ("x-stargate-anything", "secret"),
             ("x-dynamo-request-priority", "9999"),
             ("x-dynamo-request-strict-priority", "7"),
@@ -299,7 +326,7 @@ async fn session_affinity_follows_the_conversation_key() {
     let frontend = frontend();
     let stargate = TestStargate::start();
     let shutdown = CancellationToken::new();
-    let (tunnel, connection, _control) = connect(&frontend, &stargate, &shutdown).await;
+    let (tunnel, connection) = connect(&frontend, &stargate, &shutdown).await;
 
     for (extra, expected) in [
         (
@@ -346,7 +373,7 @@ async fn cancellation_mid_stream_kills_the_request() {
     let frontend = frontend();
     let stargate = TestStargate::start();
     let shutdown = CancellationToken::new();
-    let (tunnel, connection, _control) = connect(&frontend, &stargate, &shutdown).await;
+    let (tunnel, connection) = connect(&frontend, &stargate, &shutdown).await;
 
     // About 20 s of output at 10 ms per character.
     let long_prompt = "x".repeat(2000);
@@ -377,7 +404,7 @@ async fn cancellation_before_the_head_kills_the_request() {
     let frontend = frontend();
     let stargate = TestStargate::start();
     let shutdown = CancellationToken::new();
-    let (tunnel, connection, _control) = connect(&frontend, &stargate, &shutdown).await;
+    let (tunnel, connection) = connect(&frontend, &stargate, &shutdown).await;
 
     let started = frontend.silent.started.notified();
     let recv = send_request(
@@ -401,7 +428,7 @@ async fn shutdown_drains_the_tunnel() {
     let frontend = frontend();
     let stargate = TestStargate::start();
     let shutdown = CancellationToken::new();
-    let (tunnel, connection, _control) = connect(&frontend, &stargate, &shutdown).await;
+    let (tunnel, connection) = connect(&frontend, &stargate, &shutdown).await;
 
     // About 600 ms of output.
     let prompt = "y".repeat(60);
@@ -446,7 +473,7 @@ async fn draining_frontend_refuses_tunnel_requests() {
     let frontend = frontend();
     let stargate = TestStargate::start();
     let shutdown = CancellationToken::new();
-    let (tunnel, connection, _control) = connect(&frontend, &stargate, &shutdown).await;
+    let (tunnel, connection) = connect(&frontend, &stargate, &shutdown).await;
 
     frontend.service.state().start_draining();
     let refused = chat(&connection, "req-draining", ECHO_MODEL, &[], true).await;
@@ -464,7 +491,7 @@ async fn declared_model_missing_here_is_a_transient_refusal() {
     let frontend = frontend();
     let stargate = TestStargate::start();
     let shutdown = CancellationToken::new();
-    let (tunnel, connection, _control) = connect(&frontend, &stargate, &shutdown).await;
+    let (tunnel, connection) = connect(&frontend, &stargate, &shutdown).await;
 
     let response = chat(
         &connection,
@@ -494,7 +521,7 @@ async fn required_headers_are_checked() {
     let frontend = frontend();
     let stargate = TestStargate::start();
     let shutdown = CancellationToken::new();
-    let (tunnel, connection, _control) = connect(&frontend, &stargate, &shutdown).await;
+    let (tunnel, connection) = connect(&frontend, &stargate, &shutdown).await;
 
     let complete = stargate_headers("req-headers", ECHO_MODEL);
     for (missing, extra, expected) in [
@@ -583,7 +610,6 @@ async fn tunnel_waits_for_the_first_discovery_sync() {
 
     synced.send_replace(true);
     let connection = stargate.accept().await;
-    let _control = ControlPeer::accept(&connection).await;
     wait_connected(&tunnel).await;
     let response = chat(&connection, "req-synced", ECHO_MODEL, &[], true).await;
     assert_eq!(response.status, 200);
@@ -611,8 +637,7 @@ async fn initial_sync_hold_is_bounded() {
         },
     )
     .unwrap();
-    let connection = stargate.accept().await;
-    let _control = ControlPeer::accept(&connection).await;
+    let _connection = stargate.accept().await;
     wait_connected(&tunnel).await;
     tunnel.stop().await;
 }
@@ -691,7 +716,7 @@ async fn request_body_streams_in_frames() {
     let frontend = frontend();
     let stargate = TestStargate::start();
     let shutdown = CancellationToken::new();
-    let (tunnel, connection, _control) = connect(&frontend, &stargate, &shutdown).await;
+    let (tunnel, connection) = connect(&frontend, &stargate, &shutdown).await;
 
     let body = serde_json::to_vec(&chat_body(ECHO_MODEL, "hello", true)).unwrap();
     let (send, recv) = within(connection.open_bi()).await.unwrap();
@@ -722,7 +747,7 @@ async fn request_body_reset_mid_upload_never_reaches_the_engine() {
     let frontend = frontend();
     let stargate = TestStargate::start();
     let shutdown = CancellationToken::new();
-    let (tunnel, connection, _control) = connect(&frontend, &stargate, &shutdown).await;
+    let (tunnel, connection) = connect(&frontend, &stargate, &shutdown).await;
 
     let body = serde_json::to_vec(&chat_body(ECHO_MODEL, "hello", true)).unwrap();
     let (send, recv) = within(connection.open_bi()).await.unwrap();
@@ -752,14 +777,26 @@ async fn request_body_reset_mid_upload_never_reaches_the_engine() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// The relay role on the control stream
+// Requests only: readiness from the tunnels, and Stargate's deadline
 
-/// A GET through the frontend's router (the HTTP listener's routes, in process).
-// D-PRL-01 (SRD PRL-01, DSC-04), D-PXY-05 (SRD PXY-08, MDL-02): the replica joins with its
-// declaration and its load; `/health` is ready only once Stargate counts it a member, and the
-// membership and the role's counters are metrics.
+// D-PRL-09 (SRD PRL-01, PSA-10), D-PXY-01 (SRD PXY-01): a version 4 pool proxy's tunnel carries
+// requests only: it opens no control stream, and its requests are served.
 #[tokio::test]
-async fn join_member_then_ready() {
+async fn tunnels_carry_requests_only() {
+    let frontend = frontend();
+    let stargate = TestStargate::start();
+    let shutdown = CancellationToken::new();
+    let (tunnel, connection) = connect(&frontend, &stargate, &shutdown).await;
+    assert_no_control_stream(&connection, Duration::from_millis(500)).await;
+    let response = chat(&connection, "req-only", ECHO_MODEL, &[], false).await;
+    assert_eq!(response.status, 200, "{}", response.text());
+    tunnel.stop().await;
+}
+
+// D-PXY-05 (SRD PXY-08, MDL-02): `/health` is not ready until a tunnel is first connected, then
+// stays ready through a Stargate outage; the tunnels are metrics, with no relay-role series.
+#[tokio::test]
+async fn the_first_connected_tunnel_opens_readiness() {
     let frontend = frontend();
     let stargate = TestStargate::start();
     let shutdown = CancellationToken::new();
@@ -772,72 +809,19 @@ async fn join_member_then_ready() {
         options(&shutdown),
     )
     .unwrap();
+    // Not accepted yet: the tunnel is still connecting.
     let (status, body) = get(&frontend, "/health").await;
     assert_eq!(status, 503, "{body}");
-    assert!(body.contains("l2_membership"), "{body}");
+    assert!(body.contains("l2_tunnel"), "{body}");
+    assert!(!tunnel.has_connected());
 
     let connection = stargate.accept().await;
-    let control = ControlPeer::accept_held(&connection).await;
     wait_connected(&tunnel).await;
-    // Joining: Stargate has not answered the hello yet.
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    assert!(!tunnel.is_member());
-    assert_eq!(get(&frontend, "/health").await.0, 503);
-
-    control.release();
-    wait_member(&tunnel).await;
     let (status, body) = get(&frontend, "/health").await;
     assert_eq!(status, 200, "{body}");
+    assert!(tunnel.has_connected());
 
-    // The hello carries the declaration and the handshake's identity.
-    let hello = control.hellos().remove(0);
-    assert_eq!(hello.replica_id, l2_stargate::REPLICA_ID);
-    assert_eq!(hello.backend_kind, "dynamo");
-    let models: Vec<_> = hello
-        .models
-        .iter()
-        .map(|model| model.name.as_str())
-        .collect();
-    assert_eq!(models, [ECHO_MODEL, DECLARED_MISSING_MODEL]);
-
-    // D-PRL-03 (SRD PRL-03), D-PRL-05 (SRD PRL-07): the full state follows: the served model is
-    // active with its counters, the declared model this replica does not serve is inactive.
-    control
-        .wait_for("the full state", |_| {
-            control
-                .updates()
-                .iter()
-                .any(|update| update.models.len() == 2)
-        })
-        .await;
-    let update = control
-        .updates()
-        .into_iter()
-        .find(|update| update.models.len() == 2)
-        .unwrap();
-    let echo = update
-        .models
-        .iter()
-        .find(|m| m.model == ECHO_MODEL)
-        .unwrap();
-    assert_eq!(
-        echo.status,
-        Some(dynamo_pool_link::state::ModelStatus::Active)
-    );
-    let stats = echo.stats.as_ref().unwrap();
-    assert_eq!(stats.queue_size, Some(0));
-    assert_eq!(stats.num_running_queries, Some(0));
-    let missing = update
-        .models
-        .iter()
-        .find(|m| m.model == DECLARED_MISSING_MODEL)
-        .unwrap();
-    assert_eq!(
-        missing.status,
-        Some(dynamo_pool_link::state::ModelStatus::Inactive)
-    );
-
-    // Metrics with bounded labels; the discovery series only with a discovery seed.
+    // D-DEP-12 (SRD MDL-16, OBS-11): serving connectivity as metrics; membership is the relay's.
     let (_, metrics) = get(&frontend, "/metrics").await;
     assert!(
         metrics.contains("dynamo_frontend_l2_stargate_replicas{refusal=\"\",state=\"member\"} 1"),
@@ -847,80 +831,212 @@ async fn join_member_then_ready() {
         metrics.contains("dynamo_frontend_l2_tunnels{state=\"connected\"} 1"),
         "{metrics}"
     );
-    assert!(
-        !metrics.contains("dynamo_frontend_l2_discovery"),
-        "{metrics}"
-    );
-    assert!(
-        metrics.lines().any(|line| line
-            .starts_with("dynamo_frontend_l2_relay_events_total{event=\"hello\"}")
-            && !line.ends_with(" 0")),
-        "{metrics}"
-    );
+    for absent in [
+        "dynamo_frontend_l2_discovery",
+        "dynamo_frontend_l2_relay_events_total",
+        "dynamo_frontend_l2_withdrawn",
+        "dynamo_frontend_l2_feed",
+    ] {
+        assert!(!metrics.contains(absent), "{absent}: {metrics}");
+    }
 
+    // D-DSC-04 (SRD DSC-09): Stargate goes away; the frontend stays ready.
+    connection.close(0u32.into(), b"outage");
+    within(async {
+        while tunnel.is_connected() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    assert_eq!(get(&frontend, "/health").await.0, 200);
+    assert!(tunnel.has_connected());
     tunnel.stop().await;
 }
 
-// D-PRL-01 (SRD PRL-01): scrapes that run at once, on several threads, each report the role's
-// counters exactly: no scrape adds what another already added.
+// D-DEP-12 (SRD MDL-16, OBS-11), D-SEC-05 (SRD PSA-09): a Stargate replica that refuses the tunnel
+// handshake counts as `not_member` with its refusal code, and the frontend stays not ready.
 #[tokio::test]
-async fn concurrent_scrapes_report_the_role_counters() {
+async fn a_refused_handshake_is_counted_with_its_code() {
     let frontend = frontend();
     let stargate = TestStargate::start();
     let shutdown = CancellationToken::new();
-    let (tunnel, _connection, _control) = connect(&frontend, &stargate, &shutdown).await;
-    let stats = tunnel.role().stats();
-    assert!(stats.hellos > 0);
-    let registry = frontend.service.prometheus_registry();
-    // The first scrapes since the hello: every counter is behind the role's.
-    let hellos: Vec<f64> = std::thread::scope(|scope| {
-        let scrapes: Vec<_> = (0..8)
-            .map(|_| {
-                scope.spawn(|| {
-                    registry
-                        .gather()
-                        .iter()
-                        .find(|family| family.name() == "dynamo_frontend_l2_relay_events_total")
-                        .and_then(|family| {
-                            family
-                                .get_metric()
-                                .iter()
-                                .find(|metric| metric.get_label()[0].value() == "hello")
-                        })
-                        .map(|metric| metric.get_counter().value())
-                        .unwrap()
-                })
-            })
-            .collect();
-        scrapes
-            .into_iter()
-            .map(|scrape| scrape.join().unwrap())
-            .collect()
-    });
-    let expected = tunnel.role().stats().hellos as f64;
-    for scraped in hellos {
-        assert!(
-            scraped <= expected,
-            "scraped {scraped} hellos, the role sent {expected}"
-        );
-    }
+    let tunnel = start_tunnel(
+        &frontend.service,
+        stargate.target(),
+        stargate.client_config(),
+        pool(),
+        None,
+        options(&shutdown),
+    )
+    .unwrap();
+    let incoming = within(stargate.endpoint.accept()).await.unwrap();
+    let connection = within(std::future::IntoFuture::into_future(incoming))
+        .await
+        .unwrap();
+    refuse_handshake(&connection, "authentication failed").await;
+    let mut status = tunnel.replica_status().unwrap();
+    within(status.wait_for(|status| matches!(status, ReplicaStatus::Retrying { .. })))
+        .await
+        .unwrap();
     let (_, metrics) = get(&frontend, "/metrics").await;
     assert!(
-        metrics.contains(&format!(
-            "dynamo_frontend_l2_relay_events_total{{event=\"hello\"}} {expected}"
-        )),
+        metrics.contains(
+            "dynamo_frontend_l2_stargate_replicas{refusal=\"not_authorized\",state=\"not_member\"} 1"
+        ),
+        "{metrics}"
+    );
+    assert_eq!(get(&frontend, "/health").await.0, 503);
+    drop(tunnel);
+}
+
+/// `x-stargate-deadline-ms` at `offset` from now (negative: in the past).
+fn deadline_header(offset_ms: i64) -> String {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    (now + offset_ms).to_string()
+}
+
+// D-SG-03 (SRD ING-09), D-SG-05 (SRD ING-10): Stargate's deadline ends a request that has no
+// response head by then: the engine request is cancelled and Stargate gets 504
+// `upstream_timeout`.
+#[tokio::test]
+async fn stargates_deadline_cancels_the_engine_request() {
+    let frontend = frontend();
+    let stargate = TestStargate::start();
+    let shutdown = CancellationToken::new();
+    let (tunnel, connection) = connect(&frontend, &stargate, &shutdown).await;
+
+    let started = std::time::Instant::now();
+    let deadline = deadline_header(300);
+    let response = chat(
+        &connection,
+        "req-deadline",
+        SILENT_MODEL,
+        &[("x-stargate-deadline-ms", deadline.as_str())],
+        false,
+    )
+    .await;
+    assert_eq!(response.status, 504, "{}", response.text());
+    assert_eq!(
+        response.headers["x-stargate-error-code"],
+        "upstream_timeout"
+    );
+    assert_eq!(response.headers["x-request-id"], "req-deadline");
+    assert!(
+        started.elapsed() >= Duration::from_millis(250),
+        "answered before the deadline: {:?}",
+        started.elapsed()
+    );
+    frontend.silent.kills.wait().await;
+
+    // A deadline far enough ahead changes nothing.
+    let later = deadline_header(60_000);
+    let response = chat(
+        &connection,
+        "req-in-time",
+        ECHO_MODEL,
+        &[("x-stargate-deadline-ms", later.as_str())],
+        true,
+    )
+    .await;
+    assert_eq!(response.status, 200);
+    assert_eq!(streamed_content(&response.text()), "hello");
+    tunnel.stop().await;
+}
+
+// D-SG-03 (SRD ING-09): a deadline already past is answered at once, and a malformed one is the
+// caller's error; neither reaches the engine.
+#[tokio::test]
+async fn a_passed_or_malformed_deadline_never_reaches_the_engine() {
+    let frontend = frontend();
+    let stargate = TestStargate::start();
+    let shutdown = CancellationToken::new();
+    let (tunnel, connection) = connect(&frontend, &stargate, &shutdown).await;
+
+    let passed = deadline_header(-1_000);
+    let response = chat(
+        &connection,
+        "req-late",
+        ECHO_MODEL,
+        &[("x-stargate-deadline-ms", passed.as_str())],
+        true,
+    )
+    .await;
+    assert_eq!(response.status, 504);
+    assert_eq!(
+        response.headers["x-stargate-error-code"],
+        "upstream_timeout"
+    );
+    let response = chat(
+        &connection,
+        "req-bad",
+        ECHO_MODEL,
+        &[("x-stargate-deadline-ms", "soon")],
+        true,
+    )
+    .await;
+    assert_eq!(response.status, 400);
+    assert_eq!(response.headers["x-stargate-retryable"], "false");
+    assert!(frontend.echo.seen.lock().unwrap().is_empty());
+    tunnel.stop().await;
+}
+
+// ---------------------------------------------------------------------------------------------
+// The accounting feed to the pool relay
+
+// D-PXY-15 (SRD PXY-07, PRL-07), D-PRL-05 (SRD PRL-07), D-PRL-01 (SRD PRL-01): the relay reads
+// one share per declared model under the tunnel's replica ID: the served model active with the
+// counters Stargate needs, the declared model this replica does not serve inactive; the feed is a
+// metric.
+#[tokio::test]
+async fn the_feed_reports_every_declared_model() {
+    let frontend = frontend();
+    let stargate = TestStargate::start();
+    let shutdown = CancellationToken::new();
+    let (tunnel, _connection, relay, _cert) =
+        connect_with_feed(&frontend, &stargate, &shutdown, options(&shutdown)).await;
+
+    let report = relay.reports().remove(0);
+    assert!(report.incarnation.is_some());
+    assert!(report.observed_at_unix_ms.is_some());
+    let models = report.models.unwrap();
+    let mut names: Vec<_> = models.iter().map(|state| state.model.as_str()).collect();
+    names.sort_unstable();
+    assert_eq!(names, [DECLARED_MISSING_MODEL, ECHO_MODEL]);
+    let echo = relay.last(ECHO_MODEL).unwrap();
+    assert_eq!(echo.status, Some(ModelStatus::Active));
+    let stats = echo.stats.as_ref().unwrap();
+    assert_eq!(stats.queue_size, Some(0));
+    assert_eq!(stats.num_running_queries, Some(0));
+    assert_eq!(
+        relay.last_status(DECLARED_MISSING_MODEL),
+        Some(ModelStatus::Inactive)
+    );
+    assert!(matches!(relay.states().last(), Some(FeedState::Connected)));
+
+    let (_, metrics) = get(&frontend, "/metrics").await;
+    assert!(
+        metrics.contains("dynamo_frontend_l2_feed_connections 1"),
+        "{metrics}"
+    );
+    assert!(
+        metrics.contains("dynamo_frontend_l2_feed_events_total{event=\"accepted\"} 1"),
         "{metrics}"
     );
     tunnel.stop().await;
 }
 
-// D-PRL-03 (SRD PRL-03, PRL-07): load changes reach Stargate without waiting for a heartbeat.
+// D-PXY-15 (SRD PXY-07, PRL-10), D-PRL-03 (SRD PRL-03): load changes reach the relay without
+// waiting for a heartbeat.
 #[tokio::test]
-async fn load_changes_are_published() {
+async fn load_changes_reach_the_feed() {
     let frontend = frontend();
     let stargate = TestStargate::start();
     let shutdown = CancellationToken::new();
-    let (tunnel, connection, control) = connect(&frontend, &stargate, &shutdown).await;
+    let (tunnel, connection, relay, _cert) =
+        connect_with_feed(&frontend, &stargate, &shutdown, options(&shutdown)).await;
 
     // A long streaming request keeps one request running on the echo model.
     let mut in_flight = send_request(
@@ -932,13 +1048,15 @@ async fn load_changes_are_published() {
     .await;
     let (status, _) = read_head(&mut in_flight).await;
     assert_eq!(status, 200);
-    control
-        .wait_for("a running query on the echo model", |_| {
-            control.updates().iter().any(|update| {
-                update.models.iter().any(|m| {
-                    m.model == ECHO_MODEL
-                        && m.stats.as_ref().and_then(|stats| stats.num_running_queries) == Some(1)
-                })
+    relay
+        .wait_for("a running query on the echo model", |relay| {
+            relay.whole().iter().flatten().any(|state| {
+                state.model == ECHO_MODEL
+                    && state
+                        .stats
+                        .as_ref()
+                        .and_then(|stats| stats.num_running_queries)
+                        == Some(1)
             })
         })
         .await;
@@ -946,341 +1064,149 @@ async fn load_changes_are_published() {
     tunnel.stop().await;
 }
 
-// D-PRL-02 (SRD PRL-02, DSC-07), D-PXY-06 (SRD PXY-09, MDL-09): on the frontend's shutdown the
-// role reports every declared model draining before the tunnel closes, and never withdraws.
+// D-PXY-15 (SRD PXY-07), D-SEC-05 (SRD PSA-10): only the configured relay account reads the
+// feed.
 #[tokio::test]
-async fn shutdown_reports_draining_before_closing() {
+async fn another_identity_cannot_read_the_feed() {
     let frontend = frontend();
     let stargate = TestStargate::start();
     let shutdown = CancellationToken::new();
-    let (tunnel, connection, control) = connect(&frontend, &stargate, &shutdown).await;
-
-    shutdown.cancel();
-    control
-        .wait_for("the draining report", |_| {
-            control.updates().iter().any(|update| {
-                update.models.len() == 2
-                    && update
-                        .models
-                        .iter()
-                        .all(|m| m.status == Some(dynamo_pool_link::state::ModelStatus::Draining))
-            })
-        })
-        .await;
-    within(connection.closed()).await;
-    assert!(
-        !control.frames().iter().any(|frame| matches!(
-            frame,
-            dynamo_pool_link::wire::control::ControlFrame::Withdraw(_)
-        )),
-        "a replica's shutdown must not withdraw the pool"
-    );
-    let mut status = tunnel.replica_status().unwrap();
-    within(status.wait_for(|status| *status == ReplicaStatus::Stopped))
-        .await
-        .unwrap();
-}
-
-/// The status `model` was last reported with on `control`, `None` before any report.
-fn last_status(control: &ControlPeer, model: &str) -> Option<ModelStatus> {
-    control
-        .updates()
-        .iter()
-        .flat_map(|update| update.models.iter())
-        .rfind(|state| state.model == model)
-        .and_then(|state| state.status)
-}
-
-// D-SG-23 (SRD MDL-07, DSC-11, UC-3), D-PXY-06 (SRD PXY-09, MDL-09): a pool drain from Stargate
-// reaches the frontend's state reports: the served model is reported draining to that Stargate
-// and the declared model it does not serve stays inactive; tunnel requests are still served
-// (Stargate enforces, admission is unchanged) and `/health` stays ready; the end of the drain
-// reports the model active again. The role shows the pool drain, and the metrics count it.
-#[tokio::test]
-async fn a_pool_drain_reaches_the_state_reports() {
-    let frontend = frontend();
-    let stargate = TestStargate::start();
-    let shutdown = CancellationToken::new();
-    let (tunnel, connection, control) = connect(&frontend, &stargate, &shutdown).await;
-    control
-        .wait_for("the opening state", |_| {
-            last_status(&control, ECHO_MODEL) == Some(ModelStatus::Active)
-        })
-        .await;
-
-    let deadline_unix_ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_millis() as u64
-        + 600_000;
-    control.send(ControlFrame::Drain(Drain::in_force(
-        deadline_unix_ms,
-        ["driver-upgrade-cluster-a"],
-    )));
-    control
-        .wait_for("the echo model reported draining", |_| {
-            last_status(&control, ECHO_MODEL) == Some(ModelStatus::Draining)
-        })
-        .await;
-    assert_eq!(
-        last_status(&control, DECLARED_MISSING_MODEL),
-        Some(ModelStatus::Inactive)
-    );
-    let drain = tunnel.role().pool_drain().expect("the pool drains");
-    assert_eq!(drain.deadline_unix_ms, Some(deadline_unix_ms));
-    assert!(drain.names.contains("driver-upgrade-cluster-a"));
-    assert_eq!(tunnel.role().stats().drains_received, 1);
-
-    let response = chat(&connection, "req-drained", ECHO_MODEL, &[], false).await;
-    assert_eq!(response.status, 200, "a drain refuses nothing at the proxy");
-    let (status, _) = get(&frontend, "/health").await;
-    assert_eq!(status, 200, "a pool drain leaves readiness alone");
-    let (_, metrics) = get(&frontend, "/metrics").await;
-    assert!(
-        metrics.contains("dynamo_frontend_l2_relay_events_total{event=\"drain\"} 1"),
-        "{metrics}"
-    );
-
-    control.send(ControlFrame::Drain(Drain::default()));
-    control
-        .wait_for("the echo model reported active again", |_| {
-            last_status(&control, ECHO_MODEL) == Some(ModelStatus::Active)
-        })
-        .await;
-    assert_eq!(tunnel.role().pool_drain(), None);
-    tunnel.stop().await;
-}
-
-// D-PRL-01 (SRD PRL-01, DSC-04), D-PRL-02 (SRD PRL-02, DSC-07): a changed declaration file is
-// announced again and replaces the declared models; a deleted one withdraws the pool and closes the
-// tunnel.
-#[tokio::test]
-async fn declaration_file_changes_are_announced_and_deletion_withdraws() {
-    let frontend = frontend();
-    let stargate = TestStargate::start();
-    let shutdown = CancellationToken::new();
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("pool.json");
-    std::fs::write(&path, pool_json()).unwrap();
-    let tunnel = start_tunnel(
-        &frontend.service,
-        stargate.target(),
-        stargate.client_config(),
-        pool(),
-        Some(path.clone()),
-        L2StartOptions {
-            declaration_poll: Duration::from_millis(50),
-            ..options(&shutdown)
-        },
-    )
-    .unwrap();
-    let connection = stargate.accept().await;
-    let control = ControlPeer::accept(&connection).await;
-    wait_member(&tunnel).await;
-
-    // A third model is declared: announced, and a 404 for it is now this replica's transient
-    // refusal (declared here, not served), not an eviction.
-    const ADDED: &str = "added-model";
-    std::fs::write(
-        &path,
-        json!({"models": [{"name": ECHO_MODEL}, {"name": DECLARED_MISSING_MODEL}, {"name": ADDED}]})
-            .to_string(),
-    )
-    .unwrap();
-    control
-        .wait_for("the changed declaration", |_| {
-            control
-                .hellos()
+    let (tunnel, _connection, _relay, cert) =
+        connect_with_feed(&frontend, &stargate, &shutdown, options(&shutdown)).await;
+    let stranger = TestRelay::start_with_token(tunnel.feed_addr().unwrap(), &cert, "not-a-relay");
+    stranger
+        .wait_for("the refusal", |relay| {
+            relay
+                .states()
                 .iter()
-                .any(|hello| hello.models.iter().any(|model| model.name == ADDED))
+                .any(|state| matches!(state, FeedState::Refused { .. }))
         })
         .await;
-    assert!(tunnel.declared_models().contains(&ADDED.to_owned()));
-    let refused = chat(&connection, "req-added", ADDED, &[], true).await;
-    assert_eq!(refused.status, 503);
-    assert_eq!(refused.headers["x-stargate-refusal-scope"], "transient");
-
-    // An invalid file is ignored: the last good declaration stays.
-    std::fs::write(&path, "{").unwrap();
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    assert!(tunnel.declared_models().contains(&ADDED.to_owned()));
-
-    // Deleted: the pool is withdrawn and the tunnel closes.
-    std::fs::remove_file(&path).unwrap();
-    control
-        .wait_for("withdraw", |frames| {
-            frames.iter().any(|frame| {
-                matches!(
-                    frame,
-                    dynamo_pool_link::wire::control::ControlFrame::Withdraw(_)
-                )
-            })
-        })
-        .await;
-    let mut status = tunnel.replica_status().unwrap();
-    within(status.wait_for(|status| *status == ReplicaStatus::Stopped))
-        .await
-        .unwrap();
-    assert!(!tunnel.is_member());
-    // D-PXY-05 (SRD PXY-08): after the withdraw the frontend stays ready for direct clients.
-    assert_eq!(get(&frontend, "/health").await.0, 200);
-}
-
-// D-PXY-05 (SRD PXY-08, MDL-02), D-PRL-02 (SRD PRL-02): a declaration deleted before this replica
-// ever joined still leaves it ready: the withdraw opens the membership gate.
-#[tokio::test]
-async fn a_withdraw_opens_the_readiness_gate() {
-    let frontend = frontend();
-    let stargate = TestStargate::start();
-    let shutdown = CancellationToken::new();
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("pool.json");
-    std::fs::write(&path, pool_json()).unwrap();
-    let tunnel = start_tunnel(
-        &frontend.service,
-        stargate.target(),
-        stargate.client_config(),
-        pool(),
-        Some(path.clone()),
-        L2StartOptions {
-            declaration_poll: Duration::from_millis(50),
-            withdraw_timeout: Duration::from_millis(200),
-            ..options(&shutdown)
-        },
-    )
-    .unwrap();
-    let connection = stargate.accept().await;
-    // Stargate never answers: the replica never becomes a member.
-    let _control = ControlPeer::accept_held(&connection).await;
-    wait_connected(&tunnel).await;
-    let (status, body) = get(&frontend, "/health").await;
-    assert_eq!(status, 503, "{body}");
-    assert!(!tunnel.has_joined());
-
-    std::fs::remove_file(&path).unwrap();
-    let mut replica = tunnel.replica_status().unwrap();
-    within(replica.wait_for(|status| *status == ReplicaStatus::Stopped))
-        .await
-        .unwrap();
-    assert!(tunnel.has_joined());
-    let (status, body) = get(&frontend, "/health").await;
-    assert_eq!(status, 200, "{body}");
-}
-
-// D-PXY-05 (SRD PXY-08, MDL-02), D-DSC-04 (SRD DSC-09, RES-03): once joined, a Stargate outage
-// leaves the frontend ready; the membership metric shows the outage.
-#[tokio::test]
-async fn a_stargate_outage_after_joining_keeps_the_frontend_ready() {
-    let frontend = frontend();
-    let stargate = TestStargate::start();
-    let shutdown = CancellationToken::new();
-    let (tunnel, connection, _control) = connect(&frontend, &stargate, &shutdown).await;
-    assert!(tunnel.has_joined());
-    assert_eq!(get(&frontend, "/health").await.0, 200);
-
-    // Stargate goes away: the connection closes, and redials go unanswered.
-    connection.close(0u32.into(), b"stargate outage");
-    within(async {
-        while tunnel.is_member() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await;
-    let (status, body) = get(&frontend, "/health").await;
-    assert_eq!(status, 200, "{body}");
-    assert!(tunnel.has_joined());
-    let (_, metrics) = get(&frontend, "/metrics").await;
-    assert!(
-        metrics.contains("dynamo_frontend_l2_stargate_replicas{refusal=\"\",state=\"member\"} 0"),
-        "{metrics}"
-    );
+    assert!(stranger.reports().is_empty());
+    assert!(tunnel.feed().unwrap().stats().refused >= 1);
     tunnel.stop().await;
 }
 
-// D-PRL-01 (SRD PRL-01, DSC-04), D-PXY-06 (SRD PXY-09): a declaration read that hangs (a FIFO
-// stands in for a stuck network mount) delays neither the shutdown nor the draining report.
-#[cfg(unix)]
+// D-PXY-06 (SRD PXY-09, MDL-09), D-PXY-15 (SRD PXY-07): on the frontend's shutdown the feed
+// reports every declared model draining while the tunnel still serves (an in-flight request
+// finishes, a new one is answered); the tunnel drains after the relays had time to publish it,
+// and then closes.
 #[tokio::test]
-async fn a_hung_declaration_read_never_delays_the_shutdown() {
+async fn shutdown_reports_draining_on_the_feed_before_the_tunnel_closes() {
     let frontend = frontend();
     let stargate = TestStargate::start();
     let shutdown = CancellationToken::new();
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("pool.json");
-    std::fs::write(&path, pool_json()).unwrap();
-    let tunnel = start_tunnel(
-        &frontend.service,
-        stargate.target(),
-        stargate.client_config(),
-        pool(),
-        Some(path.clone()),
-        L2StartOptions {
-            declaration_poll: Duration::from_millis(50),
-            ..options(&shutdown)
-        },
-    )
-    .unwrap();
-    let connection = stargate.accept().await;
-    let control = ControlPeer::accept(&connection).await;
-    wait_member(&tunnel).await;
+    let (tunnel, connection, relay, _cert) =
+        connect_with_feed(&frontend, &stargate, &shutdown, options(&shutdown)).await;
 
-    // The next read opens a FIFO no one writes to, and blocks. The guard releases it when the
-    // test ends, also on a failure, so the runtime's blocking pool can shut down.
-    std::fs::remove_file(&path).unwrap();
-    let made = std::process::Command::new("mkfifo")
-        .arg(&path)
-        .status()
-        .unwrap();
-    assert!(made.success());
-    let _release = ReleaseFifo(path.clone());
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    // An in-flight request: about 1.5 s of output at 10 ms per character.
+    let prompt = "s".repeat(150);
+    let mut in_flight = send_request(
+        &connection,
+        "/v1/chat/completions",
+        &stargate_headers("req-in-flight", ECHO_MODEL),
+        &chat_body(ECHO_MODEL, &prompt, true),
+    )
+    .await;
+    let (status, _) = read_head(&mut in_flight).await;
+    assert_eq!(status, 200);
 
     let started = std::time::Instant::now();
     shutdown.cancel();
-    control
-        .wait_for("the draining report", |_| {
-            control.updates().iter().any(|update| {
-                !update.models.is_empty()
-                    && update
-                        .models
+    relay
+        .wait_for("the draining report", |relay| {
+            relay.whole().last().is_some_and(|models| {
+                models.len() == 2
+                    && models
                         .iter()
-                        .all(|m| m.status == Some(dynamo_pool_link::state::ModelStatus::Draining))
+                        .all(|state| state.status == Some(ModelStatus::Draining))
             })
         })
         .await;
-    within(connection.closed()).await;
-    tunnel.stop().await;
     assert!(
-        started.elapsed() < Duration::from_secs(3),
-        "the shutdown took {:?}",
+        connection.close_reason().is_none(),
+        "the tunnel closed before the relays could publish the draining report"
+    );
+    // During the publish grace the tunnel still serves: a new request is answered (served, or
+    // refused with the retryable `draining` once the drain started), never reset.
+    let during_grace = chat(&connection, "req-during-grace", ECHO_MODEL, &[], true).await;
+    if during_grace.status == 200 {
+        assert_eq!(streamed_content(&during_grace.text()), "hello");
+    } else {
+        assert_draining_refusal(&during_grace, "req-during-grace");
+    }
+    // The in-flight request finishes whole.
+    let mut text = String::new();
+    loop {
+        match within(in_flight.recv_body()).await.unwrap() {
+            RecvBodyFrame::Body(chunk) => text.push_str(std::str::from_utf8(&chunk).unwrap()),
+            RecvBodyFrame::End => break,
+            RecvBodyFrame::TrailersReady => panic!("no trailers"),
+        }
+    }
+    assert_eq!(streamed_content(&text), prompt);
+    within(connection.closed()).await;
+    assert!(
+        started.elapsed() >= Duration::from_millis(900),
+        "the tunnel drained before the relay publish grace: {:?}",
         started.elapsed()
     );
+    let mut status = tunnel.replica_status().unwrap();
+    within(status.wait_for(|status| *status == ReplicaStatus::Stopped))
+        .await
+        .unwrap();
 }
 
-/// Opens a FIFO for writing, so a reader blocked on it gets end of file.
-#[cfg(unix)]
-struct ReleaseFifo(std::path::PathBuf);
-
-#[cfg(unix)]
-impl Drop for ReleaseFifo {
-    fn drop(&mut self) {
-        let path = self.0.clone();
-        // Opening blocks until a reader is there; a detached thread never holds the test up.
-        std::thread::spawn(move || drop(std::fs::OpenOptions::new().write(true).open(path)));
-        std::thread::sleep(Duration::from_millis(200));
+// D-PXY-15 (SRD PXY-07): a frontend started from settings without the `--l2-feed-*` settings
+// has no feed and no feed series.
+#[tokio::test]
+async fn without_feed_settings_there_is_no_feed() {
+    let frontend = frontend();
+    let stargate = TestStargate::start();
+    let shutdown = CancellationToken::new();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("pool.json");
+    std::fs::write(&path, pool_json()).unwrap();
+    let ca = dir.path().join("ca.pem");
+    std::fs::write(&ca, &stargate.cert_pem).unwrap();
+    let config = L2Settings {
+        seed: Some(stargate.addr().to_string()),
+        pool_config: Some(path),
+        replica_id: Some(REPLICA_ID.to_owned()),
+        tls_ca_path: Some(ca),
+        tls_server_name: Some(SERVER_NAME.to_owned()),
+        ..L2Settings::default()
     }
+    .resolve(|_| None)
+    .unwrap()
+    .unwrap();
+    let tunnel = start(&frontend.service, config, options(&shutdown)).unwrap();
+    assert!(tunnel.feed().is_none());
+    let _connection = stargate.accept().await;
+    wait_connected(&tunnel).await;
+    let (_, metrics) = get(&frontend, "/metrics").await;
+    assert!(!metrics.contains("dynamo_frontend_l2_feed"), "{metrics}");
+    tunnel.stop().await;
 }
 
-/// The echo model's input rates in a `stateUpdate`, if it has stats.
-fn input_rates(
-    update: &dynamo_pool_link::wire::control::StateUpdate,
-) -> Option<(Option<f64>, Option<f64>)> {
-    update
-        .models
-        .iter()
-        .find(|model| model.model == ECHO_MODEL)
-        .and_then(|model| model.stats.as_ref())
+/// The echo model's input rates in the relay's last whole report, if it has stats.
+fn input_rates(relay: &TestRelay) -> Option<(Option<f64>, Option<f64>)> {
+    relay
+        .last(ECHO_MODEL)
+        .and_then(|state| state.stats)
         .map(|stats| (stats.last_mean_input_tps, stats.max_input_tps))
+}
+
+/// Every reported mean input rate of the echo model.
+fn reported_means(relay: &TestRelay) -> Vec<Option<f64>> {
+    relay
+        .whole()
+        .iter()
+        .flatten()
+        .filter(|state| state.model == ECHO_MODEL)
+        .filter_map(|state| state.stats.as_ref())
+        .map(|stats| stats.last_mean_input_tps)
+        .collect()
 }
 
 /// One request through the frontend's metrics: its prompt of `prompt_tokens`, then its first
@@ -1300,45 +1226,32 @@ async fn prefill(frontend: &Frontend, request_id: &str, prompt_tokens: usize, pr
     request.mark_ok();
 }
 
-// D-SG-12 (SRD SEL-06), D-PRL-08 (SRD PRL-07, BKD-08): the configured capacity is the published
+// D-SG-12 (SRD SEL-06), D-PRL-08 (SRD PRL-07, BKD-08): the configured capacity is the reported
 // maximum and the mean until a rate is measured; then the mean is Pylon's measured prefill rate
 // (tokens over the time to first output) and the maximum stays the capacity.
 #[tokio::test]
-async fn configured_capacity_and_measured_input_rate_are_published() {
+async fn configured_capacity_and_measured_input_rate_are_reported() {
     let frontend = frontend();
     let stargate = TestStargate::start();
     let shutdown = CancellationToken::new();
-    let tunnel = start_tunnel(
-        &frontend.service,
-        stargate.target(),
-        stargate.client_config(),
-        pool(),
-        None,
+    let (tunnel, _connection, relay, _cert) = connect_with_feed(
+        &frontend,
+        &stargate,
+        &shutdown,
         L2StartOptions {
             input_tps_capacity: Some(8_000.0),
             ..options(&shutdown)
         },
     )
-    .unwrap();
-    let connection = stargate.accept().await;
-    let control = ControlPeer::accept(&connection).await;
-    control
-        .wait_for("the configured capacity", |_| {
-            control
-                .updates()
-                .iter()
-                .any(|update| input_rates(update) == Some((Some(8_000.0), Some(8_000.0))))
-        })
-        .await;
+    .await;
+    assert_eq!(input_rates(&relay), Some((Some(8_000.0), Some(8_000.0))));
 
     // 2,000 prompt tokens with a first output after 100 ms: at most 20,000 tokens per second.
     prefill(&frontend, "req-prefill", 2_000, Duration::from_millis(100)).await;
-    control
-        .wait_for("the measured mean", |_| {
-            control.updates().iter().any(|update| {
-                matches!(input_rates(update), Some((Some(mean), Some(max)))
-                    if mean != 8_000.0 && mean > 0.0 && mean <= 20_000.0 && max == 8_000.0)
-            })
+    relay
+        .wait_for("the measured mean", |relay| {
+            matches!(input_rates(relay), Some((Some(mean), Some(max)))
+                if mean != 8_000.0 && mean > 0.0 && mean <= 20_000.0 && max == 8_000.0)
         })
         .await;
     tunnel.stop().await;
@@ -1351,42 +1264,21 @@ async fn input_rates_are_unknown_without_capacity_until_measured() {
     let frontend = frontend();
     let stargate = TestStargate::start();
     let shutdown = CancellationToken::new();
-    let (tunnel, _connection, control) = connect(&frontend, &stargate, &shutdown).await;
-    control
-        .wait_for("the full state", |_| {
-            control
-                .updates()
-                .iter()
-                .any(|update| input_rates(update).is_some())
-        })
-        .await;
-    assert!(
-        control
-            .updates()
-            .iter()
-            .filter_map(input_rates)
-            .all(|rates| rates == (None, None)),
-        "{:?}",
-        control.updates()
-    );
+    let (tunnel, _connection, relay, _cert) =
+        connect_with_feed(&frontend, &stargate, &shutdown, options(&shutdown)).await;
+    assert_eq!(input_rates(&relay), Some((None, None)));
 
     prefill(&frontend, "req-prefill", 2_000, Duration::from_millis(100)).await;
-    control
-        .wait_for("the measured mean", |_| {
-            control
-                .updates()
-                .iter()
-                .any(|update| matches!(input_rates(update), Some((Some(mean), None)) if mean > 0.0))
-        })
+    relay
+        .wait_for(
+            "the measured mean",
+            |relay| matches!(input_rates(relay), Some((Some(mean), None)) if mean > 0.0),
+        )
         .await;
     assert!(
-        control
-            .updates()
-            .iter()
-            .filter_map(input_rates)
-            .all(|(mean, max)| mean != Some(0.0) && max.is_none()),
+        reported_means(&relay).iter().all(|mean| *mean != Some(0.0)),
         "{:?}",
-        control.updates()
+        relay.whole()
     );
     tunnel.stop().await;
 }
@@ -1399,7 +1291,8 @@ async fn cached_prompt_tokens_never_count_as_prefill() {
     let frontend = frontend();
     let stargate = TestStargate::start();
     let shutdown = CancellationToken::new();
-    let (tunnel, _connection, control) = connect(&frontend, &stargate, &shutdown).await;
+    let (tunnel, _connection, relay, _cert) =
+        connect_with_feed(&frontend, &stargate, &shutdown, options(&shutdown)).await;
     let metrics = frontend.service.state().metrics_clone();
     let request = |id: &str| {
         metrics.clone().create_inflight_guard(
@@ -1419,17 +1312,14 @@ async fn cached_prompt_tokens_never_count_as_prefill() {
     response.observe_response(4_000, 1);
     first.mark_ok();
     drop((response, first));
-    control
-        .wait_for("the measured mean", |_| {
-            control
-                .updates()
-                .iter()
-                .any(|update| matches!(input_rates(update), Some((Some(_), _))))
+    relay
+        .wait_for("the measured mean", |relay| {
+            matches!(input_rates(relay), Some((Some(_), _)))
         })
         .await;
 
     // Reported at the end: 40,000 prompt tokens, 38,000 cached. Until the report the request is
-    // held; counted whole, it would publish about 200,000 tokens per second.
+    // held; counted whole, it would report about 200,000 tokens per second.
     let mut late = request("req-late-report");
     let mut response = late.response_collector();
     tokio::time::sleep(Duration::from_millis(100)).await;
@@ -1440,12 +1330,7 @@ async fn cached_prompt_tokens_never_count_as_prefill() {
     drop((response, late));
     tokio::time::sleep(Duration::from_millis(300)).await;
 
-    let means: Vec<f64> = control
-        .updates()
-        .iter()
-        .filter_map(input_rates)
-        .filter_map(|(mean, _)| mean)
-        .collect();
+    let means: Vec<f64> = reported_means(&relay).into_iter().flatten().collect();
     assert!(!means.is_empty());
     assert!(
         means.iter().all(|mean| *mean > 0.0 && *mean <= 20_000.0),
@@ -1454,537 +1339,194 @@ async fn cached_prompt_tokens_never_count_as_prefill() {
     tunnel.stop().await;
 }
 
-/// The declaration of a creation-time `generation` (Unix milliseconds), or of none.
-fn pool_json_of(generation: Option<u64>) -> String {
-    let mut pool = json!({"models": [{"name": ECHO_MODEL}]});
-    if let Some(generation) = generation {
-        pool["generation"] = json!(generation);
-    }
-    pool.to_string()
-}
+// ---------------------------------------------------------------------------------------------
+// The declaration file
 
-/// A recreated declaration's generation: the owning resource's creation time in milliseconds.
-const GENERATION: u64 = 1_796_083_200_000;
-
-/// The frontend's withdrawal metrics: the `cause` that is 1 (none while not withdrawn), and the
-/// withdrawn generation.
-async fn withdrawal_metrics(frontend: &Frontend) -> (Option<String>, u64) {
-    let (_, metrics) = get(frontend, "/metrics").await;
-    let mut cause = None;
-    let mut generation = None;
-    for line in metrics.lines() {
-        if let Some(rest) = line.strip_prefix("dynamo_frontend_l2_withdrawn{cause=\"")
-            && let Some((label, value)) = rest.split_once("\"} ")
-            && value == "1"
-        {
-            assert!(cause.is_none(), "two causes: {metrics}");
-            cause = Some(label.to_owned());
-        }
-        if let Some(value) = line.strip_prefix("dynamo_frontend_l2_withdrawn_generation ") {
-            generation = Some(value.parse().unwrap());
-        }
-    }
-    (cause, generation.expect("the withdrawn generation series"))
-}
-
-/// A frontend whose tunnel joined with the declaration of `generation`, then withdrew it when
-/// the file was deleted; the tunnel is down.
-struct Withdrawn {
-    frontend: Frontend,
-    stargate: TestStargate,
-    tunnel: L2Tunnel,
-    path: std::path::PathBuf,
-    _dir: tempfile::TempDir,
-    _shutdown: CancellationToken,
-}
-
-async fn withdrawn(generation: Option<u64>) -> Withdrawn {
+// D-PRL-01 (SRD PRL-01, DSC-04), D-API-10 (SRD PXY-04): a changed declaration replaces the
+// declared models the feed reports and the handler refuses by; an invalid file is ignored.
+// D-PRL-02 (SRD PRL-02, DSC-07), D-PXY-05 (SRD PXY-08): a deleted one closes the tunnel, leaves
+// the frontend ready for direct clients, and a declaration that appears again dials again.
+#[tokio::test]
+async fn declaration_changes_reach_the_feed_and_deletion_closes_the_tunnel() {
     let frontend = frontend();
     let stargate = TestStargate::start();
     let shutdown = CancellationToken::new();
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("pool.json");
-    let json = pool_json_of(generation);
-    std::fs::write(&path, &json).unwrap();
-    let tunnel = start_tunnel(
-        &frontend.service,
-        stargate.target(),
-        stargate.client_config(),
-        PoolDeclaration::parse(&json, BackendKind::Dynamo)
-            .unwrap()
-            .declaration,
-        Some(path.clone()),
-        L2StartOptions {
-            declaration_poll: Duration::from_millis(50),
-            withdraw_timeout: Duration::from_millis(500),
-            ..options(&shutdown)
-        },
-    )
-    .unwrap();
-    let connection = stargate.accept().await;
-    let control = ControlPeer::accept(&connection).await;
-    wait_member(&tunnel).await;
-    assert_eq!(control.hellos()[0].declaration_generation, generation);
-
-    std::fs::remove_file(&path).unwrap();
-    control
-        .wait_for("withdraw", |frames| {
-            frames.iter().any(|frame| {
-                matches!(frame, ControlFrame::Withdraw(withdraw)
-                    if withdraw.declaration_generation == generation)
-            })
-        })
-        .await;
-    let mut status = tunnel.replica_status().unwrap();
-    within(status.wait_for(|status| *status == ReplicaStatus::Stopped))
-        .await
-        .unwrap();
-    assert_eq!(get(&frontend, "/health").await.0, 200);
-    Withdrawn {
-        frontend,
-        stargate,
-        tunnel,
-        path,
-        _dir: dir,
-        _shutdown: shutdown,
-    }
-}
-
-// D-PRL-02 (SRD PRL-02, DSC-07), D-PXY-05 (SRD PXY-08): a declaration recreated with a higher
-// generation rejoins without a restart: the tunnel is dialed again and the hello carries the new
-// generation. Readiness stays: the frontend kept serving direct clients through the withdrawal,
-// and every replica of the pool rejoins at once.
-#[tokio::test]
-async fn a_higher_generation_rejoins_after_a_withdraw() {
-    let env = withdrawn(Some(GENERATION)).await;
-    // D-DEP-12 (SRD MDL-16, OBS-11): this replica saw the deletion.
-    assert_eq!(
-        withdrawal_metrics(&env.frontend).await,
-        (Some("deleted".to_owned()), GENERATION)
-    );
-
-    std::fs::write(&env.path, pool_json_of(Some(GENERATION + 1))).unwrap();
-    let connection = env.stargate.accept().await;
-    let control = ControlPeer::accept_held(&connection).await;
-    // Not a member yet (Stargate holds its answer), and still ready.
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    assert!(!env.tunnel.is_member());
-    let (status, body) = get(&env.frontend, "/health").await;
-    assert_eq!(status, 200, "the rejoin keeps the frontend ready: {body}");
-    assert!(env.tunnel.has_joined());
-
-    control.release();
-    wait_member(&env.tunnel).await;
-    assert_eq!(get(&env.frontend, "/health").await.0, 200);
-    assert_eq!(
-        control.hellos()[0].declaration_generation,
-        Some(GENERATION + 1)
-    );
-    assert_eq!(
-        env.tunnel.role().phase(),
-        dynamo_pool_link::control::RolePhase::Serving
-    );
-    let response = chat(&connection, "req-rejoined", ECHO_MODEL, &[], false).await;
-    assert_eq!(response.status, 200, "{}", response.text());
-    assert_eq!(withdrawal_metrics(&env.frontend).await, (None, 0));
-    env.tunnel.stop().await;
-}
-
-// D-PRL-02 (SRD PRL-02, DSC-07): a declaration that comes back with the same, a lower or no
-// generation leaves the pool withdrawn: nothing is dialed, and the frontend stays ready for
-// direct clients.
-#[tokio::test]
-async fn a_generation_not_above_the_withdrawn_one_stays_withdrawn() {
-    for (withdrawn_generation, recreated) in [
-        (Some(GENERATION), Some(GENERATION)),
-        (Some(GENERATION), Some(GENERATION - 1)),
-        (Some(GENERATION), None),
-        (None, None),
-    ] {
-        let env = withdrawn(withdrawn_generation).await;
-        std::fs::write(&env.path, pool_json_of(recreated)).unwrap();
-        let dialed =
-            tokio::time::timeout(Duration::from_millis(500), env.stargate.endpoint.accept()).await;
-        assert!(
-            dialed.is_err(),
-            "withdrawn {withdrawn_generation:?}, recreated {recreated:?}: dialed again"
-        );
-        assert!(
-            matches!(
-                env.tunnel.role().phase(),
-                dynamo_pool_link::control::RolePhase::Withdrawn { .. }
-            ),
-            "{:?}",
-            env.tunnel.role().phase()
-        );
-        assert_eq!(
-            env.tunnel.role().withdrawn_generation(),
-            withdrawn_generation
-        );
-        // D-PRL-02 (SRD PRL-02, DSC-07): not applied (`RelayRole::would_rejoin` is false): the
-        // role keeps the withdrawn declaration, and a restart reads the file anyway.
-        assert_eq!(
-            env.tunnel.role().declaration().generation,
-            withdrawn_generation
-        );
-        assert_eq!(get(&env.frontend, "/health").await.0, 200);
-        env.tunnel.stop().await;
-    }
-}
-
-// D-PRL-02 (SRD PRL-02), D-PXY-06 (SRD PXY-09): SIGTERM while the withdraw waits for Stargate's
-// answer ends the wait at once; the shutdown is not held for the withdraw timeout.
-#[tokio::test]
-async fn shutdown_during_the_withdraw_handshake_is_not_held() {
-    let frontend = frontend();
-    let stargate = TestStargate::start();
-    let shutdown = CancellationToken::new();
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("pool.json");
-    let json = pool_json_of(Some(GENERATION));
-    std::fs::write(&path, &json).unwrap();
-    let tunnel = start_tunnel(
-        &frontend.service,
-        stargate.target(),
-        stargate.client_config(),
-        PoolDeclaration::parse(&json, BackendKind::Dynamo)
-            .unwrap()
-            .declaration,
-        Some(path.clone()),
-        L2StartOptions {
-            declaration_poll: Duration::from_millis(50),
-            withdraw_timeout: Duration::from_secs(30),
-            ..options(&shutdown)
-        },
-    )
-    .unwrap();
-    let connection = stargate.accept().await;
-    let control = ControlPeer::accept(&connection).await;
-    wait_member(&tunnel).await;
-
-    // Stargate stops answering; the declaration is deleted.
-    control.delay_acks(Duration::from_secs(60));
-    std::fs::remove_file(&path).unwrap();
-    control
-        .wait_for("withdraw", |frames| {
-            frames
-                .iter()
-                .any(|frame| matches!(frame, ControlFrame::Withdraw(_)))
-        })
-        .await;
-    let started = std::time::Instant::now();
-    shutdown.cancel();
-    tunnel.stop().await;
-    assert!(
-        started.elapsed() < Duration::from_secs(5),
-        "the shutdown waited {:?} for the withdraw's answer",
-        started.elapsed()
-    );
-}
-
-/// The update that follows a hello: the full state, with a share of the echo model.
-fn has_full_state(control: &ControlPeer) -> bool {
-    control.updates().iter().any(|update| {
-        update.models.len() == 1
-            && update.models[0].model == ECHO_MODEL
-            && update.models[0].stats.is_some()
-    })
-}
-
-// D-PRL-02 (SRD PRL-02, DSC-07), D-PXY-05 (SRD PXY-08): a Stargate replica that holds the pool's
-// tombstone refuses the announcement with `pool withdrawn`: the pool is withdrawn without being
-// announced again, the tunnel closes and is not redialed (no loop), and the frontend stays ready
-// for direct clients. The declaration recreated at N+1 rejoins and announces in full.
-#[tokio::test]
-async fn a_pool_withdrawn_refusal_withdraws_until_a_higher_generation() {
-    let frontend = frontend();
-    let stargate = TestStargate::start();
-    let shutdown = CancellationToken::new();
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("pool.json");
-    let json = pool_json_of(Some(GENERATION));
-    std::fs::write(&path, &json).unwrap();
-    let tunnel = start_tunnel(
-        &frontend.service,
-        stargate.target(),
-        stargate.client_config(),
-        PoolDeclaration::parse(&json, BackendKind::Dynamo)
-            .unwrap()
-            .declaration,
-        Some(path.clone()),
-        L2StartOptions {
-            declaration_poll: Duration::from_millis(50),
-            withdraw_timeout: Duration::from_millis(500),
-            ..options(&shutdown)
-        },
-    )
-    .unwrap();
-    let connection = stargate.accept().await;
-    let control = ControlPeer::accept_held(&connection).await;
-    control.refuse_hellos(Some(&format!("pool withdrawn at generation {GENERATION}")));
-    control.release();
-
-    within(connection.closed()).await;
-    assert!(
-        matches!(
-            tunnel.role().phase(),
-            dynamo_pool_link::control::RolePhase::Withdrawn {
-                generation: Some(GENERATION),
-                ..
-            }
-        ),
-        "{:?}",
-        tunnel.role().phase()
-    );
-    let mut status = tunnel.replica_status().unwrap();
-    within(status.wait_for(|status| *status == ReplicaStatus::Stopped))
-        .await
-        .unwrap();
-    // Not redialed, and announced once only; the refusing stream sends no `withdraw`.
-    let dialed = tokio::time::timeout(Duration::from_millis(500), stargate.endpoint.accept()).await;
-    assert!(
-        dialed.is_err(),
-        "the frontend dialed again after the refusal"
-    );
-    assert_eq!(control.hellos().len(), 1, "{:?}", control.frames());
-    assert!(
-        !control
-            .frames()
-            .iter()
-            .any(|frame| matches!(frame, ControlFrame::Withdraw(_)))
-    );
-    assert_eq!(get(&frontend, "/health").await.0, 200);
-
-    // Recreated at N+1: dialed again, announced at N+1 and followed by the full state.
-    std::fs::write(&path, pool_json_of(Some(GENERATION + 1))).unwrap();
-    let connection = stargate.accept().await;
-    let control = ControlPeer::accept(&connection).await;
-    wait_member(&tunnel).await;
-    control
-        .wait_for("the full state", |_| has_full_state(&control))
-        .await;
-    assert_eq!(
-        control.hellos()[0].declaration_generation,
-        Some(GENERATION + 1)
-    );
-    assert_eq!(
-        tunnel.role().phase(),
-        dynamo_pool_link::control::RolePhase::Serving
-    );
-    assert_eq!(get(&frontend, "/health").await.0, 200);
-    tunnel.stop().await;
-}
-
-// D-PRL-02 (SRD PRL-02, DSC-07): after withdrawing a declaration without a generation, a
-// declaration still without one stays withdrawn; the first one with a generation (any is higher
-// than none) rejoins and announces in full.
-#[tokio::test]
-async fn a_generationless_withdrawal_waits_for_a_generation() {
-    let env = withdrawn(None).await;
-    // D-DEP-12 (SRD MDL-16, OBS-11): withdrawn without a generation.
-    assert_eq!(
-        withdrawal_metrics(&env.frontend).await,
-        (Some("deleted".to_owned()), 0)
-    );
-    std::fs::write(&env.path, pool_json_of(None)).unwrap();
-    let dialed =
-        tokio::time::timeout(Duration::from_millis(500), env.stargate.endpoint.accept()).await;
-    assert!(dialed.is_err(), "dialed again without a generation");
-    assert_eq!(env.tunnel.role().withdrawn_generation(), None);
-    assert!(matches!(
-        env.tunnel.role().phase(),
-        dynamo_pool_link::control::RolePhase::Withdrawn { .. }
-    ));
-
-    std::fs::write(&env.path, pool_json_of(Some(GENERATION))).unwrap();
-    let connection = env.stargate.accept().await;
-    let control = ControlPeer::accept(&connection).await;
-    wait_member(&env.tunnel).await;
-    control
-        .wait_for("the full state", |_| has_full_state(&control))
-        .await;
-    assert_eq!(control.hellos()[0].declaration_generation, Some(GENERATION));
-    assert_eq!(get(&env.frontend, "/health").await.0, 200);
-    env.tunnel.stop().await;
-}
-
-// D-PRL-02 (SRD PRL-02, DSC-07), D-PRL-01 (SRD PRL-01, DSC-04), D-PXY-05 (SRD PXY-08): a
-// declaration file that does not exist at start does not fail it: the frontend starts withdrawn,
-// dials and announces nothing, and is ready for direct clients, as after a withdraw. An invalid
-// file then changes nothing; the first valid one (here without a generation) is dialed, announced
-// in full and joins.
-#[tokio::test]
-async fn a_missing_declaration_starts_withdrawn_until_a_valid_file_appears() {
-    let frontend = frontend();
-    let stargate = TestStargate::start();
-    let shutdown = CancellationToken::new();
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("pool.json");
-    let ca = dir.path().join("ca.pem");
-    std::fs::write(&ca, &stargate.cert_pem).unwrap();
-    let config = L2Settings {
-        seed: Some(stargate.addr().to_string()),
-        pool_config: Some(path.clone()),
-        replica_id: Some(REPLICA_ID.to_owned()),
-        tls_ca_path: Some(ca),
-        tls_server_name: Some(SERVER_NAME.to_owned()),
-        ..L2Settings::default()
-    }
-    .resolve(|_| None)
-    .unwrap()
-    .unwrap();
-    assert!(config.pool.is_none());
-    let tunnel = start(
-        &frontend.service,
-        config,
-        L2StartOptions {
-            declaration_poll: Duration::from_millis(50),
-            ..options(&shutdown)
-        },
-    )
-    .unwrap();
-
-    assert_eq!(
-        tunnel.role().phase(),
-        dynamo_pool_link::control::RolePhase::Withdrawn {
-            reason: dynamo_pool_link::control::NO_DECLARATION.to_owned(),
-            generation: None,
-        }
-    );
-    let (status, body) = get(&frontend, "/health").await;
-    assert_eq!(status, 200, "ready for direct clients: {body}");
-    assert_eq!(
-        withdrawal_metrics(&frontend).await,
-        (Some("undeclared".to_owned()), 0)
-    );
-    let dialed = tokio::time::timeout(Duration::from_millis(500), stargate.endpoint.accept()).await;
-    assert!(dialed.is_err(), "dialed without a declaration");
-
-    // An invalid file is logged; still nothing is dialed.
-    std::fs::write(&path, "{").unwrap();
-    let dialed = tokio::time::timeout(Duration::from_millis(300), stargate.endpoint.accept()).await;
-    assert!(dialed.is_err(), "dialed with an invalid declaration");
-    assert!(matches!(
-        tunnel.role().phase(),
-        dynamo_pool_link::control::RolePhase::Withdrawn { .. }
-    ));
-
-    // The first valid declaration joins, without a generation too.
     std::fs::write(&path, pool_json()).unwrap();
-    let connection = stargate.accept().await;
-    let control = ControlPeer::accept(&connection).await;
-    wait_member(&tunnel).await;
-    let hello = control.hellos().remove(0);
-    assert_eq!(hello.declaration_generation, None);
-    let announced: Vec<&str> = hello
-        .models
-        .iter()
-        .map(|model| model.name.as_str())
-        .collect();
-    assert_eq!(announced, [ECHO_MODEL, DECLARED_MISSING_MODEL]);
-    control
-        .wait_for("the full state", |_| {
-            control
-                .updates()
-                .iter()
-                .any(|update| update.models.len() == 2)
-        })
-        .await;
-    assert_eq!(
-        tunnel.role().phase(),
-        dynamo_pool_link::control::RolePhase::Serving
-    );
-    let response = chat(&connection, "req-declared", ECHO_MODEL, &[], false).await;
-    assert_eq!(response.status, 200, "{}", response.text());
-    assert_eq!(get(&frontend, "/health").await.0, 200);
-    assert_eq!(withdrawal_metrics(&frontend).await, (None, 0));
-    tunnel.stop().await;
-}
-
-// D-PRL-02 (SRD PRL-02, DSC-07): without a declaration, the declaration file is the only way to
-// join; starting with neither fails, and nothing is dialed.
-#[tokio::test]
-async fn neither_a_declaration_nor_its_file_fails_the_start() {
-    let frontend = frontend();
-    let stargate = TestStargate::start();
-    let shutdown = CancellationToken::new();
-    let Err(error) = start_tunnel(
-        &frontend.service,
-        stargate.target(),
-        stargate.client_config(),
-        None::<PoolDeclaration>,
-        None,
-        options(&shutdown),
-    ) else {
-        panic!("started without a declaration or its file");
-    };
-    let error = error.to_string();
-    assert!(error.contains("needs its declaration file"), "{error}");
-    let dialed = tokio::time::timeout(Duration::from_millis(300), stargate.endpoint.accept()).await;
-    assert!(dialed.is_err(), "dialed without a declaration");
-}
-
-/// Waits until the frontend's metrics hold `line`, and returns them.
-async fn metrics_with(frontend: &Frontend, line: &str) -> String {
-    within(async {
-        loop {
-            let (_, metrics) = get(frontend, "/metrics").await;
-            if metrics.lines().any(|candidate| candidate == line) {
-                return metrics;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-}
-
-// D-DEP-12 (SRD MDL-16, OBS-11), D-SEC-05 (SRD PSA-09, PSA-10): a Stargate replica that refuses
-// the tunnel handshake (`authentication failed`: it does not accept the pool token) shows in the
-// membership metric as `not_member` with the refusal `not_authorized` within that attempt, before
-// the next one is answered; the frontend never joined, so it stays not ready. A later accepted
-// handshake replaces the refusal with membership.
-#[tokio::test]
-async fn a_refused_handshake_shows_as_not_authorized() {
-    let frontend = frontend();
-    let stargate = TestStargate::start();
-    let shutdown = CancellationToken::new();
+    let cert = feed_cert();
     let tunnel = start_tunnel(
         &frontend.service,
         stargate.target(),
         stargate.client_config(),
         pool(),
-        None,
-        options(&shutdown),
+        Some(path.clone()),
+        L2StartOptions {
+            declaration_poll: Duration::from_millis(50),
+            feed: Some(test_feed(&cert)),
+            ..options(&shutdown)
+        },
     )
     .unwrap();
-
-    let incoming = within(stargate.endpoint.accept()).await.unwrap();
-    let refused = within(incoming.into_future()).await.unwrap();
-    refuse_handshake(&refused, "authentication failed").await;
-    let metrics = metrics_with(
-        &frontend,
-        "dynamo_frontend_l2_stargate_replicas{refusal=\"not_authorized\",state=\"not_member\"} 1",
-    )
-    .await;
-    assert!(
-        metrics.contains("dynamo_frontend_l2_stargate_replicas{refusal=\"\",state=\"member\"} 0"),
-        "{metrics}"
-    );
-    assert_eq!(get(&frontend, "/health").await.0, 503, "never joined");
-
     let connection = stargate.accept().await;
-    let _control = ControlPeer::accept(&connection).await;
-    wait_member(&tunnel).await;
-    metrics_with(
-        &frontend,
-        "dynamo_frontend_l2_stargate_replicas{refusal=\"not_authorized\",state=\"not_member\"} 0",
+    wait_connected(&tunnel).await;
+    let relay = TestRelay::start(tunnel.feed_addr().unwrap(), &cert);
+
+    // A third model is declared: reported (inactive, not served here), and a 404 for it is now
+    // this replica's transient refusal (declared here, not served), not an eviction.
+    const ADDED: &str = "added-model";
+    std::fs::write(
+        &path,
+        json!({"models": [{"name": ECHO_MODEL}, {"name": DECLARED_MISSING_MODEL}, {"name": ADDED}]})
+            .to_string(),
     )
-    .await;
-    metrics_with(
-        &frontend,
-        "dynamo_frontend_l2_stargate_replicas{refusal=\"\",state=\"member\"} 1",
-    )
-    .await;
+    .unwrap();
+    relay
+        .wait_for("the added model", |relay| {
+            relay.last_status(ADDED) == Some(ModelStatus::Inactive)
+        })
+        .await;
+    assert!(tunnel.declared_models().contains(&ADDED.to_owned()));
+    let refused = chat(&connection, "req-added", ADDED, &[], true).await;
+    assert_eq!(refused.status, 503);
+    assert_eq!(refused.headers["x-stargate-refusal-scope"], "transient");
+
+    // An invalid file is ignored: the last good declaration stays.
+    std::fs::write(&path, "{").unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(tunnel.declared_models().contains(&ADDED.to_owned()));
+
+    // Deleted: the tunnel drains and closes; the frontend stays ready for direct clients.
+    std::fs::remove_file(&path).unwrap();
+    within(connection.closed()).await;
+    let mut status = tunnel.replica_status().unwrap();
+    within(status.wait_for(|status| *status == ReplicaStatus::Stopped))
+        .await
+        .unwrap();
     assert_eq!(get(&frontend, "/health").await.0, 200);
+
+    // Back: dialed again, and served.
+    std::fs::write(&path, pool_json()).unwrap();
+    let connection = stargate.accept().await;
+    wait_connected(&tunnel).await;
+    let response = chat(&connection, "req-back", ECHO_MODEL, &[], false).await;
+    assert_eq!(response.status, 200);
     tunnel.stop().await;
+}
+
+// D-PRL-02 (SRD PRL-02, DSC-07), D-PXY-05 (SRD PXY-08): a declaration file that does not exist
+// at start dials nothing and leaves the frontend ready for direct clients; the first valid file
+// dials.
+#[tokio::test]
+async fn a_missing_declaration_dials_nothing_until_a_file_appears() {
+    let frontend = frontend();
+    let stargate = TestStargate::start();
+    let shutdown = CancellationToken::new();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("pool.json");
+    let tunnel = start_tunnel(
+        &frontend.service,
+        stargate.target(),
+        stargate.client_config(),
+        None,
+        Some(path.clone()),
+        L2StartOptions {
+            declaration_poll: Duration::from_millis(50),
+            ..options(&shutdown)
+        },
+    )
+    .unwrap();
+    let early = tokio::time::timeout(Duration::from_millis(300), stargate.endpoint.accept()).await;
+    assert!(early.is_err(), "dialed without a declaration");
+    assert_eq!(get(&frontend, "/health").await.0, 200);
+    assert!(tunnel.declared_models().is_empty());
+
+    // An invalid file dials nothing either.
+    std::fs::write(&path, "{").unwrap();
+    let early = tokio::time::timeout(Duration::from_millis(300), stargate.endpoint.accept()).await;
+    assert!(early.is_err(), "dialed with an invalid declaration");
+
+    std::fs::write(&path, pool_json()).unwrap();
+    let connection = stargate.accept().await;
+    wait_connected(&tunnel).await;
+    assert_eq!(
+        tunnel.declared_models(),
+        [ECHO_MODEL, DECLARED_MISSING_MODEL]
+    );
+    let response = chat(&connection, "req-first", ECHO_MODEL, &[], false).await;
+    assert_eq!(response.status, 200);
+    tunnel.stop().await;
+}
+
+// D-PRL-01 (SRD PRL-01, DSC-04), D-PXY-06 (SRD PXY-09): a declaration read that hangs (a FIFO
+// stands in for a stuck network mount) delays neither the shutdown nor the draining report.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_hung_declaration_read_never_delays_the_shutdown() {
+    let frontend = frontend();
+    let stargate = TestStargate::start();
+    let shutdown = CancellationToken::new();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("pool.json");
+    std::fs::write(&path, pool_json()).unwrap();
+    let cert = feed_cert();
+    let tunnel = start_tunnel(
+        &frontend.service,
+        stargate.target(),
+        stargate.client_config(),
+        pool(),
+        Some(path.clone()),
+        L2StartOptions {
+            declaration_poll: Duration::from_millis(50),
+            feed: Some(test_feed(&cert)),
+            ..options(&shutdown)
+        },
+    )
+    .unwrap();
+    let connection = stargate.accept().await;
+    wait_connected(&tunnel).await;
+    let relay = TestRelay::start(tunnel.feed_addr().unwrap(), &cert);
+    relay
+        .wait_for("the first report", |relay| !relay.whole().is_empty())
+        .await;
+
+    // The next read opens a FIFO no one writes to, and blocks. The guard releases it when the
+    // test ends, also on a failure, so the runtime's blocking pool can shut down.
+    std::fs::remove_file(&path).unwrap();
+    let made = std::process::Command::new("mkfifo")
+        .arg(&path)
+        .status()
+        .unwrap();
+    assert!(made.success());
+    let _release = ReleaseFifo(path.clone());
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let started = std::time::Instant::now();
+    shutdown.cancel();
+    relay
+        .wait_for("the draining report", |relay| {
+            relay.last_status(ECHO_MODEL) == Some(ModelStatus::Draining)
+        })
+        .await;
+    within(connection.closed()).await;
+    tunnel.stop().await;
+    assert!(
+        started.elapsed() < Duration::from_secs(4),
+        "the shutdown took {:?}",
+        started.elapsed()
+    );
+}
+
+/// Opens a FIFO for writing, so a reader blocked on it gets end of file.
+#[cfg(unix)]
+struct ReleaseFifo(std::path::PathBuf);
+
+#[cfg(unix)]
+impl Drop for ReleaseFifo {
+    fn drop(&mut self) {
+        let path = self.0.clone();
+        // Opening blocks until a reader is there; a detached thread never holds the test up.
+        std::thread::spawn(move || drop(std::fs::OpenOptions::new().write(true).open(path)));
+        std::thread::sleep(Duration::from_millis(200));
+    }
 }

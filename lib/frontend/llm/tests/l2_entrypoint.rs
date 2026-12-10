@@ -7,15 +7,17 @@
 //! process, an ephemeral HTTP port and explicit L2 settings that point at an in-process Stargate
 //! replica (`common/l2_stargate.rs`). These tests check what only the entrypoint does:
 //!
-//! - the settings are resolved and the tunnel dials once the listener is bound, and the relay
-//!   role joins with the declaration on the control stream;
-//! - the runtime's shutdown first reports the replica's models draining on the control stream
-//!   and waits for Stargate's answer (bounded by 2 s), also when the frontend is idle and its
-//!   listener drains at once, then drains the tunnel and the HTTP listener together: a new tunnel
+//! - the settings are resolved and the tunnel dials once the listener is bound; it carries
+//!   requests only (protocol version 4: the pool relay announces the pool, D-PRL-09);
+//! - the runtime's shutdown drains the tunnel and the HTTP listener together: a new tunnel
 //!   request gets `draining`, an in-flight tunnel request holds the listener's drain (its
 //!   inflight permit) and finishes, and `run` returns only after the tunnel has closed (its
-//!   `stop` and graceful-task guard);
+//!   `stop` and graceful-task guard); without a feed (these settings have none) nothing else
+//!   holds an idle frontend's shutdown;
 //! - explicit settings win over `DYN_L2_*`, also when they leave L2 off (D-PXY-13).
+//!
+//! The feed's draining report on shutdown is tested with the tunnel (`l2_tunnel.rs`), where a
+//! test validator stands in for the TokenReview API the entrypoint's feed uses.
 //!
 //! ```text
 //! cargo test -p dynamo-llm --features l2 --test l2_entrypoint
@@ -37,14 +39,13 @@ use dynamo_discovery::engines::make_echo_engine;
 use dynamo_llm::entrypoint::{EngineConfig, HttpFrontend};
 use dynamo_llm::l2::L2Settings;
 use dynamo_model_card::local_model::LocalModelBuilder;
-use dynamo_pool_link::state::ModelStatus;
 use dynamo_pool_link::wire::RecvBodyFrame;
-use dynamo_pool_link::wire::control::ControlFrame;
 use dynamo_runtime::{DistributedRuntime, Runtime, distributed::DistributedConfig};
-use l2_frontend::{ECHO_MODEL, within};
+use l2_frontend::{ECHO_MODEL, WAIT, within};
 use l2_stargate::{
-    ControlPeer, REPLICA_ID, SERVER_NAME, TestStargate, assert_draining_refusal, chat, chat_body,
-    read_head, send_request, stargate_headers, streamed_content,
+    REPLICA_ID, SERVER_NAME, TestResponse, TestStargate, assert_draining_refusal,
+    assert_no_control_stream, chat, chat_body, read_head, send_request, stargate_headers,
+    streamed_content,
 };
 use serde_json::json;
 use serial_test::serial;
@@ -118,18 +119,9 @@ async fn entrypoint_serves_the_tunnel_and_drains_it_with_the_listener() {
             .run(drt.clone(), engine_config().await),
     );
 
-    // The listener is bound before the tunnel dials; the relay role joins on the control
-    // stream with the declaration, and the tunnel serves through the router.
+    // The listener is bound before the tunnel dials; the tunnel serves through the router and
+    // opens no control stream.
     let connection = stargate.accept().await;
-    let control = ControlPeer::accept(&connection).await;
-    control
-        .wait_for("the pool's hello", |_| {
-            control
-                .hellos()
-                .iter()
-                .any(|hello| hello.models.iter().any(|model| model.name == ECHO_MODEL))
-        })
-        .await;
     let response = chat(&connection, "req-1", ECHO_MODEL, &[], true).await;
     assert_eq!(response.status, 200, "{}", response.text());
     assert_eq!(streamed_content(&response.text()), "hello");
@@ -146,22 +138,12 @@ async fn entrypoint_serves_the_tunnel_and_drains_it_with_the_listener() {
     let (status, _) = read_head(&mut in_flight).await;
     assert_eq!(status, 200);
 
-    // SIGTERM: the runtime cancels its endpoint token. The role reports the model draining
-    // first (D-PRL-02), while the tunnel still serves.
-    drt.shutdown();
-    control
-        .wait_for("the draining report", |_| {
-            control.updates().iter().any(|update| {
-                update.models.iter().any(|m| {
-                    m.model == ECHO_MODEL
-                        && m.status == Some(dynamo_pool_link::state::ModelStatus::Draining)
-                })
-            })
-        })
-        .await;
+    assert_no_control_stream(&connection, Duration::from_millis(200)).await;
 
-    // A new tunnel request is refused with `draining`.
-    let refused = chat(&connection, "req-new", ECHO_MODEL, &[], true).await;
+    // SIGTERM: the runtime cancels its endpoint token. A new tunnel request is refused with
+    // `draining` from then on.
+    drt.shutdown();
+    let refused = refused_when_draining(&connection).await;
     assert_draining_refusal(&refused, "req-new");
 
     // The in-flight tunnel request holds the HTTP listener's drain (its inflight permit).
@@ -237,7 +219,6 @@ async fn without_explicit_settings_the_environment_is_read() {
         let drt = runtime().await;
         let run = tokio::spawn(HttpFrontend::default().run(drt.clone(), engine_config().await));
         let connection = stargate.accept().await;
-        let _control = ControlPeer::accept(&connection).await;
         let response = chat(&connection, "req-env", ECHO_MODEL, &[], false).await;
         assert_eq!(response.status, 200);
         drt.shutdown();
@@ -271,91 +252,47 @@ async fn invalid_l2_configuration_fails_startup() {
     drt.shutdown();
 }
 
-/// Starts the entrypoint against `stargate` and returns its task and the joined control stream.
-async fn joined(
-    stargate: &TestStargate,
-    files: &L2Files,
-    drt: &DistributedRuntime,
-) -> (
-    tokio::task::JoinHandle<anyhow::Result<()>>,
-    quinn::Connection,
-    ControlPeer,
-) {
+/// The first answer to a new tunnel request that is not served: once the runtime's shutdown
+/// reached the tunnel handler or the tunnel, the pool-link `draining` refusal.
+async fn refused_when_draining(connection: &quinn::Connection) -> TestResponse {
+    tokio::time::timeout(WAIT, async {
+        loop {
+            let response = chat(connection, "req-new", ECHO_MODEL, &[], true).await;
+            if response.status != 200 {
+                return response;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("no draining refusal")
+}
+
+// D-PXY-06 (SRD PXY-09, MDL-09), D-PXY-15 (SRD PXY-07): SIGTERM on an idle frontend without a
+// feed: nothing waits for a relay, the listener and the tunnel drain at once, and `run` returns
+// after the tunnel closed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn idle_shutdown_without_a_feed_is_prompt() {
+    let stargate = TestStargate::start();
+    let files = l2_files(&stargate);
+    let drt = runtime().await;
     let run = tokio::spawn(
         HttpFrontend::default()
-            .l2_settings(settings(stargate, files))
+            .l2_settings(settings(&stargate, &files))
             .run(drt.clone(), engine_config().await),
     );
     let connection = stargate.accept().await;
-    let control = ControlPeer::accept(&connection).await;
-    // Joined: the hello and the first state were answered.
-    control
-        .wait_for("the hello and the state answered", |frames| {
-            frames
-                .iter()
-                .any(|frame| matches!(frame, ControlFrame::StateUpdate(_)))
-        })
-        .await;
-    (run, connection, control)
-}
+    let response = chat(&connection, "req-1", ECHO_MODEL, &[], false).await;
+    assert_eq!(response.status, 200);
 
-/// The index of the first `stateUpdate` reporting every model draining.
-fn draining_report(frames: &[ControlFrame]) -> Option<usize> {
-    frames.iter().position(|frame| {
-        matches!(frame, ControlFrame::StateUpdate(update)
-            if !update.models.is_empty()
-                && update.models.iter().all(|model| model.status == Some(ModelStatus::Draining)))
-    })
-}
-
-// D-PRL-02 (SRD PRL-02), D-PXY-06 (SRD PXY-09, MDL-09): SIGTERM on an idle frontend. The HTTP
-// listener drains at once, but the tunnel stays up until Stargate has answered the draining
-// report; only then does the control stream end.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[serial]
-async fn idle_shutdown_waits_for_the_draining_report_answer() {
-    let stargate = TestStargate::start();
-    let files = l2_files(&stargate);
-    let drt = runtime().await;
-    let (run, _connection, control) = joined(&stargate, &files, &drt).await;
-
-    // Stargate answers slowly from now on.
-    control.delay_acks(Duration::from_millis(500));
-    drt.shutdown();
-    let answered_at_end = control.wait_ended().await;
-    let frames = control.frames();
-    let report = draining_report(&frames).expect("a draining report");
-    assert!(
-        answered_at_end > report,
-        "the control stream ended before Stargate answered the draining report \
-         ({answered_at_end} frames answered, the report is frame {report}): {frames:?}"
-    );
-    within(run).await.unwrap().unwrap();
-}
-
-// D-PRL-02 (SRD PRL-02), D-PXY-06 (SRD PXY-09): an unanswered draining report holds an idle
-// frontend's shutdown for its bound (2 s), no longer.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[serial]
-async fn idle_shutdown_bounds_an_unanswered_draining_report() {
-    let stargate = TestStargate::start();
-    let files = l2_files(&stargate);
-    let drt = runtime().await;
-    let (run, _connection, control) = joined(&stargate, &files, &drt).await;
-
-    // Stargate stops answering.
-    control.delay_acks(Duration::from_secs(60));
     let started = std::time::Instant::now();
     drt.shutdown();
     within(run).await.unwrap().unwrap();
-    let took = started.elapsed();
-    assert!(draining_report(&control.frames()).is_some());
+    within(connection.closed()).await;
     assert!(
-        took >= Duration::from_millis(1_800),
-        "the shutdown did not wait for the report: {took:?}"
-    );
-    assert!(
-        took < Duration::from_secs(5),
-        "the report held the shutdown too long: {took:?}"
+        started.elapsed() < Duration::from_secs(3),
+        "the idle shutdown took {:?}",
+        started.elapsed()
     );
 }

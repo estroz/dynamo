@@ -61,6 +61,10 @@ NO_L2 = {
     "tls_server_name": None,
     "tls_insecure": False,
     "input_tps_capacity": None,
+    "feed_listen": None,
+    "feed_cert_path": None,
+    "feed_key_path": None,
+    "feed_relay_account": None,
 }
 
 
@@ -96,6 +100,10 @@ def test_l2_cli_flags_become_binding_args() -> None:
         "tls_server_name": "stargate-0.us-east.l2.example",
         "tls_insecure": False,
         "input_tps_capacity": None,
+        "feed_listen": None,
+        "feed_cert_path": None,
+        "feed_key_path": None,
+        "feed_relay_account": None,
     }
 
 
@@ -230,3 +238,45 @@ def test_l2_input_tps_capacity(monkeypatch: pytest.MonkeyPatch) -> None:
             parse_frontend_config(
                 [*L2_ARGS, "--l2-tls-insecure", "--l2-input-tps-capacity", invalid]
             )
+
+
+FEED_ARGS = [
+    "--l2-feed-listen",
+    "4434",
+    "--l2-feed-cert-path",
+    "/etc/dynamo/l2-feed/tls.crt",
+    "--l2-feed-key-path",
+    "/etc/dynamo/l2-feed/tls.key",
+    "--l2-feed-relay-account",
+    "team-a/pool-a-l2-relay",
+]
+
+
+# D-PXY-15 (SRD PXY-07, PRL-07): the accounting feed's flags reach Rust together.
+def test_l2_feed_flags_become_binding_args(monkeypatch: pytest.MonkeyPatch) -> None:
+    config = parse_frontend_config([*L2_ARGS, "--l2-tls-insecure", *FEED_ARGS])
+    assert config.l2_args() == {
+        **NO_L2,
+        "seed": "stargate.us-east.l2.example:4433",
+        "pool_config": "/etc/dynamo/l2/pool.json",
+        "tls_insecure": True,
+        "feed_listen": "4434",
+        "feed_cert_path": "/etc/dynamo/l2-feed/tls.crt",
+        "feed_key_path": "/etc/dynamo/l2-feed/tls.key",
+        "feed_relay_account": "team-a/pool-a-l2-relay",
+    }
+    monkeypatch.setenv("DYN_L2_FEED_LISTEN", "[::]:4434")
+    monkeypatch.setenv("DYN_L2_FEED_CERT_PATH", "/cert.pem")
+    monkeypatch.setenv("DYN_L2_FEED_KEY_PATH", "/key.pem")
+    monkeypatch.setenv("DYN_L2_FEED_RELAY_ACCOUNT", "team-a/relay")
+    config = parse_frontend_config([*L2_ARGS, "--l2-tls-insecure"])
+    assert config.l2_args()["feed_listen"] == "[::]:4434"
+    assert config.l2_args()["feed_relay_account"] == "team-a/relay"
+
+
+# D-PXY-15 (SRD PXY-07): some of the feed flags without the others is a flag error.
+def test_l2_feed_flags_go_together() -> None:
+    with pytest.raises(ValueError, match="or none"):
+        parse_frontend_config(
+            [*L2_ARGS, "--l2-tls-insecure", "--l2-feed-listen", "4434"]
+        )

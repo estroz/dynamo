@@ -201,7 +201,7 @@ async fn run_with_router_plugins(
         .unwrap_or_else(crate::l2::L2Settings::from_env)
         .resolve_off_runtime()
         .await?;
-    // D-PXY-05 (SRD PXY-08): model updates reach the L2 relay role at once; `None` without L2.
+    // D-PXY-05 (SRD PXY-08): model updates reach the L2 feed at once; `None` without L2.
     #[cfg(feature = "l2")]
     let model_updates = l2_config
         .as_ref()
@@ -273,6 +273,12 @@ async fn run_with_router_plugins(
     http_service_builder = http_service_builder
         .runtime(Some(distributed_runtime.clone()))
         .namespace(local_model.namespace().map(str::to_owned));
+    // D-PXY-15 (SRD PXY-07, PRL-07): an L2 pool proxy's load reaches the pool relay over its
+    // feed; the 1 s `frontend_load` event would be a second load path for the same pool.
+    #[cfg(feature = "l2")]
+    if l2_config.is_some() {
+        http_service_builder = http_service_builder.publish_frontend_load(false);
+    }
     for extension in frontend_route_extensions {
         http_service_builder = http_service_builder.add_frontend_route_extension_arc(extension);
     }
@@ -500,7 +506,7 @@ async fn run_watcher(
                 tracing::error!(%error, "failed to update HTTP endpoints");
             }
             update_model_metrics(model_update, metrics.clone(), migration_limit);
-            // D-PXY-05 (SRD PXY-08): the L2 relay role publishes model changes at once.
+            // D-PXY-05 (SRD PXY-08): the L2 feed reports model changes at once.
             if let Some(model_updates) = &model_updates {
                 model_updates.notify_one();
             }
