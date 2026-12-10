@@ -1187,8 +1187,9 @@ pub struct ProxyState {
     pub incarnation: Option<u64>,
     /// When the proxy sampled its newest report this relay holds, Unix milliseconds. Every value
     /// of the proxy replica's last whole entry from this relay is current as of the latest such
-    /// time; Stargate keeps, per proxy replica, the entry with the newest time across the pool's
-    /// relay replicas (D-PRL-04).
+    /// time, so a value's age runs from the later of its own group time and this; Stargate keeps,
+    /// per proxy replica, the entry with the newest time across the pool's relay replicas
+    /// (D-PRL-04). `None` (0 on the wire): the values have no age and count as stale.
     pub observed_at_unix_ms: Option<u64>,
     /// `None`: unchanged since this relay's last entry for the proxy replica (only the time
     /// advances). Otherwise the proxy replica's whole state, one entry per model; a model not
