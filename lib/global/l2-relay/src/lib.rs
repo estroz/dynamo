@@ -16,7 +16,7 @@
 //! | [`config`] | 3.6 D-PRL-09; 5 D-DEP-10; 3.7 D-DSC-02; 4.7 D-SEC-02, D-SEC-03 | Flags and environment, checked: one Stargate target, explicit trust, the graph's namespaces (never the global one), pod-mode Kubernetes discovery |
 //! | [`run`] | 3.6 D-PRL-09, D-PRL-01, D-PRL-02, D-PRL-03; 3.5 D-PXY-15; 3.7 D-DSC-03, D-DSC-04 | pool-link's relay core assembled: control streams, the feed, the declaration's lifecycle (withdraw, rejoin), readiness |
 //! | [`roster`] | 3.5 D-PXY-15 | The proxy roster from the frontend Service's EndpointSlices (`targetRef.uid`, pod IP and feed port) |
-//! | [`state`] | 3.6 D-PRL-09 | The pool-wide state: readiness (unknown absent, not ready inactive, ready active, LoRA per adapter), engine KV and concurrency complete or absent, per role for disaggregated graphs, declared names matched to served names or aliases |
+//! | [`state`] | 3.6 D-PRL-09 | The pool-wide state: readiness (unknown absent, not ready inactive, ready active, LoRA per adapter), engine KV and concurrency complete or absent from KV-holding workers only, per role for disaggregated graphs, declared names matched to served names or aliases |
 //! | [`metrics`] | 5 D-DEP-12; 3.7 D-DSC-05 | The shared `l2_relay_*` series |
 //! | [`http`] | 3.6 D-PRL-09; 5 D-DEP-10 | `/metrics`, `/health` (readiness), `/live` |
 //!
@@ -89,9 +89,12 @@
 //!
 //! - Design note (D-PRL-09): the graph's Dynamo namespaces are a relay setting, not a
 //!   declaration field (see [`config`]).
-//! - Design note (D-PRL-09, D-PRL-04): router load from `scheduler_load` fills the engine's KV
-//!   in use when the workers' report is missing, since pool-link's `EngineState` has no separate
-//!   field for it (see [`state`]).
+//! - Design note (D-PRL-09): KV in use comes from the workers' `kv_metrics` only. Router load
+//!   (`scheduler_load`) is a different measure with no field in pool-link's `EngineState`; it is
+//!   gathered but not published, a possible future field (see [`state`]).
+//! - Design note (D-PRL-09): the end of the model-card watch is fatal (the process exits and
+//!   Kubernetes restarts it), as in main's host; instance-watch and subscription failures are
+//!   retried with backoff, their values absent meanwhile (see [`run_process`]).
 
 pub mod config;
 pub mod http;
@@ -123,6 +126,12 @@ pub const RELAY_COMPONENT: &str = "l2-relay";
 /// the Dynamo runtime with its Kubernetes discovery, the serving-state watch of the graph's
 /// namespaces, the pool-wide state source, the EndpointSlice roster, the relay core, and the HTTP
 /// port. On shutdown the relay's streams finish and nothing is withdrawn (D-PRL-02).
+///
+/// Fails, after the same orderly stop, when the serving state's model-card watch ends
+/// unexpectedly (`ServingStateWatch::failed`): the facts are no longer current, the relay is not
+/// ready from that moment, and the process exits so Kubernetes restarts it (as main's Pool Relay
+/// host treats the same event). Instance-watch and load-subscription failures are retried inside
+/// the serving state; meanwhile the affected readiness and KV usage are absent.
 pub async fn run_process(runtime: Runtime, config: RelayConfig) -> anyhow::Result<()> {
     let drt = DistributedRuntime::from_settings(runtime).await?;
     let component = drt
@@ -171,7 +180,9 @@ pub async fn run_process(runtime: Runtime, config: RelayConfig) -> anyhow::Resul
 
     let registry = prometheus::Registry::new();
     let relay = handle.relay().clone();
-    let ready = Arc::new(move || is_ready(&relay));
+    // D-PRL-09 (SRD PRL-01): not ready once the pool-wide facts stopped being current.
+    let facts = serving.subscribe();
+    let ready = Arc::new(move || is_ready(&relay) && facts.borrow().failure.is_none());
     let metrics_ready = ready.clone();
     RelayMetrics::new(handle.relay().clone(), handle.links().clone(), move || {
         metrics_ready()
@@ -188,6 +199,18 @@ pub async fn run_process(runtime: Runtime, config: RelayConfig) -> anyhow::Resul
         http_shutdown.clone(),
     ));
 
+    // D-PRL-09 (SRD PRL-01, PRL-03): the end of the model-card watch is fatal, as in main's
+    // relay host: the replica stops (its streams finish, nothing is withdrawn) and exits with an
+    // error, so Kubernetes restarts it; the other relay replicas keep the pool published, and the
+    // values this replica published age out at Stargate meanwhile.
+    let failure = tokio::select! {
+        () = shutdown.cancelled() => None,
+        reason = serving.failed() => Some(reason),
+    };
+    if let Some(reason) = &failure {
+        tracing::error!(%reason, "the pool-wide state is no longer current; stopping the relay replica");
+        shutdown.cancel();
+    }
     handle.wait().await;
     http_shutdown.cancel();
     if let Ok(Err(error)) = http.await {
@@ -195,5 +218,8 @@ pub async fn run_process(runtime: Runtime, config: RelayConfig) -> anyhow::Resul
     }
     serving.shutdown().await;
     drt.shutdown();
-    Ok(())
+    match failure {
+        Some(reason) => Err(anyhow::anyhow!("the L2 relay stopped: {reason}")),
+        None => Ok(()),
+    }
 }

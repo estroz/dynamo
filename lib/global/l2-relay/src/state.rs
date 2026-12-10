@@ -8,9 +8,8 @@
 //! readiness per `(namespace, model)` from main's readiness evaluator
 //! (`dynamo_model_card::readiness::evaluate_readiness`) over the discovery cards and instance
 //! watches of the graph's namespaces, per LoRA adapter, and per serving endpoint its KV capacity
-//! and concurrency from the cards, its KV usage from `kv_metrics` and its routers' view from
-//! `scheduler_load`. [`pool_snapshot`] maps them to one `relay::ModelSnapshot` per declared
-//! model name, following D-PRL-09's rules:
+//! and concurrency from the cards and its KV usage from `kv_metrics`. [`pool_snapshot`] maps
+//! them to one `relay::ModelSnapshot` per declared model name, following D-PRL-09's rules:
 //!
 //! - Model names: a declared name matches a served base model, an alias of one, or a served LoRA
 //!   adapter (or its alias). A declared name that matches nothing in discovery is `NotReady`
@@ -20,37 +19,50 @@
 //!   only under a ready base: it is `NotReady` when either is unavailable, `None` when either is
 //!   unknown. A model served in several of the graph's namespaces is ready when any is, unknown
 //!   when none is ready and any is unknown.
-//! - Engine state, complete or absent field by field over the endpoints that serve the model:
-//!   KV capacity (blocks from the cards' runtime configuration times the block size, every rank
-//!   declared), KV in use (the workers' `kv_metrics` over every declared rank, else the routers'
-//!   `scheduler_load` decode blocks over every rank, see the design note), and max concurrency
-//!   (`max_num_seqs` times the data-parallel size, every worker declaring it). A field one
-//!   endpoint lacks is absent, never a partial sum; with no field known the engine state is
-//!   absent.
+//! - Engine state, complete or absent field by field over the endpoints that serve the model and
+//!   hold KV (aggregated or legacy workers; prefill and decode workers per role; never encode
+//!   workers): KV capacity (blocks from the cards' runtime configuration times the block size,
+//!   every rank declared), KV in use (the workers' `kv_metrics` over every declared rank, while
+//!   the subscription lives), and max concurrency (`max_num_seqs` times the data-parallel size,
+//!   every worker declaring it). A field one endpoint lacks is absent, never a partial sum; with
+//!   no field known the engine state is absent.
 //! - Disaggregated graphs: when the model's endpoints have prefill or decode workers, the state
 //!   is reported per role (`names::ROLE_PREFILL`, `names::ROLE_DECODE`; the relay takes the
 //!   pool's engine values from the decode role), and not as one engine.
 //!
 //! The state is re-sampled every [`DEFAULT_REFRESH`] (1 s) and on every change, so the times it
 //! carries keep advancing while its sources live: Stargate ages a total out by its time
-//! (D-SG-07), and a relay heartbeat refreshes nothing by itself.
+//! (D-SG-07), and a relay heartbeat refreshes nothing by itself. Once the serving state reports
+//! a failure (its model-card watch ended, `ServingState::failure`) or its watch is gone, the
+//! source stops sampling: the last snapshot stays with its times, so its values age out at
+//! Stargate instead of being re-stamped as fresh (the relay process exits on that failure,
+//! `crate::run_process`).
 //!
 //! Design notes:
 //!
 //! - Design note (D-PRL-09): "observed at" is the sampling time for the values the cards give
-//!   (capacity, concurrency) and for readiness: the card and instance watches are live, so the
-//!   values are current as of the sample. For KV usage from `kv_metrics` too, while the
-//!   subscription is up: the workers publish a rank's usage when it changes, so its last report
-//!   stands until the next. The routers' view carries its own publish time (the oldest counted).
-//! - Design note (D-PRL-09, D-PRL-04): pool-link's `EngineState` has one KV-in-use field. The
-//!   workers' report is authoritative; a worker idle since before the relay started has not
-//!   reported yet, so its rank would leave the field absent until it changes. The routers'
-//!   scheduler views (the "router load" of D-PRL-09) are republished every second, so they fill
-//!   the field then, as the blocks Dynamo's own router admits against. Main's relay publishes
-//!   both separately; the SDD names no wire field for router load, so it is folded here.
+//!   (capacity, concurrency) and for readiness: the card and instance watches are live (an
+//!   instance watch that fails makes the readiness unknown until it lists again), so the values
+//!   are current as of the sample. For KV usage from `kv_metrics` too, while the subscription is
+//!   up: the workers publish a rank's usage when it changes, so its last report stands until the
+//!   next; a failed subscription makes it absent.
+//! - Design note (D-PRL-09): KV in use is the workers' `kv_metrics` only. A worker idle since
+//!   before the relay started has not reported yet, so the field stays absent until every rank
+//!   has (complete or absent). The routers' scheduler views (`scheduler_load`, main's "router
+//!   load": active requests' blocks and prefill tokens) are a different measure and are not
+//!   published: pool-link's `EngineState` has no field for them. Main's relay publishes both;
+//!   an optional router-load field (for example active decode blocks and prefill tokens per
+//!   role) is a possible future addition to `EngineState` and the wire (D-PRL-09).
 //! - Design note (D-PRL-09): an adapter's engine values are its base model's endpoints' (the KV
 //!   cache and slots are shared), and aggregated endpoints of a model that also has prefill or
 //!   decode endpoints are not reported (the roles describe the disaggregated route).
+//! - Design note (D-PRL-03, D-PRL-09): re-stamping makes every sample a change, so the relay
+//!   sends each declared model's pool-level entry to every Stargate replica every second even
+//!   when no value changed; pool-link's `PoolStateSource` asks for a snapshot only on a change.
+//!   Stargate needs the advancing times, since it ages these values by them and the relay's
+//!   heartbeat refreshes nothing. A time-only refresh of pool-level entries (as `ProxyState`
+//!   without models already does for proxies) would carry the same information at less cost;
+//!   it needs a pool-link and D-PRL-03 change, so it is left for that item.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -180,17 +192,12 @@ fn sum_all(
     })
 }
 
-/// One endpoint's KV blocks in use and when they were observed: the workers' report while its
-/// subscription lives (current as of `now_ms`), else the routers' view.
-fn used_blocks(endpoint: &ServingEndpoint, now_ms: u64) -> Option<(u64, u64)> {
+// D-PRL-09 (SRD PRL-07): KV in use is the workers' report only.
+/// One endpoint's KV blocks in use: the workers' report over every declared rank, while its
+/// subscription lives; `None` otherwise.
+fn used_blocks(endpoint: &ServingEndpoint) -> Option<u64> {
     let load = &endpoint.load;
-    if load.kv_live
-        && let Some(used) = load.kv.kv_used_blocks
-    {
-        return Some((used, now_ms));
-    }
-    load.active_decode_blocks
-        .zip(load.scheduler_observed_at_unix_ms)
+    load.kv_live.then_some(load.kv.kv_used_blocks).flatten()
 }
 
 // D-PRL-09 (SRD PRL-03, PRL-07): engine values complete or absent, field by field.
@@ -211,26 +218,18 @@ fn engine_of(endpoints: &[&ServingEndpoint], now_ms: u64) -> Option<EngineState>
             .total_kv_blocks
             .and_then(|blocks| tokens(blocks, endpoint))
     });
-    let used: Option<(u64, u64)> =
-        endpoints
-            .iter()
-            .try_fold((0u64, now_ms), |(sum, oldest), endpoint| {
-                let (blocks, observed) = used_blocks(endpoint, now_ms)?;
-                Some((
-                    sum.saturating_add(tokens(blocks, endpoint)?),
-                    oldest.min(observed),
-                ))
-            });
+    let used = sum_all(endpoints, |endpoint| {
+        used_blocks(endpoint).and_then(|blocks| tokens(blocks, endpoint))
+    });
     let concurrency = sum_all(endpoints, |endpoint| endpoint.max_concurrency);
     if capacity.is_none() && used.is_none() && concurrency.is_none() {
         return None;
     }
-    let observed = used.map_or(now_ms, |(_, observed)| observed);
     Some(EngineState {
         kv_cache_capacity_tokens: capacity,
-        kv_cache_used_tokens: used.map(|(tokens, _)| tokens),
+        kv_cache_used_tokens: used,
         max_engine_concurrency: concurrency,
-        observed_at_unix_ms: Some(observed),
+        observed_at_unix_ms: Some(now_ms),
     })
 }
 
@@ -286,9 +285,18 @@ fn model_snapshot(
         .copied()
         .filter(|endpoint| has_role(endpoint, WorkerRole::Decode))
         .collect();
+    // D-PRL-09 (SRD PRL-07): engine values come only from KV-holding workers; encode workers
+    // hold no KV and declare no slots.
+    let aggregated: Vec<&ServingEndpoint> = endpoints
+        .iter()
+        .copied()
+        .filter(|endpoint| {
+            has_role(endpoint, WorkerRole::Aggregated) || has_role(endpoint, WorkerRole::Legacy)
+        })
+        .collect();
     // D-PRL-09 (SRD PRL-07): a disaggregated graph reports per role.
     let (engine, roles) = if prefill.is_empty() && decode.is_empty() {
-        (engine_of(&endpoints, now_ms), BTreeMap::new())
+        (engine_of(&aggregated, now_ms), BTreeMap::new())
     } else {
         let mut roles = BTreeMap::new();
         if !prefill.is_empty() {
@@ -330,8 +338,9 @@ fn unix_ms() -> u64 {
 
 // D-PRL-09 (SRD PRL-01, PRL-03, PRL-07): the relay's pool-wide state source.
 /// The Dynamo pool's [`PoolStateSource`]: [`pool_snapshot`] of the declared models over the
-/// serving state, re-sampled on every change of either and every `refresh`. Dropping it stops
-/// the sampling.
+/// serving state, re-sampled on every change of either and every `refresh`, until the serving
+/// state reports a failure or goes away (then the last snapshot stays, with its times).
+/// Dropping it stops the sampling.
 pub struct DynamoPoolState {
     sender: watch::Sender<PoolSnapshot>,
     task: JoinHandle<()>,
@@ -358,11 +367,21 @@ impl DynamoPoolState {
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             let (mut serving_open, mut declared_open) = (true, true);
             loop {
-                let snapshot = pool_snapshot(
-                    &declared.borrow_and_update(),
-                    &serving.borrow_and_update(),
-                    unix_ms(),
-                );
+                let current = serving.borrow_and_update().clone();
+                // D-PRL-09 (SRD PRL-03, PRL-07): facts that are no longer current are not
+                // re-stamped; the last snapshot keeps its times and ages out at Stargate.
+                if let Some(reason) = current
+                    .failure
+                    .as_deref()
+                    .or((!serving_open).then_some("the serving-state watch is gone"))
+                {
+                    tracing::error!(
+                        %reason,
+                        "the pool-wide state is no longer current; it is not refreshed again"
+                    );
+                    return;
+                }
+                let snapshot = pool_snapshot(&declared.borrow_and_update(), &current, unix_ms());
                 publish.send_if_modified(|current| {
                     if *current == snapshot {
                         return false;
@@ -486,6 +505,7 @@ mod tests {
                 .into_iter()
                 .map(|(component, endpoint)| (endpoint_id(component).to_string(), endpoint))
                 .collect(),
+            failure: None,
         }
     }
 
@@ -648,27 +668,65 @@ mod tests {
         assert_eq!(engine.kv_cache_capacity_tokens, Some(3_200));
     }
 
-    // D-PRL-09 (SRD PRL-07): without the workers' report, the routers' view fills the usage, with
-    // its own (older) time.
+    // D-PRL-09 (SRD PRL-07): KV in use is the workers' report only: the routers' scheduler view
+    // never fills it, and a failed subscription makes it absent.
     #[test]
-    fn the_routers_view_fills_a_missing_usage() {
+    fn kv_in_use_comes_only_from_the_workers() {
         let mut quiet = endpoint("model-a", &[], WorkerRole::Aggregated, None);
         quiet.load.active_decode_blocks = Some(5);
         quiet.load.scheduler_observed_at_unix_ms = Some(NOW - 700);
+        let mut down = endpoint("model-a", &[], WorkerRole::Aggregated, Some(7));
+        down.load.kv_live = false;
+        for endpoint in [quiet, down] {
+            let state = state(
+                vec![entry(
+                    "model-a",
+                    TopologyReadinessState::Ready,
+                    &[("w1", WorkerRole::Aggregated)],
+                )],
+                vec![("w1", endpoint)],
+            );
+            let engine = pool_snapshot(&names(&["model-a"]), &state, NOW).models["model-a"]
+                .engine
+                .clone()
+                .unwrap();
+            assert_eq!(engine.kv_cache_used_tokens, None);
+            assert_eq!(engine.kv_cache_capacity_tokens, Some(1_600));
+            assert_eq!(engine.observed_at_unix_ms, Some(NOW));
+        }
+    }
+
+    // D-PRL-09 (SRD PRL-07): engine values come only from KV-holding workers: an encode worker of
+    // a multimodal graph is never summed in (it declares no KV and no slots).
+    #[test]
+    fn encode_workers_hold_no_engine_values() {
+        let mut encode = endpoint("model-a", &[], WorkerRole::Encode, None);
+        encode.load.kv.total_kv_blocks = None;
+        encode.max_concurrency = None;
         let state = state(
             vec![entry(
                 "model-a",
                 TopologyReadinessState::Ready,
-                &[("w1", WorkerRole::Aggregated)],
+                &[
+                    ("encode", WorkerRole::Encode),
+                    ("agg", WorkerRole::Aggregated),
+                ],
             )],
-            vec![("w1", quiet)],
+            vec![
+                ("encode", encode),
+                (
+                    "agg",
+                    endpoint("model-a", &[], WorkerRole::Aggregated, Some(10)),
+                ),
+            ],
         );
         let engine = pool_snapshot(&names(&["model-a"]), &state, NOW).models["model-a"]
             .engine
             .clone()
             .unwrap();
-        assert_eq!(engine.kv_cache_used_tokens, Some(80));
-        assert_eq!(engine.observed_at_unix_ms, Some(NOW - 700));
+        assert_eq!(engine.kv_cache_capacity_tokens, Some(1_600));
+        assert_eq!(engine.kv_cache_used_tokens, Some(160));
+        assert_eq!(engine.max_engine_concurrency, Some(8));
     }
 
     // D-PRL-09 (SRD PRL-07): a disaggregated graph reports its state per role; there is no single
@@ -760,5 +818,49 @@ mod tests {
             Some(ModelReadiness::NotReady)
         );
         assert!(!snapshot.models.contains_key("model-a"));
+    }
+
+    // D-PRL-09 (SRD PRL-03, PRL-07): facts whose watch ended are not re-stamped: the source stops
+    // sampling and the last snapshot keeps its times.
+    #[tokio::test]
+    async fn a_failed_serving_state_is_not_refreshed() {
+        let live = state(
+            vec![entry(
+                "model-a",
+                TopologyReadinessState::Ready,
+                &[("w1", WorkerRole::Aggregated)],
+            )],
+            vec![(
+                "w1",
+                endpoint("model-a", &[], WorkerRole::Aggregated, Some(1)),
+            )],
+        );
+        let serving = watch::Sender::new(Arc::new(live.clone()));
+        let declared = watch::Sender::new(names(&["model-a"]));
+        let source = DynamoPoolState::start(
+            serving.subscribe(),
+            declared.subscribe(),
+            Duration::from_millis(20),
+        );
+        let mut snapshots = source.subscribe();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            snapshots.wait_for(|snapshot| snapshot.models.contains_key("model-a")),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        serving.send_replace(Arc::new(ServingState {
+            failure: Some("the model-card watch ended unexpectedly".to_owned()),
+            ..live
+        }));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let frozen = source.get();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(
+            source.get(),
+            frozen,
+            "a failed source must not re-stamp its values"
+        );
     }
 }

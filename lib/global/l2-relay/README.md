@@ -9,8 +9,9 @@ The separate pool relay for Dynamo pools (L2 SDD 3.6, D-PRL-09): one Deployment 
 DynamoGraphDeployment with `spec.l2`, at least two replicas, active-active. Each replica
 announces the pool to every Stargate replica, holds its lease, reads every frontend replica's
 accounting feed, gathers the pool-wide state once (readiness from the discovery cards and
-instance watches, KV and concurrency from the cards and the `kv_metrics` and `scheduler_load`
-collectors), and publishes the pool keyed by frontend replica. The frontends keep admission,
+instance watches, KV capacity and concurrency from the cards, KV in use from the `kv_metrics`
+collector; the `scheduler_load` router load is gathered but has no wire field yet), and
+publishes the pool keyed by frontend replica. The frontends keep admission,
 accounting, drain handling and the serving tunnel, and open no control stream.
 
 The crate is pool-link's relay core (`dynamo-pool-link`, module `relay`) plus the Dynamo inputs:

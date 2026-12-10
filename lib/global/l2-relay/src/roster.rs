@@ -16,8 +16,9 @@
 //! - `server_name` is the name on the frontends' feed certificate (the Service's DNS name).
 //!
 //! An endpoint whose `conditions.serving` is false is not expected (it is gone or not started);
-//! a terminating endpoint that still serves stays in the roster, so its draining reaches
-//! Stargate through its feed. An endpoint without a pod `targetRef` or an address is skipped.
+//! an unset `serving` defers to `ready`, as the EndpointSlice API defines it. A terminating
+//! endpoint that still serves stays in the roster, so its draining reaches Stargate through its
+//! feed. An endpoint without a pod `targetRef` or an address is skipped.
 //! A pod listed in several slices (dual-stack Services have one slice per address family) is one
 //! proxy replica: its IPv4 address wins, else the first address seen.
 //!
@@ -27,6 +28,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
+use std::time::Duration;
 
 use dynamo_pool_link::feed::ProxyEndpoint;
 use dynamo_pool_link::relay::ProxyRoster;
@@ -54,12 +56,14 @@ pub fn roster_from_slices<'a>(
     for slice in slices {
         let ipv4 = slice.address_type == "IPv4";
         for endpoint in &slice.endpoints {
-            if endpoint
+            // EndpointSlice semantics: an unset `serving` defers to `ready`; both unset count as
+            // serving.
+            let serving = endpoint
                 .conditions
                 .as_ref()
-                .and_then(|conditions| conditions.serving)
-                == Some(false)
-            {
+                .and_then(|conditions| conditions.serving.or(conditions.ready))
+                .unwrap_or(true);
+            if !serving {
                 continue;
             }
             let Some(uid) = endpoint
@@ -127,12 +131,14 @@ impl EndpointSliceRoster {
         let (sender, _) = watch::channel(None);
         let cancel = CancellationToken::new();
         let task = tokio::spawn(follow(
-            api,
-            config,
+            watcher(api, config),
             sender.clone(),
-            feed_port,
-            server_name.into(),
-            service.to_owned(),
+            RosterShape {
+                feed_port,
+                server_name: server_name.into(),
+                service: service.to_owned(),
+            },
+            Duration::from_secs(1),
             cancel.clone(),
         ));
         Arc::new(Self {
@@ -154,19 +160,37 @@ impl ProxyRoster for EndpointSliceRoster {
     }
 }
 
-async fn follow(
-    api: Api<EndpointSlice>,
-    config: watcher::Config,
-    sender: watch::Sender<Option<Vec<ProxyEndpoint>>>,
+/// What the roster's entries are made of, besides the slices.
+struct RosterShape {
     feed_port: u16,
     server_name: String,
     service: String,
+}
+
+// D-PXY-15 (SRD PXY-07, PRL-07): the roster follows the watch; unknown until the first complete
+// listing, replaced whole on every relist, kept through a failed watch.
+/// Follows `events` (kube's EndpointSlice watcher) into `sender` until `cancel`: the slices of a
+/// listing are applied together at its `InitDone` (the roster stays unknown until the first one),
+/// `Apply` and `Delete` change one slice, and an error keeps the last roster and paces the next
+/// poll by `error_pause` (the watcher retries on it).
+async fn follow<S>(
+    events: S,
+    sender: watch::Sender<Option<Vec<ProxyEndpoint>>>,
+    shape: RosterShape,
+    error_pause: Duration,
     cancel: CancellationToken,
-) {
+) where
+    S: futures::Stream<Item = Result<watcher::Event<EndpointSlice>, watcher::Error>> + Send,
+{
+    let RosterShape {
+        feed_port,
+        server_name,
+        service,
+    } = shape;
     let mut slices: HashMap<String, EndpointSlice> = HashMap::new();
     // A relist's slices, applied at `InitDone`.
     let mut relisting: Option<HashMap<String, EndpointSlice>> = None;
-    let mut stream = watcher(api, config).boxed();
+    let mut stream = events.boxed();
     let mut failing = false;
     loop {
         let event = tokio::select! {
@@ -190,7 +214,7 @@ async fn follow(
                 // The watcher retries on its next poll; pace it.
                 tokio::select! {
                     () = cancel.cancelled() => return,
-                    () = tokio::time::sleep(std::time::Duration::from_secs(1)) => {}
+                    () = tokio::time::sleep(error_pause) => {}
                 }
                 continue;
             }
@@ -289,6 +313,20 @@ mod tests {
                 endpoint(Some("uid-1"), "10.0.0.1", None),
                 // Not serving: not expected.
                 endpoint(Some("uid-3"), "10.0.0.3", Some(false)),
+                // `serving` unset defers to `ready`: not ready, not expected.
+                Endpoint {
+                    conditions: Some(EndpointConditions {
+                        ready: Some(false),
+                        serving: None,
+                        terminating: None,
+                    }),
+                    ..endpoint(Some("uid-5"), "10.0.0.5", None)
+                },
+                // Both unset: serving.
+                Endpoint {
+                    conditions: None,
+                    ..endpoint(Some("uid-6"), "10.0.0.6", None)
+                },
                 // No pod behind it: skipped.
                 endpoint(None, "10.0.0.4", Some(true)),
             ],
@@ -298,6 +336,7 @@ mod tests {
             [
                 ProxyEndpoint::new("uid-1", "10.0.0.1:4434", SERVER_NAME),
                 ProxyEndpoint::new("uid-2", "10.0.0.2:4434", SERVER_NAME),
+                ProxyEndpoint::new("uid-6", "10.0.0.6:4434", SERVER_NAME),
             ]
         );
     }
@@ -332,5 +371,127 @@ mod tests {
     #[test]
     fn no_slices_no_proxies() {
         assert!(roster_from_slices(&[], 4434, SERVER_NAME).is_empty());
+    }
+
+    /// One watcher event, as the fake watch stream delivers it.
+    type WatchEvent = Result<watcher::Event<EndpointSlice>, watcher::Error>;
+
+    /// The roster's watch loop on a fake watcher stream the test feeds.
+    fn follow_fake() -> (
+        futures::channel::mpsc::UnboundedSender<WatchEvent>,
+        watch::Receiver<Option<Vec<ProxyEndpoint>>>,
+        CancellationToken,
+    ) {
+        let (events, stream) = futures::channel::mpsc::unbounded::<WatchEvent>();
+        let (sender, roster) = watch::channel(None);
+        let cancel = CancellationToken::new();
+        tokio::spawn(follow(
+            stream,
+            sender,
+            RosterShape {
+                feed_port: 4434,
+                server_name: SERVER_NAME.to_owned(),
+                service: "pool-a-frontend".to_owned(),
+            },
+            Duration::from_millis(1),
+            cancel.clone(),
+        ));
+        (events, roster, cancel)
+    }
+
+    fn ids(roster: &Option<Vec<ProxyEndpoint>>) -> Option<Vec<String>> {
+        roster.as_ref().map(|roster| {
+            roster
+                .iter()
+                .map(|endpoint| endpoint.replica_id.clone())
+                .collect()
+        })
+    }
+
+    async fn next_roster(
+        roster: &mut watch::Receiver<Option<Vec<ProxyEndpoint>>>,
+    ) -> Option<Vec<String>> {
+        tokio::time::timeout(Duration::from_secs(5), roster.changed())
+            .await
+            .expect("a roster change")
+            .unwrap();
+        ids(&roster.borrow_and_update())
+    }
+
+    // D-PXY-15 (SRD PXY-07, PRL-07): the watch loop: unknown until the first complete listing (no
+    // partial roster during it); then each apply and delete; a relist replaces the roster whole
+    // (a slice not listed again is gone); a watch error keeps the last roster.
+    #[tokio::test]
+    async fn the_watch_loop_publishes_complete_rosters_only() {
+        let (events, mut roster, cancel) = follow_fake();
+        let send = |event: WatchEvent| events.unbounded_send(event).unwrap();
+        let a = slice(
+            "slice-a",
+            "IPv4",
+            vec![endpoint(Some("uid-1"), "10.0.0.1", Some(true))],
+        );
+        let b = slice(
+            "slice-b",
+            "IPv4",
+            vec![endpoint(Some("uid-2"), "10.0.0.2", Some(true))],
+        );
+
+        // The first listing: nothing published until it is complete.
+        send(Ok(watcher::Event::Init));
+        send(Ok(watcher::Event::InitApply(a.clone())));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            ids(&roster.borrow()),
+            None,
+            "a partial listing is never published"
+        );
+        send(Ok(watcher::Event::InitApply(b.clone())));
+        send(Ok(watcher::Event::InitDone));
+        assert_eq!(
+            next_roster(&mut roster).await,
+            Some(vec!["uid-1".to_owned(), "uid-2".to_owned()])
+        );
+
+        // A pod added to a slice, then a slice deleted.
+        let mut a2 = a.clone();
+        a2.endpoints
+            .push(endpoint(Some("uid-3"), "10.0.0.3", Some(true)));
+        send(Ok(watcher::Event::Apply(a2.clone())));
+        assert_eq!(
+            next_roster(&mut roster).await,
+            Some(vec![
+                "uid-1".to_owned(),
+                "uid-2".to_owned(),
+                "uid-3".to_owned()
+            ])
+        );
+        send(Ok(watcher::Event::Delete(b.clone())));
+        assert_eq!(
+            next_roster(&mut roster).await,
+            Some(vec!["uid-1".to_owned(), "uid-3".to_owned()])
+        );
+
+        // A watch error keeps the roster; the relist that follows replaces it whole, and only
+        // when complete.
+        send(Err(watcher::Error::NoResourceVersion));
+        send(Ok(watcher::Event::Init));
+        let c = slice(
+            "slice-c",
+            "IPv4",
+            vec![endpoint(Some("uid-4"), "10.0.0.4", Some(true))],
+        );
+        send(Ok(watcher::Event::InitApply(c)));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            ids(&roster.borrow()),
+            Some(vec!["uid-1".to_owned(), "uid-3".to_owned()]),
+            "the last roster stays through an error and a relist in progress"
+        );
+        send(Ok(watcher::Event::InitDone));
+        assert_eq!(
+            next_roster(&mut roster).await,
+            Some(vec!["uid-4".to_owned()])
+        );
+        cancel.cancel();
     }
 }
