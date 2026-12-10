@@ -673,7 +673,7 @@ mod tests {
         watch.shutdown().await;
     }
 
-    // D-PRL-09: a watch needs explicit namespaces.
+    // D-PRL-09 (SRD PRL-01): a watch needs explicit namespaces.
     #[tokio::test]
     async fn namespaces_are_required() {
         let component = component("none").await;

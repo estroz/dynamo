@@ -1,0 +1,53 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# The Dynamo pool relay of L2 (SDD 3.6, D-PRL-09): pool-link's relay core (`dynamo-pool-link`,
+# module `relay`) with Dynamo's proxy roster (the frontend Service's EndpointSlices) and pool-wide
+# state (`dynamo-pool-relay`'s serving state: readiness from discovery cards and instance
+# watches, kv_metrics and scheduler_load). One Deployment per DGD with `spec.l2`, rendered by the
+# Dynamo operator (D-DEP-10). See src/lib.rs for the flags, environment, ports and RBAC.
+
+[package]
+name = "dynamo-l2-relay"
+description = "The Dynamo pool relay of L2: announces a Dynamo pool to every Stargate replica and publishes its state"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "dynamo-l2-relay"
+path = "src/main.rs"
+
+[dependencies]
+dynamo-pool-link = { workspace = true, features = ["discovery"] }
+dynamo-pool-relay = { workspace = true }
+dynamo-runtime = { workspace = true }
+
+anyhow = { workspace = true }
+axum = { workspace = true }
+clap = { version = "4.5.49", features = ["derive", "env"] }
+futures = { workspace = true }
+k8s-openapi = { workspace = true }
+kube = { workspace = true }
+prometheus = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+# The feed round trip runs a real frontend's feed port (D-PXY-15).
+dynamo-discovery = { workspace = true }
+dynamo-llm = { workspace = true, features = ["l2"] }
+dynamo-model-card = { workspace = true }
+dynamo-router-protocol = { workspace = true }
+bytes = { workspace = true }
+quinn = { workspace = true }
+rcgen = { workspace = true }
+rustls = { workspace = true }
+serde_json = { workspace = true }
+tempfile = { workspace = true }
+tower = { workspace = true }

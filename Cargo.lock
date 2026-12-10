@@ -3163,6 +3163,37 @@ dependencies = [
 ]
 
 [[package]]
+name = "dynamo-l2-relay"
+version = "1.8.0"
+dependencies = [
+ "anyhow",
+ "axum 0.8.4",
+ "bytes",
+ "clap",
+ "dynamo-discovery",
+ "dynamo-llm",
+ "dynamo-model-card",
+ "dynamo-pool-link",
+ "dynamo-pool-relay",
+ "dynamo-router-protocol",
+ "dynamo-runtime",
+ "futures",
+ "k8s-openapi",
+ "kube",
+ "prometheus",
+ "quinn",
+ "rcgen",
+ "rustls",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.18",
+ "tokio",
+ "tokio-util",
+ "tower 0.5.3",
+ "tracing",
+]
+
+[[package]]
 name = "dynamo-llm"
 version = "1.8.0"
 dependencies = [

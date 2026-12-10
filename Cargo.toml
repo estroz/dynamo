@@ -13,6 +13,7 @@ members = [
     "lib/frontend/discovery",
     "lib/global/pool-relay",
     "lib/global/pool-link",
+    "lib/global/l2-relay",
     "lib/lora",
     "lib/rl",
     "lib/runtime",
