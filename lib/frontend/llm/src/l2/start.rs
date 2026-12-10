@@ -671,6 +671,8 @@ fn start_links(
             .map(|model| model.name.clone()),
     );
     let handler = FrontendTunnelHandler::new(service).with_declared_models(declared.clone());
+    // D-PXY-03 (SRD PXY-04), D-SG-03 (SRD ING-09): the handler's refusal counts, for the metrics.
+    let refusals = handler.refusals();
     let load = Arc::new(
         FrontendLoadSource::new(service.state_clone(), options.frontend_instance_id)
             .with_declared_models(declared.clone())
@@ -763,6 +765,7 @@ fn start_links(
         service.prometheus_registry(),
         view.clone(),
         feed.as_ref().map(|(server, _)| server.clone()),
+        refusals,
     ) {
         tracing::warn!(%error, "L2 metrics not registered");
     }

@@ -30,9 +30,10 @@
 //! - SDD 3.1, D-API-10 and SDD 3.5, D-PXY-03 (SRD ING-06, ING-07, PXY-04, OVL-03, BKD-08): a
 //!   non-success response is mapped at the tunnel boundary with
 //!   [`refusal::refusal_from_dynamo_frontend`]. The overload status is the one the frontend
-//!   answers with ([`dynamo_error::http::overload_status_code`]). Every transient refusal carries
-//!   `x-stargate-retry-after-ms` ([`DEFAULT_REFUSAL_RETRY_AFTER_MS`] when the frontend sent no
-//!   `Retry-After`). A 404 for a model this replica has not registered is:
+//!   answers with ([`dynamo_error::http::overload_status_code`]). Every transient refusal about
+//!   this replica's state carries `x-stargate-retry-after-ms` ([`DEFAULT_REFUSAL_RETRY_AFTER_MS`]
+//!   when the frontend sent no `Retry-After`); the deadline refusal (D-SG-03, below) carries
+//!   none. A 404 for a model this replica has not registered is:
 //!   - a transient 503 `upstream_unavailable` refusal when the pool declares the model
 //!     ([`FrontendTunnelHandler::with_declared_models`]): the model is missing on this replica
 //!     only (it has not discovered it yet, or its workers failed), and the pool's other replicas
@@ -51,11 +52,22 @@
 //!   its engine context and its KV cache.
 //! - SDD 3.2, D-SG-03 (SRD ING-09, OVL-04): Stargate's first-byte deadline,
 //!   `x-stargate-deadline-ms` (absolute Unix milliseconds), read before pool-link's header policy
-//!   strips it (`StargateDeadline`). A deadline that has passed is answered with a 504
-//!   `upstream_timeout` before the router is called; otherwise the router future is dropped at
-//!   the deadline if the frontend has not produced its response head by then, which cancels the
-//!   engine request, and Stargate gets the same 504. A malformed value is a 400
-//!   `invalid_request`. Without the header nothing changes (released Stargates).
+//!   strips it (`StargateDeadline`). A deadline already passed on arrival is answered before the
+//!   router is called; otherwise the router future is dropped at the deadline if the frontend
+//!   has not produced its response head by then, which cancels the engine request. Both answers
+//!   are pool-link's retryable 504 refusal with reason `queue_deadline`
+//!   (`RetryReason::QueueDeadline`, scope `transient`), as Pylon's `send_deadline_response`
+//!   (nvcf `pylon-lib/src/quic_http_tunnel/core.rs`), so Stargate can try another pool within
+//!   its own deadline; both are logged at `warn` and counted ([`TunnelRefusals`]). A malformed
+//!   value is a non-retryable 400 `invalid_request`. Without the header nothing changes
+//!   (released Stargates).
+//! - SDD 3.5, D-PXY-03 (SRD PXY-04, OVL-03), SDD 4.6, D-OBS-02 (SRD OBS-02): every refusal the
+//!   handler sends (draining, the declared-model 503, a mapped frontend response, the deadline
+//!   refusal) is counted by reason and status ([`TunnelRefusals`]), exported as
+//!   `dynamo_frontend_l2_refusals_total` (`crate::l2::metrics`), the counterpart of Pylon's
+//!   `retryable_responses_total{reason, status}`. The tunnel client's own `draining` refusals
+//!   for streams that arrive after its shutdown started never reach the handler and are not
+//!   counted.
 //!
 //! # Compatibility kept
 //!
@@ -85,6 +97,15 @@
 //! - Design note (D-PXY-03): the frontend sets no `Retry-After` on 529, 429 or 503, so the
 //!   retry-after of a mapped transient refusal is [`DEFAULT_REFUSAL_RETRY_AFTER_MS`], the value
 //!   pool-link's `draining` refusal uses.
+//! - Design note (D-SG-03, D-PXY-03): the deadline refusal carries no
+//!   `x-stargate-retry-after-ms`, as Pylon's, although D-PXY-03 gives every refusal one. A
+//!   retry-after asks Stargate to hold back from this pool, but the deadline is the request's
+//!   own, not a fact about the pool: when the clocks agree, Stargate's deadline has passed too
+//!   and it retries nothing, and a pool held back for it would lose requests that have time to
+//!   spare. Retryable, because when this host's clock runs ahead of Stargate's, a request still
+//!   inside Stargate's deadline can be served by another pool; the `warn` log says whether the
+//!   deadline had passed on arrival, which points at such a skew. The engine request is
+//!   cancelled before any response byte, so a retry cannot duplicate an answer.
 //! - Design note (D-SG-03): the deadline bounds the wait for the response head only, as Pylon's
 //!   (`EngineDeadline` in nvcf `pylon-lib`, the same contract): it is the caller's first-byte
 //!   deadline. The frontend's streaming handlers commit their head after peeking the first
@@ -94,6 +115,7 @@
 //!   milliseconds; Stargate enforces the same deadline on its own clock.
 //! - Not here: Pylon's first-output and between-chunk timeouts (D-PXY-10).
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -110,6 +132,7 @@ use dynamo_pool_link::refusal::{
     RefusalScope, RetryReason, l2_error_response,
 };
 use http_body_util::BodyExt as _;
+use parking_lot::Mutex;
 use tower::ServiceExt as _;
 
 use super::service_v2::{HttpService, State};
@@ -159,6 +182,80 @@ impl DeclaredModels {
 /// about this replica, and the pool's other replicas keep serving.
 pub const DEFAULT_REFUSAL_RETRY_AFTER_MS: u64 = DRAINING_RETRY_AFTER_MS;
 
+// D-PXY-03 (SRD PXY-04, OVL-03), D-OBS-02 (SRD OBS-02), D-SG-03 (SRD ING-09): the refusals a
+// pool proxy replica sends, counted as Pylon counts its retryable responses.
+/// The refusals a [`FrontendTunnelHandler`] sent to Stargate, by retry reason (pool-link's
+/// [`RetryReason`] wire value) and HTTP status. Cheap to clone; clones share the counts, so the
+/// L2 metrics read what the handler records (`crate::l2::metrics`).
+///
+/// The series a handler can produce exist from its construction, at zero ([`Self::seeded`]);
+/// every reason pool-link adds later would appear on its first use, so the label set stays
+/// bounded by pool-link's reasons and the statuses the frontend maps (at most a few series).
+/// Recording takes a short lock on the refusal path only; successful requests never touch it.
+#[derive(Clone, Debug, Default)]
+pub struct TunnelRefusals(Arc<Mutex<BTreeMap<(&'static str, u16), u64>>>);
+
+impl TunnelRefusals {
+    /// Counts with every (reason, status) pair a handler mapping `overload_status` can send, at
+    /// zero: `draining` 503, `upstream_unavailable` 503, `upstream_overloaded` at the overload
+    /// status, `queue_deadline` 429 (the frontend's own queue deadline, unless 429 is the
+    /// overload status) and 504 (Stargate's deadline, D-SG-03), and
+    /// `upstream_model_unregistered` 404.
+    pub fn seeded(overload_status: StatusCode) -> Self {
+        let refusals = Self::default();
+        {
+            let mut counts = refusals.0.lock();
+            let mut seed = |reason: RetryReason, status: StatusCode| {
+                counts
+                    .entry((reason.as_str(), status.as_u16()))
+                    .or_insert(0);
+            };
+            seed(RetryReason::Draining, StatusCode::SERVICE_UNAVAILABLE);
+            seed(
+                RetryReason::UpstreamUnavailable,
+                StatusCode::SERVICE_UNAVAILABLE,
+            );
+            seed(RetryReason::UpstreamOverloaded, overload_status);
+            if overload_status != StatusCode::TOO_MANY_REQUESTS {
+                seed(RetryReason::QueueDeadline, StatusCode::TOO_MANY_REQUESTS);
+            }
+            seed(RetryReason::QueueDeadline, StatusCode::GATEWAY_TIMEOUT);
+            seed(
+                RetryReason::UpstreamModelUnregistered,
+                StatusCode::NOT_FOUND,
+            );
+        }
+        refusals
+    }
+
+    /// Counts one refusal sent.
+    pub fn record(&self, refusal: &Refusal) {
+        *self
+            .0
+            .lock()
+            .entry((refusal.reason.as_str(), refusal.status.as_u16()))
+            .or_insert(0) += 1;
+    }
+
+    /// Every (reason, status, count), ordered by reason, then status.
+    pub fn counts(&self) -> Vec<(&'static str, u16, u64)> {
+        self.0
+            .lock()
+            .iter()
+            .map(|(&(reason, status), &count)| (reason, status, count))
+            .collect()
+    }
+
+    /// Refusals sent with `reason` and `status`; 0 for a pair never sent.
+    pub fn count(&self, reason: RetryReason, status: StatusCode) -> u64 {
+        self.0
+            .lock()
+            .get(&(reason.as_str(), status.as_u16()))
+            .copied()
+            .unwrap_or(0)
+    }
+}
+
 // D-PXY-02 (SRD PXY-02, PXY-03, BKD-01, BKD-02, BKD-03): the Dynamo adapter of pool-link's
 // handler trait.
 /// Serves tunnel requests through the frontend's own router, in process.
@@ -176,6 +273,8 @@ pub struct FrontendTunnelHandler {
     declared: DeclaredModels,
     /// Longest wait for one response write (see [`Self::with_write_idle_timeout`]).
     write_idle_timeout: Duration,
+    /// Every refusal sent, counted (see [`Self::refusals`]).
+    refusals: TunnelRefusals,
 }
 
 impl std::fmt::Debug for FrontendTunnelHandler {
@@ -193,8 +292,8 @@ impl std::fmt::Debug for FrontendTunnelHandler {
 enum Mapped {
     /// Relay the frontend's response with these refusal signal headers.
     Signal(Refusal),
-    /// Answer with this generated refusal instead.
-    Replace(ErrorResponse),
+    /// Answer with this refusal's own response instead ([`Refusal::response`]).
+    Replace(Refusal),
 }
 
 impl FrontendTunnelHandler {
@@ -226,6 +325,7 @@ impl FrontendTunnelHandler {
             priority_ceiling: DEFAULT_PRIORITY_CEILING,
             declared: DeclaredModels::default(),
             write_idle_timeout: dynamo_http_server::server::write_idle_timeout(),
+            refusals: TunnelRefusals::seeded(overload_status.status()),
         }
     }
 
@@ -252,6 +352,13 @@ impl FrontendTunnelHandler {
         self.overload_status.status()
     }
 
+    // D-PXY-03 (SRD PXY-04, OVL-03), D-OBS-02 (SRD OBS-02): the counts the L2 metrics export.
+    /// The refusals this handler has sent, shared: take it before the tunnel client takes the
+    /// handler, and every later refusal shows in it.
+    pub fn refusals(&self) -> TunnelRefusals {
+        self.refusals.clone()
+    }
+
     // D-API-10 (SRD PXY-04, BKD-08), D-PXY-03 (SRD PXY-04, OVL-03): the frontend's 529 / 429 /
     // 503 / unregistered-model 404 become refusals at the tunnel boundary only.
     /// The refusal for a frontend response, if its status is one (module docs). The model
@@ -261,7 +368,6 @@ impl FrontendTunnelHandler {
         &self,
         status: StatusCode,
         response_headers: &HeaderMap,
-        request_id: Option<&str>,
         model: Option<&str>,
     ) -> Option<Mapped> {
         if status.is_success() {
@@ -280,7 +386,7 @@ impl FrontendTunnelHandler {
                     RetryReason::UpstreamUnavailable,
                 )
                 .with_retry_after_ms(Some(DEFAULT_REFUSAL_RETRY_AFTER_MS));
-                return Some(Mapped::Replace(refusal.response(request_id, Some(model))));
+                return Some(Mapped::Replace(refusal));
             }
             return refusal::refusal_from_dynamo_frontend(
                 status,
@@ -318,6 +424,47 @@ impl FrontendTunnelHandler {
             )
             .into()),
         }
+    }
+
+    /// Sends `refusal`'s complete response ([`Refusal::response`]) and counts it.
+    async fn send_refusal(
+        &self,
+        response: &mut TunnelResponse,
+        refusal: Refusal,
+        request_id: Option<&str>,
+        model: Option<&str>,
+    ) -> Result<(), HandlerError> {
+        self.refusals.record(&refusal);
+        self.send_complete(response, refusal.response(request_id, model))
+            .await
+    }
+
+    // D-SG-03 (SRD ING-09, OVL-04): Stargate's deadline passed before a response head, answered
+    // as Pylon's `send_deadline_response` answers it.
+    /// Answers a request whose Stargate deadline passed, on arrival (`on_arrival`) or before the
+    /// frontend's response head, with the retryable 504 `queue_deadline` refusal
+    /// ([`StargateDeadline::refusal`]), logged at `warn` and counted. The caller has already
+    /// dropped the request (the router future, or the body on arrival), so nothing reached, or
+    /// still runs on, an engine.
+    async fn send_deadline_refusal(
+        &self,
+        response: &mut TunnelResponse,
+        deadline: StargateDeadline,
+        on_arrival: bool,
+        request_id: Option<&str>,
+        model: Option<&str>,
+    ) -> Result<(), HandlerError> {
+        tracing::warn!(
+            request_id = request_id.unwrap_or_default(),
+            model = model.unwrap_or_default(),
+            deadline_unix_ms = deadline.unix_ms,
+            on_arrival,
+            "L2 tunnel: no response head before Stargate's deadline; request refused as \
+             retryable queue_deadline. A deadline already passed on arrival suggests this host's \
+             clock runs ahead of Stargate's"
+        );
+        self.send_refusal(response, StargateDeadline::refusal(), request_id, model)
+            .await
     }
 
     /// Sends a complete response generated here (a refusal or an L2 error).
@@ -382,8 +529,14 @@ impl TunnelHandler for FrontendTunnelHandler {
         // retries elsewhere instead of reading the readiness gate's 503 as "no worker".
         if !self.state.is_ready() {
             drop(body);
-            let refusal = draining_refusal().response(request_id.as_deref(), model.as_deref());
-            return self.send_complete(response, refusal).await;
+            return self
+                .send_refusal(
+                    response,
+                    draining_refusal(),
+                    request_id.as_deref(),
+                    model.as_deref(),
+                )
+                .await;
         }
 
         // D-PXY-12 (SRD ING-11, PXY-06): the required and typed headers, as Pylon checks them.
@@ -398,7 +551,8 @@ impl TunnelHandler for FrontendTunnelHandler {
         };
 
         // D-SG-03 (SRD ING-09): Stargate's deadline, read before the header policy strips it; a
-        // deadline already past never reaches the router.
+        // deadline already past never reaches the router and is a retryable `queue_deadline`
+        // refusal; a malformed one is the caller's error, not retried.
         let deadline = match StargateDeadline::from_headers(&head.headers, SystemTime::now()) {
             Ok(deadline) => deadline,
             Err(error) => {
@@ -412,8 +566,15 @@ impl TunnelHandler for FrontendTunnelHandler {
             && deadline.has_passed()
         {
             drop(body);
-            let answer = deadline.timeout(request_id.as_deref(), model.as_deref());
-            return self.send_complete(response, answer).await;
+            return self
+                .send_deadline_refusal(
+                    response,
+                    deadline,
+                    true,
+                    request_id.as_deref(),
+                    model.as_deref(),
+                )
+                .await;
         }
 
         let engine_request =
@@ -428,20 +589,21 @@ impl TunnelHandler for FrontendTunnelHandler {
 
         // D-SG-05 (SRD ING-10): Stargate cancelled before the head; dropping the router future
         // cancels the request as an HTTP disconnect does (BKD-02). D-SG-03 (SRD ING-09): so does
-        // Stargate's deadline, answered with a 504 `upstream_timeout`.
+        // Stargate's deadline, answered with the retryable 504 `queue_deadline` refusal.
         let routed = tokio::select! {
             biased;
             () = response.stopped() => return Err(cancelled()),
             () = StargateDeadline::reached(deadline) => {
                 let deadline = deadline.expect("reached only with a deadline");
-                tracing::warn!(
-                    request_id = request_id.as_deref().unwrap_or_default(),
-                    model = model.as_deref().unwrap_or_default(),
-                    deadline_unix_ms = deadline.unix_ms,
-                    "L2 tunnel: no response head before Stargate's deadline; request cancelled"
-                );
-                let answer = deadline.timeout(request_id.as_deref(), model.as_deref());
-                return self.send_complete(response, answer).await;
+                return self
+                    .send_deadline_refusal(
+                        response,
+                        deadline,
+                        false,
+                        request_id.as_deref(),
+                        model.as_deref(),
+                    )
+                    .await;
             }
             routed = self.router.clone().oneshot(engine_request) => routed,
         };
@@ -460,12 +622,7 @@ impl TunnelHandler for FrontendTunnelHandler {
                 ..ServedBy::default()
             },
         );
-        match self.refusal_for(
-            parts.status,
-            &parts.headers,
-            request_id.as_deref(),
-            model.as_deref(),
-        ) {
+        match self.refusal_for(parts.status, &parts.headers, model.as_deref()) {
             Some(Mapped::Signal(refusal)) => {
                 tracing::debug!(
                     request_id = request_id.as_deref().unwrap_or_default(),
@@ -475,15 +632,18 @@ impl TunnelHandler for FrontendTunnelHandler {
                     "L2 tunnel: frontend response mapped to a refusal"
                 );
                 refusal.insert_signal_headers(&mut relayed);
+                self.refusals.record(&refusal);
             }
-            Some(Mapped::Replace(answer)) => {
+            Some(Mapped::Replace(refusal)) => {
                 tracing::debug!(
                     request_id = request_id.as_deref().unwrap_or_default(),
                     model = model.as_deref().unwrap_or_default(),
                     "L2 tunnel: declared model not registered on this replica; refusing"
                 );
                 drop(frontend_body);
-                return self.send_complete(response, answer).await;
+                return self
+                    .send_refusal(response, refusal, request_id.as_deref(), model.as_deref())
+                    .await;
             }
             None => {}
         }
@@ -500,8 +660,10 @@ fn cancelled() -> HandlerError {
 // D-SG-03 (SRD ING-09, OVL-04): Stargate's first-byte deadline, on the runtime's clock.
 /// `x-stargate-deadline-ms` (absolute Unix milliseconds, Stargate's wall clock), placed on the
 /// runtime's monotonic clock when the request arrived. Compatibility kept: the contract and the
-/// answer are Pylon's (`EngineDeadline`, nvcf `pylon-lib/src/quic_http_tunnel/core.rs`), so both
-/// pool kinds time out alike.
+/// answer are Pylon's (`EngineDeadline` and `send_deadline_response`, nvcf
+/// `pylon-lib/src/quic_http_tunnel/core.rs`), so both pool kinds refuse alike and Stargate's
+/// retry rule for a pool deadline refusal (`queue_deadline`, nvcf `http_proxy/retry.rs`) applies
+/// to both.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct StargateDeadline {
     /// The deadline, Unix milliseconds, as Stargate sent it.
@@ -543,19 +705,15 @@ impl StargateDeadline {
         }
     }
 
-    /// The 504 `upstream_timeout` answer at the deadline (pool-link's L2 error, as Pylon's).
-    fn timeout(&self, request_id: Option<&str>, model: Option<&str>) -> ErrorResponse {
-        let detail = format!(
-            "no response before the request deadline ({} Unix ms)",
-            self.unix_ms
-        );
-        l2_error_response(
-            ErrorCode::UpstreamTimeout,
-            request_id,
-            model,
-            Some(&detail),
-            None,
-        )
+    // D-SG-03 (SRD ING-09, OVL-04): retryable, so another pool can serve within Stargate's own
+    // deadline; no retry-after, since the deadline is the request's, not the pool's (module
+    // docs).
+    /// The refusal at the deadline: 504, reason `queue_deadline`, retryable, scope `transient`,
+    /// no retry-after; exactly Pylon's (`Refusal::new(504, QueueDeadline)`). Its response
+    /// ([`Refusal::response`]) carries `x-stargate-error-code: queue_deadline` and pool-link's
+    /// OpenAI error body with origin `l2`.
+    pub(crate) fn refusal() -> Refusal {
+        Refusal::new(StatusCode::GATEWAY_TIMEOUT, RetryReason::QueueDeadline)
     }
 }
 
@@ -805,8 +963,77 @@ mod tests {
         assert!(!later.has_passed());
         assert!(later.at > tokio::time::Instant::now() + Duration::from_secs(59));
         assert!(parse(Some("soon")).is_err());
-        let answer = later.timeout(Some("req-1"), Some("model-a"));
+    }
+
+    // D-SG-03 (SRD ING-09, OVL-04): the deadline refusal is Pylon's: a retryable 504
+    // `queue_deadline`, scope transient, without a retry-after, which Stargate reads as a pool
+    // deadline refusal and fails over on within its own deadline.
+    #[test]
+    fn the_deadline_refusal_is_a_retryable_queue_deadline() {
+        let refusal = StargateDeadline::refusal();
+        assert_eq!(
+            refusal,
+            Refusal::new(StatusCode::GATEWAY_TIMEOUT, RetryReason::QueueDeadline)
+        );
+        let answer = refusal.response(Some("req-1"), Some("model-a"));
         assert_eq!(answer.status, StatusCode::GATEWAY_TIMEOUT);
-        assert_eq!(answer.headers["x-stargate-error-code"], "upstream_timeout");
+        assert_eq!(answer.headers["x-stargate-retryable"], "true");
+        assert_eq!(answer.headers["x-stargate-retry-reason"], "queue_deadline");
+        assert_eq!(answer.headers["x-stargate-refusal-scope"], "transient");
+        assert_eq!(answer.headers["x-stargate-error-code"], "queue_deadline");
+        assert_eq!(answer.headers["x-request-id"], "req-1");
+        assert!(!answer.headers.contains_key("x-stargate-retry-after-ms"));
+        let signal = refusal::RefusalSignal::parse(answer.status, &answer.headers);
+        assert!(signal.retryable);
+        assert_eq!(signal.known_reason(), Some(RetryReason::QueueDeadline));
+        assert_eq!(signal.retry_after_ms, None);
+        let body: serde_json::Value = serde_json::from_slice(&answer.body).unwrap();
+        assert_eq!(body["error"]["code"], "queue_deadline");
+    }
+
+    // D-PXY-03 (SRD PXY-04, OVL-03), D-OBS-02 (SRD OBS-02): every series a handler can produce
+    // exists at zero; a recorded refusal counts under its reason and status.
+    #[test]
+    fn refusals_are_seeded_and_counted_by_reason_and_status() {
+        let refusals = TunnelRefusals::seeded(StatusCode::from_u16(529).unwrap());
+        assert_eq!(
+            refusals.counts(),
+            [
+                ("draining", 503, 0),
+                ("queue_deadline", 429, 0),
+                ("queue_deadline", 504, 0),
+                ("upstream_model_unregistered", 404, 0),
+                ("upstream_overloaded", 529, 0),
+                ("upstream_unavailable", 503, 0),
+            ]
+        );
+        let shared = refusals.clone();
+        shared.record(&StargateDeadline::refusal());
+        shared.record(&StargateDeadline::refusal());
+        shared.record(&draining_refusal());
+        assert_eq!(
+            refusals.count(RetryReason::QueueDeadline, StatusCode::GATEWAY_TIMEOUT),
+            2
+        );
+        assert_eq!(
+            refusals.count(RetryReason::QueueDeadline, StatusCode::TOO_MANY_REQUESTS),
+            0
+        );
+        assert_eq!(
+            refusals.count(RetryReason::Draining, StatusCode::SERVICE_UNAVAILABLE),
+            1
+        );
+
+        // With 429 as the overload status, a 429 is overload, never the frontend's queue
+        // deadline; Stargate's deadline is still 504.
+        let refusals = TunnelRefusals::seeded(StatusCode::TOO_MANY_REQUESTS);
+        let pairs: Vec<_> = refusals
+            .counts()
+            .into_iter()
+            .map(|(reason, status, _)| (reason, status))
+            .collect();
+        assert!(pairs.contains(&("upstream_overloaded", 429)));
+        assert!(pairs.contains(&("queue_deadline", 504)));
+        assert!(!pairs.contains(&("queue_deadline", 429)));
     }
 }
