@@ -867,10 +867,12 @@ impl Session {
     }
 
     // D-SG-23 (SRD MDL-07, DSC-11, UC-3): while this stream's Stargate replica drains the pool, an
-    // active model is reported draining to it; an inactive or unknown one stays so (Stargate routes
-    // continuing turns to a draining model during a pool drain).
-    /// `status` as this stream reports it: `Draining` for an active model while its Stargate
-    /// replica drains the pool, with the time the drain arrived.
+    // active model is reported draining to it at the pool level only; an inactive or unknown one
+    // stays so (Stargate routes continuing turns to a pool-wide draining model during a pool
+    // drain). Proxy replicas' entries keep their own status, so a proxy's draining always means
+    // its own shutdown.
+    /// The pool-level `status` as this stream reports it: `Draining` for an active model while
+    /// its Stargate replica drains the pool, with the time the drain arrived.
     fn drained(
         &self,
         status: Option<ModelStatus>,
@@ -915,15 +917,8 @@ impl Session {
                 .models
                 .iter()
                 .filter(|state| self.announced.contains(&state.model))
-                .map(|state| {
-                    let (status, observed) =
-                        self.drained(state.status, state.state_observed_at_unix_ms);
-                    ModelState {
-                        status,
-                        state_observed_at_unix_ms: observed,
-                        ..state.clone()
-                    }
-                })
+                // D-SG-23: the proxy's own status; the pool's drain shows at the pool level only.
+                .cloned()
                 .collect();
             let sent = self.published.proxies.get(replica_id);
             let whole = full
@@ -1201,9 +1196,9 @@ impl Session {
     // down.
     /// Stargate sent the pool's drain. It replaces this stream's earlier one, in the relay's
     /// shared state too ([`crate::relay::Relay::pool_drain`]), and when it starts or ends a
-    /// drain, the models' status follows on this stream with the next update: the pool-level
-    /// status and every proxy replica's (D-SG-23; the proxies need no drain frame). Not an answer to
-    /// anything: the ack window (`awaiting`) is untouched, and nothing is sent back.
+    /// drain, the models' pool-level status follows on this stream with the next update; proxy
+    /// replicas' entries keep their own status (D-SG-23; the proxies need no drain frame). Not an
+    /// answer to anything: the ack window (`awaiting`) is untouched, and nothing is sent back.
     fn on_drain(&mut self, drain: Drain) {
         Counters::bump(&self.shared.counters.drains_received);
         debug!(

@@ -1021,8 +1021,9 @@ impl Relay {
     /// when the stream ends; Stargate sends the drain again when a new stream opens.
     ///
     /// For logs, metrics and status: each stream reports the pool's active models as draining to
-    /// its own Stargate replica only while that replica says the pool drains (see the `relay`
-    /// module docs); Stargate enforces the drain, and the proxies need no drain frame.
+    /// its own Stargate replica, at the pool level, only while that replica says the pool drains
+    /// (see the `relay` module docs); Stargate enforces the drain, and the proxies need no drain
+    /// frame.
     pub fn pool_drain(&self) -> Option<PoolDrain> {
         self.shared.pool_drain.borrow().clone()
     }

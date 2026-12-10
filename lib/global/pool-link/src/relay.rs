@@ -49,8 +49,11 @@
 //!   it expires.
 //! - SDD 3.4, D-SG-23 (SRD MDL-07, DSC-11, UC-3): Stargate's `drain` arrives on the relay's
 //!   streams; each stream reports the pool's active models as draining to its own Stargate
-//!   replica, at the pool level and in every proxy replica's entry ([`Relay::pool_drain`] merges
-//!   them for logs and metrics). Stargate enforces; proxies need no drain frame.
+//!   replica, at the pool level only ([`Relay::pool_drain`] merges them for logs and metrics).
+//!   Every proxy replica's entry keeps the proxy's own status, so Stargate reads a proxy's
+//!   draining as its own shutdown (that replica takes nothing) and the pool-wide draining as the
+//!   answer to its drain (continuing turns until the deadline). Stargate enforces; proxies need
+//!   no drain frame.
 //! - SDD 3.3, D-SG-21 (SRD RES-08, DSC-03, SVC-03): on `goAway` the relay's tunnel drains and is
 //!   not redialed by a tunnel set that follows the list.
 //! - SDD 5, D-DEP-12 (SRD MDL-16, MDL-02, OBS-11) and SDD 3.7, D-DSC-05 (SRD DSC-05, OBS-11):
