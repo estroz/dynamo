@@ -29,10 +29,29 @@
 //! the gRPC listener. Starting a watch opens discovery watches and event-plane subscriptions on
 //! the given component's runtime; dropping it (or [`ServingStateWatch::shutdown`]) stops them.
 //!
+//! Failures (D-PRL-09: values are current only while their watch lives):
+//!
+//! - An endpoint's instance watch that fails is opened again with backoff (100 ms to 5 s);
+//!   meanwhile its availability is unknown, so the readiness of every model it serves is
+//!   `Unknown` (absent at the relay).
+//! - A `kv_metrics` or `scheduler_load` subscription that fails is opened again with backoff; a
+//!   failed `kv_metrics` subscription clears the endpoint's usage, so it is absent meanwhile.
+//! - The end of the model-card watch itself is terminal, as in main's host ("membership watch
+//!   closed unexpectedly"): the card watch retries its own discovery failures, so its end means
+//!   its task stopped. The state then carries [`ServingState::failure`], no more updates follow,
+//!   and [`ServingStateWatch::failed`] completes; a consumer must stop treating the facts as
+//!   current (the L2 relay exits, and Kubernetes restarts it).
+//!
 //! Design note (D-PRL-09): `kv_metrics` is change-driven (each worker publishes a rank's usage
 //! when it changes), so a rank's last report stays its usage while the subscription lives, as
 //! the host keeps it; a failed subscription clears every observation. A worker idle since before
 //! the watch started has not reported yet, so the usage stays absent until it changes.
+//!
+//! Design note (D-PRL-09): the routers' scheduler views (`scheduler_load`, main's "router load")
+//! are gathered per endpoint ([`EndpointLoad::active_decode_blocks`],
+//! [`EndpointLoad::active_prefill_tokens`]) for a future field of their own; they are not KV in
+//! use (they count active requests' blocks, not the cache), so a consumer must not fold them
+//! into it.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -125,6 +144,9 @@ pub struct ServingState {
     pub topology: Arc<TopologySnapshot>,
     /// Every serving endpoint, by its endpoint ID (`namespace/component/endpoint`).
     pub endpoints: BTreeMap<String, ServingEndpoint>,
+    /// `Some` once the model-card watch ended unexpectedly (terminal): the facts above are the
+    /// last known and no longer current, and no update follows. `None` while they are live.
+    pub failure: Option<String>,
 }
 
 /// The mutable load of one endpoint, written by its collectors.
@@ -202,6 +224,18 @@ impl ServingStateWatch {
         self.receiver.borrow().clone()
     }
 
+    // D-PRL-09 (SRD PRL-01, PRL-03): facts are current only while their watch lives.
+    /// Completes, with the reason, once the facts stopped being current: the model-card watch
+    /// ended unexpectedly ([`ServingState::failure`]), or the watch's own task ended. Never
+    /// completes while the watch runs.
+    pub async fn failed(&self) -> String {
+        let mut receiver = self.receiver.clone();
+        match receiver.wait_for(|state| state.failure.is_some()).await {
+            Ok(state) => state.failure.clone().unwrap_or_default(),
+            Err(_) => "the serving-state task ended".to_owned(),
+        }
+    }
+
     /// Stops every watch and subscription.
     pub async fn shutdown(mut self) {
         self.cancel.cancel();
@@ -256,7 +290,14 @@ async fn supervise(
                 }
                 changed = membership_rx.changed() => {
                     if changed.is_err() {
-                        tracing::warn!("serving state: the model-card watch ended");
+                        // D-PRL-09 (SRD PRL-01): terminal, as main's host treats it.
+                        let reason = "the model-card watch ended unexpectedly".to_owned();
+                        tracing::error!(%reason, "serving state: the facts are no longer current");
+                        sender.send_modify(|state| {
+                            let mut failed = ServingState::clone(state);
+                            failed.failure = Some(reason);
+                            *state = Arc::new(failed);
+                        });
                         cancel.cancelled().await;
                         membership.shutdown().await;
                         return;
@@ -341,6 +382,7 @@ fn publish(
     let state = ServingState {
         topology: topology.snapshot(),
         endpoints,
+        failure: None,
     };
     sender.send_if_modified(|current| {
         if **current == state {
