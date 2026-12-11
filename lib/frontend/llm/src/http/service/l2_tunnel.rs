@@ -115,7 +115,11 @@
 //!   milliseconds; Stargate enforces the same deadline on its own clock.
 //! - Design note (D-PXY-03, refusals verification): the refusals are the frontend's 503, 529,
 //!   429 and 504 (a worker side timeout; connecting and waiting for a worker cannot be told
-//!   apart at the tunnel, and both end before any response byte), and the 404 rules above; the
+//!   apart at the tunnel, nor from a deadline error, and all end before any response byte; a
+//!   response timeout can leave the first attempt running on its worker, which costs engine work
+//!   only, and the retries are bounded by Stargate's attempt bound, one sibling hop per pool, its
+//!   deadline and its replica penalty, but can amplify load up to about 3x when every replica is
+//!   slow until the fleet retry budget exists), and the 404 rules above; the
 //!   frontend's 500 is not a refusal and stays final. A 404 for a registered model, which a
 //!   frontend without `DYN_ENABLE_ANTHROPIC_API` answers to `/v1/messages`, is not a refusal
 //!   either (no `format_not_served` exists, D-PXY-14). A declared model missing on this replica
