@@ -64,7 +64,7 @@ func TestFrontendWiringApply(t *testing.T) {
 	component := &v1beta1.DynamoComponentDeploymentSharedSpec{ComponentName: "frontend", ComponentType: v1beta1.ComponentTypeFrontend}
 	pod := &corev1.PodSpec{
 		Volumes:    []corev1.Volume{{Name: "models"}},
-		Containers: []corev1.Container{{Name: "main", Env: []corev1.EnvVar{{Name: "A", Value: "1"}, {Name: EnvPoolConfig, Value: "/owner"}, {Name: "DYN_ROUTER_SESSION_AFFINITY_MODE", Value: "hard"}}, VolumeMounts: []corev1.VolumeMount{{Name: "models", MountPath: "/models"}}}},
+		Containers: []corev1.Container{{Name: "main", Env: []corev1.EnvVar{{Name: "A", Value: "1"}, {Name: EnvPoolConfig, Value: "/owner"}, {Name: EnvEnableAnthropicAPI, Value: "false"}, {Name: "DYN_ROUTER_SESSION_AFFINITY_MODE", Value: "hard"}}, VolumeMounts: []corev1.VolumeMount{{Name: "models", MountPath: "/models"}}}},
 	}
 	require.NoError(t, wiring.Apply(component, pod, &pod.Containers[0]))
 	main := pod.Containers[0]
@@ -88,6 +88,7 @@ func TestFrontendWiringApply(t *testing.T) {
 		platformRef("DYN_L2_TLS_INSECURE"),
 		platformRef("DYN_L2_INPUT_TPS_CAPACITY"),
 		platformRef("DYN_L2_PRODUCTION_CONFIG_CHECK"),
+		{Name: "DYN_ENABLE_ANTHROPIC_API", Value: "true"},
 		platformRef("DYN_L2_FEED_LISTEN"),
 		{Name: "DYN_L2_FEED_CERT_PATH", Value: "/etc/dynamo/l2-feed/tls.crt"},
 		{Name: "DYN_L2_FEED_KEY_PATH", Value: "/etc/dynamo/l2-feed/tls.key"},

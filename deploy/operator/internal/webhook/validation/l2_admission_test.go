@@ -30,9 +30,9 @@ func l2DGDForAdmission(change func(*v1beta1.DynamoGraphDeployment)) *v1beta1.Dyn
 // settings, flags or identity on the frontend, in both source APIs.
 func l2DGDAdmissionCases(t *testing.T) []dgdAdmissionTestCase {
 	t.Helper()
-	const ownedGraphEnv = "DYN_L2_* variables, DYN_ROUTER_SESSION_AFFINITY_MODE and DYN_ROUTER_SESSION_AFFINITY_TTL_SECS in spec.env reach the L2 frontend, where the operator sets them when spec.l2 is set; set affinity for a worker in its podTemplate env"
-	const ownedEnv = "DYN_L2_* variables, DYN_ROUTER_SESSION_AFFINITY_MODE and DYN_ROUTER_SESSION_AFFINITY_TTL_SECS are set by the operator on an L2 frontend"
-	const ownedArgs = "--l2-* arguments, --router-session-affinity-mode and --router-session-affinity-ttl-secs are set by the operator when spec.l2 is set; tune affinity with spec.l2.sessionAffinity"
+	const ownedGraphEnv = "DYN_L2_* variables, DYN_ENABLE_ANTHROPIC_API, DYN_ROUTER_SESSION_AFFINITY_MODE and DYN_ROUTER_SESSION_AFFINITY_TTL_SECS in spec.env reach the L2 frontend, where the operator sets them when spec.l2 is set; set affinity for a worker in its podTemplate env"
+	const ownedEnv = "DYN_L2_* variables, DYN_ENABLE_ANTHROPIC_API, DYN_ROUTER_SESSION_AFFINITY_MODE and DYN_ROUTER_SESSION_AFFINITY_TTL_SECS are set by the operator on an L2 frontend"
+	const ownedArgs = "--l2-* arguments, --enable-anthropic-api, --router-session-affinity-mode and --router-session-affinity-ttl-secs are set by the operator when spec.l2 is set; tune affinity with spec.l2.sessionAffinity"
 	frontendSpec := field.NewPath("spec", "components").Index(0).Child("podTemplate", "spec")
 	mainContainer := frontendSpec.Child("containers").Index(0)
 	var tests []dgdAdmissionTestCase
@@ -104,6 +104,20 @@ func l2DGDAdmissionCases(t *testing.T) []dgdAdmissionTestCase {
 				field.Forbidden(mainContainer.Child("args").Index(0), ownedArgs).Error(),
 				field.Forbidden(mainContainer.Child("args").Index(2), ownedArgs).Error(),
 			}},
+			{name: "owner Anthropic API switch as variable, graph variable and flags", deployment: l2DGDForAdmission(func(dgd *v1beta1.DynamoGraphDeployment) {
+				main := &dgd.Spec.Components[0].PodTemplate.Spec.Containers[0]
+				main.Env = []corev1.EnvVar{{Name: "DYN_ENABLE_ANTHROPIC_API", Value: "false"}}
+				main.Args = []string{"--no-enable-anthropic-api", "--enable-anthropic-api=false"}
+				dgd.Spec.Env = []corev1.EnvVar{{Name: "DYN_ENABLE_ANTHROPIC_API", Value: "0"}}
+			}), wantWebhookErrs: []string{
+				field.Forbidden(field.NewPath("spec", "env").Index(0).Child("name"), ownedGraphEnv).Error(),
+				field.Forbidden(mainContainer.Child("env").Index(0).Child("name"), ownedEnv).Error(),
+				field.Forbidden(mainContainer.Child("args").Index(0), ownedArgs).Error(),
+				field.Forbidden(mainContainer.Child("args").Index(1), ownedArgs).Error(),
+			}},
+			{name: "a worker may set the Anthropic switch", deployment: l2DGDForAdmission(func(dgd *v1beta1.DynamoGraphDeployment) {
+				dgd.Spec.Components[1].PodTemplate.Spec.Containers[0].Env = []corev1.EnvVar{{Name: "DYN_ENABLE_ANTHROPIC_API", Value: "1"}}
+			})},
 			{name: "the affinity table size stays the owner's, and workers set their own affinity", deployment: l2DGDForAdmission(func(dgd *v1beta1.DynamoGraphDeployment) {
 				main := &dgd.Spec.Components[0].PodTemplate.Spec.Containers[0]
 				main.Args = []string{"--router-session-affinity-max-entries", "100000"}

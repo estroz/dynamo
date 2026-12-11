@@ -87,6 +87,8 @@ func TestL2FrontendRenderingAcrossProviders(t *testing.T) {
 				require.Equal(t, "soft", findEnvVar(main.Env, "DYN_ROUTER_SESSION_AFFINITY_MODE").Value)
 				require.Equal(t, "900", findEnvVar(main.Env, "DYN_ROUTER_SESSION_AFFINITY_TTL_SECS").Value)
 				require.Equal(t, "retained", findEnvVar(main.Env, "UNRELATED").Value)
+				t.Log("The pool serves the Anthropic Messages format too (D-PXY-14)")
+				require.Equal(t, &corev1.EnvVar{Name: "DYN_ENABLE_ANTHROPIC_API", Value: "true"}, findEnvVar(main.Env, "DYN_ENABLE_ANTHROPIC_API"))
 				require.NotNil(t, findEnvVar(main.Env, "DYN_L2_DISCOVERY_SEED").ValueFrom.ConfigMapKeyRef)
 
 				t.Log("The declaration is mounted as a directory, never through subPath")
@@ -113,6 +115,7 @@ func TestL2FrontendRenderingAcrossProviders(t *testing.T) {
 				require.Equal(t, "graph-k8s-service-discovery", pod.ServiceAccountName)
 				main := GetMainContainerFromPodSpec(pod)
 				require.Nil(t, findEnvVar(main.Env, "DYN_L2_POOL_CONFIG"))
+				require.Nil(t, findEnvVar(main.Env, "DYN_ENABLE_ANTHROPIC_API"), "an unwired frontend is not changed")
 				require.Equal(t, "hard", findEnvVar(main.Env, "DYN_ROUTER_SESSION_AFFINITY_MODE").Value)
 			}
 		})

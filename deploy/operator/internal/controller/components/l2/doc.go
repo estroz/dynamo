@@ -136,6 +136,12 @@
 //   - D-DEP-16 (SRD BKD-05, BKD-07, UC-7): declared features are the
 //     intersection of what the Dynamo frontend supports, what the platform
 //     allows and what the owner requested.
+//   - D-PXY-14 (SRD PXY-16), D-DEP-10: every L2 frontend gets
+//     DYN_ENABLE_ANTHROPIC_API=true, operator-owned like the other DYN_L2_*
+//     settings (admission refuses the variable and the flags
+//     `--enable-anthropic-api` and `--no-enable-anthropic-api` on the
+//     frontend), so the pool serves the Anthropic Messages format and not a
+//     404 on `/v1/messages`.
 //   - D-SG-32 (SRD SEL-05, SEL-06, PXY-14, ING-17, UC-1): L2 frontends run
 //     Dynamo session affinity in soft mode.
 //
