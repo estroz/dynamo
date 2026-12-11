@@ -30,7 +30,7 @@
 //! | `dynamo_frontend_l2_discovery_listed_replicas` | gauge | none | Replicas in the followed list (`Discovery::list`) |
 //! | `dynamo_frontend_l2_feed_connections` | gauge | none | Pool relay connections to the feed port open now |
 //! | `dynamo_frontend_l2_feed_events_total` | counter | `event` | Feed events since start (`FeedServer::stats`): `accepted` and `refused` relay connections, `report` (whole accounting sent), `heartbeat` (time-only reports), `token_expiry` (connections ended when the relay's token expired) |
-//! | `dynamo_frontend_l2_refusals_total` | counter | `reason`, `status` | Refusals the tunnel handler sent to Stargate since start ([`TunnelRefusals`]): `draining` 503, `upstream_unavailable` 503, `upstream_overloaded` at the overload status, `queue_deadline` 429 (the frontend's own queue deadline) and 504 (Stargate's deadline passed, D-SG-03), `upstream_model_unregistered` 404 |
+//! | `dynamo_frontend_l2_refusals_total` | counter | `reason`, `status` | Refusals the tunnel handler sent to Stargate since start ([`TunnelRefusals`]): `draining` 503, `upstream_unavailable` 503 and 504 (a worker side timeout), `model_generation_unavailable` 503 (a declared model missing on this replica), `upstream_overloaded` at the overload status, `queue_deadline` 429 (the frontend's own queue deadline) and 504 (Stargate's deadline passed, D-SG-03), `upstream_model_unregistered` 404 |
 //!
 //! All are read at scrape time. Only the refusal counts are written on the request path, by the
 //! tunnel handler when it refuses; a served request writes nothing here.

@@ -519,8 +519,9 @@ async fn draining_frontend_refuses_tunnel_requests() {
 }
 
 // D-API-10 (SRD PXY-04, BKD-08): a model the pool declares but this replica has not registered
-// (not discovered yet, or its workers failed) is a transient 503 for this replica only, never an
-// eviction of the model from the whole pool.
+// (not discovered yet, or its workers failed) is a transient 503 `model_generation_unavailable`
+// for this replica only (the reason Stargate retries on a sibling replica of the pool first),
+// never an eviction of the model from the whole pool.
 #[tokio::test]
 async fn declared_model_missing_here_is_a_transient_refusal() {
     let frontend = frontend();
@@ -539,14 +540,21 @@ async fn declared_model_missing_here_is_a_transient_refusal() {
     assert_eq!(response.status, 503);
     let headers = &response.headers;
     assert_eq!(headers["x-stargate-retryable"], "true");
-    assert_eq!(headers["x-stargate-retry-reason"], "upstream_unavailable");
+    assert_eq!(
+        headers["x-stargate-retry-reason"],
+        "model_generation_unavailable"
+    );
     assert_eq!(headers["x-stargate-refusal-scope"], "transient");
     assert_eq!(headers["x-stargate-retry-after-ms"], "1000");
     assert_eq!(headers["x-request-id"], "req-declared");
     assert_eq!(response.signal().effective_scope(), RefusalScope::Transient);
-    assert_eq!(response.json()["error"]["code"], "upstream_unavailable");
+    assert_eq!(
+        response.json()["error"]["code"],
+        "model_generation_unavailable"
+    );
     // D-PXY-03 (SRD PXY-04, OVL-03), D-OBS-04 (SRD OBS-04): counted, and not as an eviction.
-    assert_refusals(&frontend, "upstream_unavailable", 503, 1).await;
+    assert_refusals(&frontend, "model_generation_unavailable", 503, 1).await;
+    assert_refusals(&frontend, "upstream_unavailable", 503, 0).await;
     assert_refusals(&frontend, "upstream_model_unregistered", 404, 0).await;
 
     tunnel.stop().await;
@@ -589,29 +597,43 @@ async fn an_unreachable_engine_is_a_transient_refusal() {
     tunnel.stop().await;
 }
 
-// D-PXY-03 (SRD PXY-04, OVL-03), refusals case 2: GAP, characterised so the fix flips this test.
-// An engine whose connection attempt timed out is the frontend's 504, and an internal failure its
-// 500; neither is a refusal today, so Stargate does not retry them and the caller gets the
-// frontend's own answer. A connect timeout happens before any byte reaches the engine, so it
-// could be retried like the 503 above, but the tunnel sees only the status, which a response
-// timeout (the engine accepted the request) shares.
+// D-PXY-03 (SRD PXY-04, OVL-03), refusals case 2, gap 3: an engine whose connection attempt timed
+// out is the frontend's 504, sent as a transient `upstream_unavailable` refusal (keeping the 504
+// status and the frontend's body) so Stargate retries it on a sibling replica or another pool.
+// The tunnel cannot tell it from a worker that accepted the request and stopped answering; both
+// end before any response byte. An internal failure, the frontend's 500, stays final.
 #[tokio::test]
-async fn an_engine_that_timed_out_or_failed_is_not_a_refusal_today() {
+async fn a_worker_timeout_is_a_transient_refusal_and_a_500_stays_final() {
     let frontend = frontend();
     let stargate = TestStargate::start();
     let shutdown = CancellationToken::new();
     let (tunnel, connection) = connect(&frontend, &stargate, &shutdown).await;
 
-    for (model, status) in [(CONNECT_TIMEOUT_MODEL, 504), (INTERNAL_MODEL, 500)] {
-        let response = chat(&connection, "req-timeout", model, &[], true).await;
-        assert_eq!(response.status, status, "{model}: {}", response.text());
-        assert!(!response.signal().retryable, "{model}");
-        assert!(
-            !response.headers.contains_key("x-stargate-retry-reason"),
-            "{model}"
-        );
+    for stream in [true, false] {
+        let response = chat(
+            &connection,
+            "req-timeout",
+            CONNECT_TIMEOUT_MODEL,
+            &[],
+            stream,
+        )
+        .await;
+        assert_eq!(response.status, 504, "{}", response.text());
+        let headers = &response.headers;
+        assert_eq!(headers["x-stargate-retryable"], "true");
+        assert_eq!(headers["x-stargate-retry-reason"], "upstream_unavailable");
+        assert_eq!(headers["x-stargate-refusal-scope"], "transient");
+        assert_eq!(headers["x-stargate-retry-after-ms"], "1000");
+        assert!(response.signal().retryable);
+        assert_eq!(response.json()["code"], 504, "the frontend's own body");
     }
+    let response = chat(&connection, "req-internal", INTERNAL_MODEL, &[], true).await;
+    assert_eq!(response.status, 500, "{}", response.text());
+    assert!(!response.signal().retryable);
+    assert!(!response.headers.contains_key("x-stargate-retry-reason"));
+    assert_refusals(&frontend, "upstream_unavailable", 504, 2).await;
     assert_refusals(&frontend, "upstream_unavailable", 503, 0).await;
+    // Stargate's own deadline refusal is a different series.
     assert_refusals(&frontend, "queue_deadline", 504, 0).await;
 
     tunnel.stop().await;
