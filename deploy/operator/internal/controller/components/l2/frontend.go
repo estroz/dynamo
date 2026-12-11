@@ -212,11 +212,9 @@ func (w *FrontendWiring) Apply(component *v1beta1.DynamoComponentDeploymentShare
 	pod.Volumes = append(pod.Volumes, volumes...)
 	main.VolumeMounts = append(main.VolumeMounts, mounts...)
 
-	// D-PXY-15 (SRD PXY-07): the feed port, UDP, is not on the Service: the relay
-	// dials the Pods the Service's EndpointSlices list.
-	if w.Feed {
-		main.Ports = append(main.Ports, corev1.ContainerPort{Name: feedPortName, ContainerPort: FeedPort, Protocol: corev1.ProtocolUDP})
-	}
+	// D-PXY-15 (SRD PXY-07): the feed port is not added here: a non-nil authored
+	// port list replaces the frontend's default ports (`http`), so the port is
+	// added after the defaults are settled (EnsureFeedPort).
 
 	// D-SEC-05 (SRD PSA-08): the frontend runs as the pool identity.
 	pod.ServiceAccountName = ServiceAccountName(w.DGDName)
@@ -287,4 +285,30 @@ func (w *FrontendWiring) environment() []corev1.EnvVar {
 		env = append(env, corev1.EnvVar{Name: EnvSessionAffinityTTL, Value: strconv.Itoa(int(w.SessionAffinityTTLSeconds))})
 	}
 	return env
+}
+
+// D-PXY-15 (SRD PXY-07): the feed port, UDP, is not on the Service: the relay
+// dials the Pods the Service's EndpointSlices list.
+//
+// EnsureFeedPort adds the feed's container port `l2-feed` (4434/UDP) to the
+// frontend's main container once its default and authored ports are settled,
+// when the container carries the operator-owned feed environment
+// (DYN_L2_FEED_CERT_PATH, set by FrontendWiring.Apply only while the feed is
+// on). It adds to the ports and never replaces them, so the default `http`
+// port survives; a container that already has the port is left alone.
+// container must not be nil.
+func EnsureFeedPort(container *corev1.Container) {
+	feedOn := false
+	for _, binding := range container.Env {
+		feedOn = feedOn || binding.Name == EnvFeedCertPath
+	}
+	if !feedOn {
+		return
+	}
+	for _, existing := range container.Ports {
+		if existing.Name == feedPortName {
+			return
+		}
+	}
+	container.Ports = append(container.Ports, corev1.ContainerPort{Name: feedPortName, ContainerPort: FeedPort, Protocol: corev1.ProtocolUDP})
 }
