@@ -1867,6 +1867,11 @@ func generateBasePodSpecWithDefaultsAndOwnership(
 			container.StartupProbe = main.StartupProbe
 		}
 	}
+
+	// D-PXY-15 (SRD PXY-07): an L2 frontend's feed port is added to the settled ports, never in place of them.
+	if component.ComponentType == v1beta1.ComponentTypeFrontend {
+		l2.EnsureFeedPort(&container)
+	}
 	if environment != nil {
 		// Rewrite the winning frontend binding without changing its source layer.
 		if component.ComponentType == v1beta1.ComponentTypeFrontend {

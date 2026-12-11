@@ -105,8 +105,12 @@ func TestFrontendWiringApply(t *testing.T) {
 		{Name: "dynamo-l2-token", MountPath: "/var/run/secrets/l2.nvidia.com/serviceaccount", ReadOnly: true},
 		{Name: "dynamo-l2-feed-tls", MountPath: "/etc/dynamo/l2-feed", ReadOnly: true},
 	}, main.VolumeMounts)
-	t.Log("The feed port is a UDP container port, and the certificate a required Secret")
-	require.Equal(t, []corev1.ContainerPort{{Name: "l2-feed", ContainerPort: 4434, Protocol: corev1.ProtocolUDP}}, main.Ports)
+	t.Log("Apply leaves the ports alone (a non-nil port list would replace the frontend's default http port); EnsureFeedPort adds the UDP feed port after the defaults, once")
+	require.Empty(t, main.Ports)
+	main.Ports = []corev1.ContainerPort{{Name: "http", ContainerPort: 8000}}
+	EnsureFeedPort(&main)
+	EnsureFeedPort(&main)
+	require.Equal(t, []corev1.ContainerPort{{Name: "http", ContainerPort: 8000}, {Name: "l2-feed", ContainerPort: 4434, Protocol: corev1.ProtocolUDP}}, main.Ports)
 	require.Equal(t, []corev1.Volume{
 		{Name: "models"},
 		{Name: "dynamo-l2-pool", ConfigMap: &corev1.ConfigMapVolumeSource{
@@ -217,4 +221,12 @@ func TestRenderServiceAccountPullSecrets(t *testing.T) {
 	t.Log("The input is not aliased")
 	serviceAccount.ImagePullSecrets[0].Name = "changed"
 	require.Equal(t, "registry", pullSecrets[0].Name)
+}
+
+// D-PXY-15 (SRD PXY-07): without the feed environment the feed port is not added.
+func TestEnsureFeedPortNeedsTheFeed(t *testing.T) {
+	t.Log("A container without DYN_L2_FEED_CERT_PATH keeps its ports")
+	container := corev1.Container{Ports: []corev1.ContainerPort{{Name: "http", ContainerPort: 8000}}}
+	EnsureFeedPort(&container)
+	require.Equal(t, []corev1.ContainerPort{{Name: "http", ContainerPort: 8000}}, container.Ports)
 }

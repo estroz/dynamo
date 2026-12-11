@@ -222,3 +222,44 @@ func TestL2DeclarationChangeKeepsFrontendTemplate(t *testing.T) {
 	require.NoError(t, err)
 	require.NotEqual(t, beforeChildren["gateway"].Spec, affinityChildren["gateway"].Spec)
 }
+
+// D-PXY-15 (SRD PXY-07): the feed port is added to the frontend's ports, never
+// in place of them. A non-nil authored port list replaces the default `http`
+// port, whose name the frontend's probes use, so the feed port must not make
+// an unauthored list non-nil.
+func TestL2FrontendFeedPortIsAdditive(t *testing.T) {
+	for _, test := range []struct {
+		name      string
+		authored  []corev1.ContainerPort
+		wantPorts []corev1.ContainerPort
+	}{
+		{name: "no authored ports keeps the default http port",
+			wantPorts: []corev1.ContainerPort{{Name: "http", ContainerPort: consts.DynamoServicePort, Protocol: corev1.ProtocolTCP}, {Name: "l2-feed", ContainerPort: 4434, Protocol: corev1.ProtocolUDP}}},
+		{name: "authored ports are kept, plus the feed port",
+			authored:  []corev1.ContainerPort{{Name: "metrics", ContainerPort: 9090, Protocol: corev1.ProtocolTCP}},
+			wantPorts: []corev1.ContainerPort{{Name: "metrics", ContainerPort: 9090, Protocol: corev1.ProtocolTCP}, {Name: "l2-feed", ContainerPort: 4434, Protocol: corev1.ProtocolUDP}}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Log("Render a wired pool with its feed on, through both providers")
+			dgd := l2RenderGraph(func(dgd *v1beta1.DynamoGraphDeployment) {
+				dgd.Finalizers = []string{l2.Finalizer}
+				dgd.Status.L2 = &v1beta1.L2Status{FeedCertificate: true}
+				dgd.Spec.Components[0].PodTemplate.Spec.Containers[0].Ports = test.authored
+			})
+			config := &configv1alpha1.OperatorConfiguration{Discovery: configv1alpha1.DiscoveryConfiguration{Backend: configv1alpha1.DiscoveryBackendKubernetes}}
+
+			t.Log("The frontend's ports are the authored or default ones plus l2-feed")
+			for _, pod := range l2RenderedFrontends(t, dgd, config) {
+				require.Equal(t, test.wantPorts, GetMainContainerFromPodSpec(pod).Ports)
+			}
+
+			t.Log("Without the feed (its Secret is missing) no feed port is rendered and the defaults stay")
+			dgd.Status.L2.FeedCertificate = false
+			for _, pod := range l2RenderedFrontends(t, dgd, config) {
+				for _, port := range GetMainContainerFromPodSpec(pod).Ports {
+					require.NotEqual(t, "l2-feed", port.Name)
+				}
+			}
+		})
+	}
+}
