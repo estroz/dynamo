@@ -34,7 +34,7 @@
 //!   this replica's state carries `x-stargate-retry-after-ms` ([`DEFAULT_REFUSAL_RETRY_AFTER_MS`]
 //!   when the frontend sent no `Retry-After`); the deadline refusal (D-SG-03, below) carries
 //!   none. A 404 for a model this replica has not registered is:
-//!   - a transient 503 `upstream_unavailable` refusal when the pool declares the model
+//!   - a transient 503 `model_generation_unavailable` refusal when the pool declares the model
 //!     ([`FrontendTunnelHandler::with_declared_models`]): the model is missing on this replica
 //!     only (it has not discovered it yet, or its workers failed), and the pool's other replicas
 //!     may serve it;
@@ -113,14 +113,19 @@
 //!   first token is bounded too, up to that peek. The deadline is wall-clock time from Stargate's
 //!   host: a clock ahead of Stargate's cancels early by the skew, which NTP keeps to
 //!   milliseconds; Stargate enforces the same deadline on its own clock.
-//! - Design note (D-PXY-03, refusals verification): the refusals are the frontend's 503, 529 and
-//!   429 (and the 404 rules above); the frontend's 504 for an engine whose connection attempt
-//!   timed out and its 500 are not refusals, so Stargate does not retry them. A 404 for a
-//!   registered model, which a frontend without `DYN_ENABLE_ANTHROPIC_API` answers to
-//!   `/v1/messages`, is not a refusal either (no `format_not_served` exists, D-PXY-14). And a
-//!   declared model missing on this replica only is `upstream_unavailable`, a reason Stargate
-//!   retries on another pool, not first on a sibling replica as it does for `draining` and
-//!   `model_generation_unavailable`. See `docs/l2-verify/refusals.md` in the nvcf Stargate tree.
+//! - Design note (D-PXY-03, refusals verification): the refusals are the frontend's 503, 529,
+//!   429 and 504 (a worker side timeout; connecting and waiting for a worker cannot be told
+//!   apart at the tunnel, nor from a deadline error, and all end before any response byte; a
+//!   response timeout can leave the first attempt running on its worker, which costs engine work
+//!   only, and the retries are bounded by Stargate's attempt bound, one sibling hop per pool, its
+//!   deadline and its replica penalty, but can amplify load up to about 3x when every replica is
+//!   slow until the fleet retry budget exists), and the 404 rules above; the
+//!   frontend's 500 is not a refusal and stays final. A 404 for a registered model, which a
+//!   frontend without `DYN_ENABLE_ANTHROPIC_API` answers to `/v1/messages`, is not a refusal
+//!   either (no `format_not_served` exists, D-PXY-14). A declared model missing on this replica
+//!   only is `model_generation_unavailable`, which Stargate retries on a sibling replica of the
+//!   pool first, as it does for `draining`; `upstream_unavailable` (no worker, 504) is retried
+//!   the same way now. See `docs/l2-verify/refusals.md` in the nvcf Stargate tree.
 //! - Not here: Pylon's first-output and between-chunk timeouts (D-PXY-10).
 
 use std::collections::BTreeMap;
@@ -217,7 +222,9 @@ struct RefusalCounts {
 
 impl TunnelRefusals {
     /// Counts with every (reason, status) pair a handler mapping `overload_status` can send, at
-    /// zero: `draining` 503, `upstream_unavailable` 503, `upstream_overloaded` at the overload
+    /// zero: `draining` 503, `upstream_unavailable` 503 and 504 (an engine side timeout),
+    /// `model_generation_unavailable` 503 (a declared model missing here), `upstream_overloaded`
+    /// at the overload
     /// status, `queue_deadline` 429 (the frontend's own queue deadline, unless 429 is the
     /// overload status) and 504 (Stargate's deadline, D-SG-03), and
     /// `upstream_model_unregistered` 404.
@@ -226,6 +233,14 @@ impl TunnelRefusals {
             (RetryReason::Draining, StatusCode::SERVICE_UNAVAILABLE),
             (
                 RetryReason::UpstreamUnavailable,
+                StatusCode::SERVICE_UNAVAILABLE,
+            ),
+            (
+                RetryReason::UpstreamUnavailable,
+                StatusCode::GATEWAY_TIMEOUT,
+            ),
+            (
+                RetryReason::ModelGenerationUnavailable,
                 StatusCode::SERVICE_UNAVAILABLE,
             ),
             (RetryReason::UpstreamOverloaded, overload_status),
@@ -416,9 +431,13 @@ impl FrontendTunnelHandler {
             }
             if self.declared.contains(model) {
                 // D-API-10 (SRD PXY-04): declared by the pool, missing on this replica only.
+                // D-SG-04 (SRD ING-08, SEL-08): `model_generation_unavailable`, the reason
+                // Pylon sends for a model this replica does not serve yet, which Stargate
+                // retries on a sibling replica of the pool first; `upstream_unavailable` would
+                // be read as the pool's.
                 let refusal = Refusal::new(
                     StatusCode::SERVICE_UNAVAILABLE,
-                    RetryReason::UpstreamUnavailable,
+                    RetryReason::ModelGenerationUnavailable,
                 )
                 .with_retry_after_ms(Some(DEFAULT_REFUSAL_RETRY_AFTER_MS));
                 return Some(Mapped::Replace(refusal));
@@ -431,6 +450,16 @@ impl FrontendTunnelHandler {
                 now,
             )
             .map(Mapped::Signal);
+        }
+        // D-PXY-03 (SRD PXY-04, OVL-03): the frontend's 504 is a worker side timeout (connecting
+        // to a worker, or no response from it) before any response byte, since Stargate's own
+        // deadline is answered by the handler (`StargateDeadline`). The tunnel sees only the
+        // status, which the two timeouts share, so both are the transient `upstream_unavailable`
+        // refusal: Stargate tries a sibling replica, then another pool. A 500 stays final.
+        if status == StatusCode::GATEWAY_TIMEOUT {
+            let refusal = Refusal::new(status, RetryReason::UpstreamUnavailable)
+                .with_retry_after_ms(Some(DEFAULT_REFUSAL_RETRY_AFTER_MS));
+            return Some(Mapped::Signal(refusal));
         }
         let mut refusal = refusal::refusal_from_dynamo_frontend(
             status,
@@ -1035,11 +1064,13 @@ mod tests {
             refusals.counts(),
             [
                 ("draining", 503, 0),
+                ("model_generation_unavailable", 503, 0),
                 ("queue_deadline", 429, 0),
                 ("queue_deadline", 504, 0),
                 ("upstream_model_unregistered", 404, 0),
                 ("upstream_overloaded", 529, 0),
                 ("upstream_unavailable", 503, 0),
+                ("upstream_unavailable", 504, 0),
             ]
         );
         let shared = refusals.clone();
