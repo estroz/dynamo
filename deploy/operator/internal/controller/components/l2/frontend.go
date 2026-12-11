@@ -37,6 +37,15 @@ const (
 	// EnvProductionConfigCheck makes the frontend refuse development-only settings.
 	EnvProductionConfigCheck = "DYN_L2_PRODUCTION_CONFIG_CHECK"
 
+	// EnvEnableAnthropicAPI turns on the frontend's Anthropic Messages endpoint
+	// (`/v1/messages`); FlagEnableAnthropicAPI is its flag (negatable with
+	// FlagDisableAnthropicAPI). The operator sets it on every L2 frontend so the
+	// pool serves both request formats (D-PXY-14, SRD PXY-16); admission refuses
+	// owner copies, which would otherwise answer `/v1/messages` with a 404.
+	EnvEnableAnthropicAPI   = "DYN_ENABLE_ANTHROPIC_API"
+	FlagEnableAnthropicAPI  = "--enable-anthropic-api"
+	FlagDisableAnthropicAPI = "--no-enable-anthropic-api"
+
 	// EnvPrefix is the prefix of every operator-owned L2 variable; admission
 	// refuses owner variables with it on an L2 frontend.
 	EnvPrefix = "DYN_L2_"
@@ -263,6 +272,9 @@ func (w *FrontendWiring) environment() []corev1.EnvVar {
 		platform(EnvInputTPSCapacity),
 		// D-SEC-02 (SRD SEC-L2-02): refuse development-only settings, where the platform says so.
 		platform(EnvProductionConfigCheck),
+		// D-PXY-14 (SRD PXY-16), D-DEP-10 (SRD MDL-14): the pool serves the
+		// Anthropic Messages format as well as OpenAI's.
+		{Name: EnvEnableAnthropicAPI, Value: "true"},
 	}
 
 	// D-PXY-15 (SRD PXY-07, PRL-07), D-SEC-03 (SRD PSA-02): the accounting feed

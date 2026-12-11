@@ -685,9 +685,9 @@ func (v *dynamoGraphDeploymentValidation) validateDynamoGraphDeploymentSpec(
 // l2OwnedEnvMessage and l2OwnedArgMessage explain the refusal of owner L2
 // and session affinity settings on an L2 frontend.
 const (
-	l2OwnedGraphEnvMessage = "DYN_L2_* variables, DYN_ROUTER_SESSION_AFFINITY_MODE and DYN_ROUTER_SESSION_AFFINITY_TTL_SECS in spec.env reach the L2 frontend, where the operator sets them when spec.l2 is set; set affinity for a worker in its podTemplate env"
-	l2OwnedEnvMessage      = "DYN_L2_* variables, DYN_ROUTER_SESSION_AFFINITY_MODE and DYN_ROUTER_SESSION_AFFINITY_TTL_SECS are set by the operator on an L2 frontend"
-	l2OwnedArgMessage      = "--l2-* arguments, --router-session-affinity-mode and --router-session-affinity-ttl-secs are set by the operator when spec.l2 is set; tune affinity with spec.l2.sessionAffinity"
+	l2OwnedGraphEnvMessage = "DYN_L2_* variables, DYN_ENABLE_ANTHROPIC_API, DYN_ROUTER_SESSION_AFFINITY_MODE and DYN_ROUTER_SESSION_AFFINITY_TTL_SECS in spec.env reach the L2 frontend, where the operator sets them when spec.l2 is set; set affinity for a worker in its podTemplate env"
+	l2OwnedEnvMessage      = "DYN_L2_* variables, DYN_ENABLE_ANTHROPIC_API, DYN_ROUTER_SESSION_AFFINITY_MODE and DYN_ROUTER_SESSION_AFFINITY_TTL_SECS are set by the operator on an L2 frontend"
+	l2OwnedArgMessage      = "--l2-* arguments, --enable-anthropic-api, --router-session-affinity-mode and --router-session-affinity-ttl-secs are set by the operator when spec.l2 is set; tune affinity with spec.l2.sessionAffinity"
 )
 
 // D-DEP-10 (SRD MDL-14), D-SG-32 (SRD PXY-14): the operator owns the L2
@@ -698,14 +698,14 @@ const (
 // l2OwnedFrontendEnvName reports whether name is an operator-owned variable
 // of an L2 frontend, set in its main container or in graph env.
 func l2OwnedFrontendEnvName(name string) bool {
-	return strings.HasPrefix(name, l2.EnvPrefix) || name == l2.EnvSessionAffinityMode || name == l2.EnvSessionAffinityTTL
+	return strings.HasPrefix(name, l2.EnvPrefix) || name == l2.EnvEnableAnthropicAPI || name == l2.EnvSessionAffinityMode || name == l2.EnvSessionAffinityTTL
 }
 
 // l2OwnedArg reports whether a command-line token is an operator-owned flag
 // of an L2 frontend, alone or in the `--flag=value` form.
 func l2OwnedArg(token string) bool {
 	flag, _, _ := strings.Cut(strings.Trim(token, `"'`), "=")
-	return strings.HasPrefix(flag, l2.ArgPrefix) || flag == l2.FlagSessionAffinityMode || flag == l2.FlagSessionAffinityTTL
+	return strings.HasPrefix(flag, l2.ArgPrefix) || flag == l2.FlagEnableAnthropicAPI || flag == l2.FlagDisableAnthropicAPI || flag == l2.FlagSessionAffinityMode || flag == l2.FlagSessionAffinityTTL
 }
 
 // l2OwnedFrontendTemplateErrors reports, for an L2 frontend's Pod template
