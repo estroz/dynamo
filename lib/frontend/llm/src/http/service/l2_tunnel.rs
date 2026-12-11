@@ -113,6 +113,14 @@
 //!   first token is bounded too, up to that peek. The deadline is wall-clock time from Stargate's
 //!   host: a clock ahead of Stargate's cancels early by the skew, which NTP keeps to
 //!   milliseconds; Stargate enforces the same deadline on its own clock.
+//! - Design note (D-PXY-03, refusals verification): the refusals are the frontend's 503, 529 and
+//!   429 (and the 404 rules above); the frontend's 504 for an engine whose connection attempt
+//!   timed out and its 500 are not refusals, so Stargate does not retry them. A 404 for a
+//!   registered model, which a frontend without `DYN_ENABLE_ANTHROPIC_API` answers to
+//!   `/v1/messages`, is not a refusal either (no `format_not_served` exists, D-PXY-14). And a
+//!   declared model missing on this replica only is `upstream_unavailable`, a reason Stargate
+//!   retries on another pool, not first on a sibling replica as it does for `draining` and
+//!   `model_generation_unavailable`. See `docs/l2-verify/refusals.md` in the nvcf Stargate tree.
 //! - Not here: Pylon's first-output and between-chunk timeouts (D-PXY-10).
 
 use std::collections::BTreeMap;
